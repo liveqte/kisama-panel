@@ -1,8 +1,12 @@
 <script setup lang="ts">
-import { ref, watch, computed, onMounted } from 'vue';
+import { ref, shallowRef, watch, computed, onMounted } from 'vue';
 import DialogModal from './DialogModal.vue';
-import { createClientForNode } from '../lib/agent-client';
+import { AgentClient, createClientForNode } from '../lib/agent-client';
 import { getVersionSuffix } from '../lib/version';
+import { useDirPicker } from '../composables/useDirPicker';
+import { useToast } from '../composables/useToast';
+
+const { showToast } = useToast();
 import type { AgentNode } from '../types';
 
 // ==================== 1. 契约定义 ====================
@@ -27,12 +31,10 @@ const detectedType = ref<'nodejs' | 'python' | 'go' | 'java' | 'unknown'>('unkno
 const selectedPrimaryFile = ref('');   // 主脚本/二进制
 const selectedSecondaryFile = ref(''); // 配套依赖环境
 
-// 远程 file 浏览器相关状态保持
+// 远程 file 浏览器：显隐状态本地维护；路径/条目/加载态/历史由 useDirPicker 提供
 const showFilePicker = ref(false);
-const pickerPath = ref('./');
-const pickerFiles = ref<any[]>([]);
-const isPickerLoading = ref(false);
-const pickerPathHistory = ref<string[]>([]);
+/** 环境探测建立的会话客户端，供文件浏览与探测复用 */
+const envClient = shallowRef<AgentClient | null>(null);
 
 // 💡 ✨ 规范的分布式多环境文件夹定性函数
 const isDirectory = (file: any) => {
@@ -85,6 +87,7 @@ const probeRemoteEnvironment = async () => {
 
   try {
     const client = createClientForNode(props.node, props.globalConfig);
+    envClient.value = client;
 
     try {
       await client.getBaseInfo();
@@ -134,29 +137,24 @@ const syncDefaultFileNames = () => {
 };
 
 // ==================== 📡 远程资产浏览与深度下钻 ====================
-const openRemoteFilePicker = async () => {
-  showFilePicker.value = true;
-  pickerPath.value = './';
-  pickerPathHistory.value = [];
-  await loadPickerFiles();
-};
-
-const loadPickerFiles = async () => {
-  isPickerLoading.value = true;
-  pickerFiles.value = [];
-  try {
-    const client = createClientForNode(props.node, props.globalConfig);
-
-    await client.getBaseInfo();
-    const res = await client.listFiles(pickerPath.value, false);
-    pickerFiles.value = res.files || [];
-  } catch (err: any) {
-    console.error('[Picker Explorer] 路由拉取失败:', err);
-    alert(`❌ 无法读取该节点的文件资产: ${err.message || '请检查密钥配置或节点网络状态'}`);
+// 💡 浏览会话复用环境探测建立的会话客户端（envClient），不再每次进目录 new AgentClient + 握手
+const filePicker = useDirPicker(
+  () => envClient.value,
+  (m) => {
+    showToast(m, 'error');
     showFilePicker.value = false;
-  } finally {
-    isPickerLoading.value = false;
   }
+);
+const { currentPath: pickerPath, entries: pickerFiles, loading: isPickerLoading, history: pickerPathHistory, enter: pickerEnter, back: pickerBack } = filePicker;
+
+const openRemoteFilePicker = async () => {
+  if (!envClient.value) {
+    // 环境探测尚未建立会话（如探针被跳过）时补一次握手
+    envClient.value = createClientForNode(props.node, props.globalConfig);
+    await envClient.value.getBaseInfo();
+  }
+  showFilePicker.value = true;
+  await filePicker.open('./');
 };
 
 // 检查文件是否符合当前语言规则约束
@@ -174,10 +172,8 @@ const isFileCompliantWithTrack = (filename: string): boolean => {
 const handlePickerItemClick = async (item: any) => {
   // 💡 ✨ 使用规范的 isDirectory 刚性判定
   if (isDirectory(item)) {
-    pickerPathHistory.value.push(pickerPath.value);
     const base = pickerPath.value.replace(/\/+$/, '');
-    pickerPath.value = `${base}/${item.name}/`;
-    await loadPickerFiles();
+    await pickerEnter(`${base}/${item.name}/`);
   } else {
     if (!isFileCompliantWithTrack(item.name)) {
       alert(`⚠️ 策略拒绝：当前处于 ${detectedType.value.toUpperCase()} 体系，您只能指定并覆盖与之对等的脚本或组件包！`);
@@ -199,10 +195,7 @@ const handlePickerItemClick = async (item: any) => {
 };
 
 const handlePickerBack = async () => {
-  if (pickerPathHistory.value.length > 0) {
-    pickerPath.value = pickerPathHistory.value.pop()!;
-    await loadPickerFiles();
-  }
+  await pickerBack();
 };
 
 watch(detectedType, () => {

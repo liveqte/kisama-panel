@@ -2,6 +2,7 @@
 import { ref, shallowRef, computed, watch, type Ref } from 'vue'
 import { AgentClient, createClientForNode } from '../lib/agent-client'
 import { getUploadChunkSize, uploadFileInChunks } from '../lib/upload-chunk'
+import { useDirPicker, getParentPath } from '../composables/useDirPicker'
 import { isVersionAtLeast } from '../lib/version'
 import { textToBase64 } from '../lib/b64'
 import type { AgentNode } from '../types'
@@ -143,20 +144,6 @@ const fileContentPath = ref('')
 
 const isDirectory = (file: any) => file.type === 'dir' || file.type === 'directory'
 
-function getParentPath(path: string): string {
-  let normalized = path.replace(/\/+$/, '');
-  if (normalized === '' || normalized === '.' || normalized === './') {
-    return './';
-  }
-  const purePath = normalized.startsWith('./') ? normalized.substring(2) : normalized;
-  const lastSlash = purePath.lastIndexOf('/');
-  if (lastSlash === -1) {
-    return './';
-  }
-  const parentPure = purePath.substring(0, lastSlash);
-  return './' + parentPure;
-}
-
 async function saveNewFile() {
   const filename = newFileNameEditor.value.trim();
   const content = newFileContentEditor.value;
@@ -196,51 +183,23 @@ async function saveNewFile() {
   }
 }
 
-interface DirPickerState {
-  currentPath: string
-  dirs: any[]
-  selectedDest: string
-}
+// 📂 剪切/复制目标目录选择：共用一个动态弹窗（标题/确认文案随模式切换），导航逻辑走 useDirPicker
+const destPicker = useDirPicker(() => client.value, (m) => showToast(m, 'error'))
+const { currentPath: destPath, entries: destEntries, selectedDest: destSelected, goUp: destGoUp, enter: destEnter } = destPicker
+const destDirs = computed(() => destEntries.value.filter(f => isDirectory(f)))
 
-const showCutDialog = ref(false)
-const cutTargets = ref<any[]>([])
-const cutState = ref<DirPickerState>({
-  currentPath: './',
-  dirs: [],
-  selectedDest: ''
-})
+const showDestDialog = ref(false)
+const destMode = ref<'cut' | 'copy'>('cut')
+const destTargets = ref<any[]>([])
 
-const showCopyDialog = ref(false)
-const copyTargets = ref<any[]>([])
-const copyState = ref<DirPickerState>({
-  currentPath: './',
-  dirs: [],
-  selectedDest: ''
-})
+const destDialogTitle = computed(() => destMode.value === 'cut' ? '选择目标目录' : '复制到目录')
+const destConfirmText = computed(() => destMode.value === 'cut' ? '移动到此处' : '复制到此处')
 
-async function loadDirsForPicker(path: string, state: Ref<DirPickerState>) {
-  if (!client.value) return
-  try {
-    const res = await client.value.listFiles(path, false)
-    state.value.dirs = (res.files || []).filter(f => isDirectory(f))
-    state.value.currentPath = path
-  } catch (err: any) {
-    showToast(`加载目录失败: ${err.message}`, 'error')
-  }
-}
-
-function goUpForPicker(state: Ref<DirPickerState>) {
-  if (!state?.value) return;
-  const parent = getParentPath(state.value.currentPath);
-  loadDirsForPicker(parent, state);
-  state.value.selectedDest = parent;
-}
-
-// 进入子目录
-function enterDirForPicker(path: string, state: Ref<DirPickerState>) {
-  if (!state?.value) return;
-  loadDirsForPicker(path, state);
-  state.value.selectedDest = path;
+async function openDestPicker(mode: 'cut' | 'copy', targets: any[]) {
+  destMode.value = mode
+  destTargets.value = targets
+  await destPicker.open(currentPath.value)
+  showDestDialog.value = true
 }
 
 const sortKey = ref<'name' | 'size' | 'mode'>('mode')
@@ -641,21 +600,17 @@ async function doSetPermission() {
 
 async function openCutDialog() {
   if (selectedFiles.value.size === 0) return
-  cutTargets.value = files.value.filter(f => selectedFiles.value.has(f.path))
-  cutState.value = { currentPath: currentPath.value, dirs: [], selectedDest: '' }
-  await loadDirsForPicker(cutState.value.currentPath, cutState)
-  cutState.value.selectedDest = cutState.value.currentPath
-  showCutDialog.value = true
+  await openDestPicker('cut', files.value.filter(f => selectedFiles.value.has(f.path)))
 }
 
 async function doCut() {
-  if (!cutState.value.selectedDest || cutTargets.value.length === 0) {
-    showCutDialog.value = false
+  if (!destSelected.value || destTargets.value.length === 0) {
+    showDestDialog.value = false
     return
   }
-  const targets = [...cutTargets.value]
-  const dest = cutState.value.selectedDest
-  showCutDialog.value = false
+  const targets = [...destTargets.value]
+  const dest = destSelected.value
+  showDestDialog.value = false
   selectedFiles.value.clear()
 
   const mappings: Record<string, string> = {}
@@ -678,11 +633,7 @@ async function doCut() {
 
 async function openCopyDialog() {
   if (selectedFiles.value.size === 0) return
-  copyTargets.value = files.value.filter(f => selectedFiles.value.has(f.path))
-  copyState.value = { currentPath: currentPath.value, dirs: [], selectedDest: '' }
-  await loadDirsForPicker(copyState.value.currentPath, copyState)
-  copyState.value.selectedDest = copyState.value.currentPath
-  showCopyDialog.value = true
+  await openDestPicker('copy', files.value.filter(f => selectedFiles.value.has(f.path)))
 }
 
 function generateCopyName(baseName: string, existingNames: string[]): string {
@@ -699,13 +650,13 @@ function generateCopyName(baseName: string, existingNames: string[]): string {
 }
 
 async function doCopy() {
-  if (!copyState.value.selectedDest || copyTargets.value.length === 0) {
-    showCopyDialog.value = false
+  if (!destSelected.value || destTargets.value.length === 0) {
+    showDestDialog.value = false
     return
   }
-  const targets = [...copyTargets.value]
-  const destDir = copyState.value.selectedDest
-  showCopyDialog.value = false
+  const targets = [...destTargets.value]
+  const destDir = destSelected.value
+  showDestDialog.value = false
   selectedFiles.value.clear()
 
   try {
@@ -762,16 +713,12 @@ function formatBytes(bytes: number): string {
 }
 async function openCutDialogForSingle(file: any) {
   if (!client.value) return
-  cutTargets.value = [file]
-  cutState.value = { currentPath: currentPath.value, dirs: [], selectedDest: '' }
-  await loadDirsForPicker(cutState.value.currentPath, cutState)
-  cutState.value.selectedDest = cutState.value.currentPath
-  showCutDialog.value = true
+  await openDestPicker('cut', [file])
 }
-function handleCutGoUp() { goUpForPicker(cutState) }
-function handleCutEnterDir(path: string) { enterDirForPicker(path, cutState) }
-function handleCopyGoUp() { goUpForPicker(copyState) }
-function handleCopyEnterDir(path: string) { enterDirForPicker(path, copyState) }
+function doDestConfirm() {
+  if (destMode.value === 'cut') return doCut()
+  return doCopy()
+}
 </script>
 
 <template>
@@ -937,28 +884,14 @@ function handleCopyEnterDir(path: string) { enterDirForPicker(path, copyState) }
       </div>
     </DialogModal>
     
-    <DialogModal v-model="showCutDialog" title="选择目标目录" width="large" @confirm="doCut" confirm-text="移动到此处">
+    <DialogModal v-model="showDestDialog" :title="destDialogTitle" width="large" @confirm="doDestConfirm" :confirm-text="destConfirmText">
       <div class="picker-content">
         <div class="nav-bar">
-          <button @click="handleCutGoUp" :disabled="cutState.currentPath === './'">⬆️ 上级目录</button>
-          <span class="path-display">{{ cutState.currentPath }}</span>
+          <button @click="destGoUp" :disabled="destPath === './'">⬆️ 上级目录</button>
+          <span class="path-display">{{ destPath }}</span>
         </div>
         <div class="dir-list">
-          <div v-for="dir in cutState.dirs" :key="dir.path" class="dir-item" :class="{ selected: cutState.selectedDest === dir.path }" @click="cutState.selectedDest = dir.path" @dblclick="handleCutEnterDir(dir.path)">
-            <span>📁 {{ dir.name }}</span>
-          </div>
-        </div>
-      </div>
-    </DialogModal>
-
-    <DialogModal v-model="showCopyDialog" title="复制到目录" width="large" @confirm="doCopy" confirm-text="复制到此处">
-      <div class="picker-content">
-        <div class="nav-bar">
-          <button @click="handleCopyGoUp" :disabled="copyState.currentPath === './'">⬆️ 上级目录</button>
-          <span class="path-display">{{ copyState.currentPath }}</span>
-        </div>
-        <div class="dir-list">
-          <div v-for="dir in copyState.dirs" :key="dir.path" class="dir-item" :class="{ selected: copyState.selectedDest === dir.path }" @click="copyState.selectedDest = dir.path" @dblclick="handleCopyEnterDir(dir.path)">
+          <div v-for="dir in destDirs" :key="dir.path" class="dir-item" :class="{ selected: destSelected === dir.path }" @click="destSelected = dir.path" @dblclick="destEnter(dir.path)">
             <span>📁 {{ dir.name }}</span>
           </div>
         </div>
