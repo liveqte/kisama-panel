@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { watch, onBeforeUnmount } from 'vue'
+import { useEscClose } from '../composables/useEscClose'
 
 const props = defineProps<{
   modelValue: boolean
@@ -16,21 +16,7 @@ function close() {
   emit('update:modelValue', false)
 }
 
-function onKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape') close()
-}
-
-watch(() => props.modelValue, (val) => {
-  if (val) {
-    window.addEventListener('keydown', onKeydown)
-  } else {
-    window.removeEventListener('keydown', onKeydown)
-  }
-})
-
-onBeforeUnmount(() => {
-  window.removeEventListener('keydown', onKeydown)
-})
+useEscClose(() => props.modelValue, close)
 </script>
 
 <template>

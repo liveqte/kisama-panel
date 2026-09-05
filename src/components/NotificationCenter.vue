@@ -55,7 +55,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch, onBeforeUnmount } from 'vue';
+import { ref, watch } from 'vue';
+import { useEscClose } from '../composables/useEscClose';
 import { useNotificationCenter } from '../composables/useNotificationCenter';
 
 const {
@@ -81,17 +82,8 @@ const handleClear = () => {
 
 watch(visible, val => {
   if (val) ensureAnnouncements();
-  if (val) window.addEventListener('keydown', onKeydown);
-  else window.removeEventListener('keydown', onKeydown);
 });
-
-const onKeydown = (e: KeyboardEvent) => {
-  if (e.key === 'Escape') close();
-};
-
-onBeforeUnmount(() => {
-  window.removeEventListener('keydown', onKeydown);
-});
+useEscClose(visible, close);
 
 const formatTime = (time: number) => {
   const d = new Date(time);

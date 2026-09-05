@@ -1,18 +1,12 @@
 <script setup lang="ts">
 import type { AgentNode } from '../types';
+import { formatBytes } from '../lib/format';
 import { showPreview } from '../composables/usePreview';
 
 defineProps<{
   node: AgentNode | null;
 }>();
 
-const formatBytes = (bytes?: number): string => {
-  if (!bytes) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-};
 /**
  * 🎯 新增：时间戳高显性本地化转换函数
  */

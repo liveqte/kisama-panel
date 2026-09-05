@@ -72,7 +72,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch, onBeforeUnmount } from 'vue';
+import { ref, watch } from 'vue';
+import { useEscClose } from '../composables/useEscClose';
 import { useRecycleBin, type RecycledNode } from '../composables/useRecycleBin';
 import { useNodes } from '../composables/useNodes';
 import { useToast } from '../composables/useToast';
@@ -120,22 +121,14 @@ const handleEmpty = () => {
   showToast('回收站已清空', 'success');
 };
 
+useEscClose(visible, close);
+
 watch(visible, val => {
-  if (val) window.addEventListener('keydown', onKeydown);
-  else {
-    window.removeEventListener('keydown', onKeydown);
+  if (!val) {
     // 抽屉收起时顺带收起可能残留的确认弹窗
     showPurgeConfirm.value = false;
     showEmptyConfirm.value = false;
   }
-});
-
-const onKeydown = (e: KeyboardEvent) => {
-  if (e.key === 'Escape') close();
-};
-
-onBeforeUnmount(() => {
-  window.removeEventListener('keydown', onKeydown);
 });
 
 const formatTime = (time: number) => {

@@ -161,6 +161,18 @@ const emit = defineEmits<{
 
 const { showToast: showNotification } = useToast();
 
+// 💡 通用下载：Blob → objectURL → 隐形 a.click（原先四个下载函数各抄一份）
+function downloadBlob(filename: string, blob: Blob) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
 // 计算 Go 和 Java 部署通用的 33字节 压缩版 Base64 格式 ECDSA 公钥
 const compressedEcdsaB64 = computed(() => {
   if (!props.globalConfig.ecdsaPublicKey) return '';
@@ -309,15 +321,7 @@ const handleDownloadNodejs = async () => {
 
     const zipped = zipSync(zipData);
     const blob = new Blob([zipped as any], { type: 'application/zip' });
-    const url = URL.createObjectURL(blob);
-    
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'kisama_agent_nodejs.zip';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    downloadBlob('kisama_agent_nodejs.zip', blob);
     
     showNotification('✅ Node.js 定制包下载成功！' + (kmodeEnvEntries.value.length ? `（已注入 KMODE=${kmode.value}）` : ''), 'success');
   } catch (err) {
@@ -365,15 +369,7 @@ const handleDownloadPython = async () => {
 
     const zipped = zipSync(zipData);
     const blob = new Blob([zipped as any], { type: 'application/zip' });
-    const url = URL.createObjectURL(blob);
-    
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'kisama_agent_python.zip';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    downloadBlob('kisama_agent_python.zip', blob);
     
     showNotification('✅ Python 定制包下载成功！' + (kmodeEnvEntries.value.length ? `（已注入 KMODE=${kmode.value}）` : ''), 'success');
   } catch (err) {
@@ -405,15 +401,7 @@ const handleDownloadGo = async () => {
 
     const zipped = zipSync(zipData);
     const blob = new Blob([zipped as any], { type: 'application/zip' });
-    const url = URL.createObjectURL(blob);
-    
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'kisama_agent_go.zip';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    downloadBlob('kisama_agent_go.zip', blob);
     
     showNotification('✅ Go 定制版配置压缩包下载成功！', 'success');
   } catch (err) {
@@ -450,15 +438,7 @@ const handleDownloadJava = async () => {
 
     const zipped = zipSync(zipData);
     const blob = new Blob([zipped as any], { type: 'application/zip' });
-    const url = URL.createObjectURL(blob);
-    
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = javaSubTab.value === '11' ? 'kisama_agent_java11.zip' : 'kisama_agent_java.zip';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    downloadBlob(javaSubTab.value === '11' ? 'kisama_agent_java11.zip' : 'kisama_agent_java.zip', blob);
     
     showNotification('✅ Java 定制版配置压缩包下载成功！' + (kmodeEnvEntries.value.length ? `（已注入 KMODE=${kmode.value}）` : ''), 'success');
   } catch (err) {

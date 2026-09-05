@@ -5,6 +5,7 @@ import { getUploadChunkSize, uploadFileInChunks } from '../lib/upload-chunk'
 import { useDirPicker, getParentPath } from '../composables/useDirPicker'
 import { isVersionAtLeast } from '../lib/version'
 import { textToBase64 } from '../lib/b64'
+import { formatBytes } from '../lib/format'
 import type { AgentNode } from '../types'
 import DialogModal from './DialogModal.vue'
 import FileViewer from './FileViewer.vue'
@@ -704,13 +705,6 @@ watch(() => props.visible, async (val) => {
   }
 }, { immediate: true })
 
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B'
-  const k = 1024
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB']
-  const i = Math.floor(Math.log(bytes) / Math.log(k))
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i]
-}
 async function openCutDialogForSingle(file: any) {
   if (!client.value) return
   await openDestPicker('cut', [file])
