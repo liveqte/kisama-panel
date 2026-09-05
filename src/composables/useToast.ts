@@ -23,43 +23,16 @@ const { addNotification } = useNotificationCenter();
 
 export function useToast() {
   /**
-   * 🚀 智能自适应参数签名的全局统一显示通知函数
-   * 模式 A (App旧风格):        showToast(message, type, duration)
-   * 模式 B (FileManager风格):  showToast(type, message, duration)
+   * 全局统一提示：showToast(message, type?, duration?)
+   * 同时记入通知中心历史，避免一闪而过没看清
    */
-  const showToast = (arg1: string, arg2?: string | number, arg3?: number) => {
+  const showToast = (message: string, type: ToastType = 'info', duration = 3000) => {
     if (toastTimer) clearTimeout(toastTimer);
 
-    let message = '';
-    let type: ToastType = 'info';
-    let duration = 3000;
-
-    const validTypes: ToastType[] = ['success', 'error', 'info'];
-
-    if (validTypes.includes(arg1 as ToastType)) {
-      // 🧩 匹配模式 B: 第一个参数是类型 (type, message, duration)
-      type = arg1 as ToastType;
-      message = String(arg2 || '');
-      if (typeof arg3 === 'number') duration = arg3;
-    } else {
-      // 🧩 匹配模式 A: 第一个参数是内容 (message, type, duration)
-      message = arg1;
-      if (typeof arg2 === 'string' && validTypes.includes(arg2 as ToastType)) {
-        type = arg2 as ToastType;
-      }
-      if (typeof arg3 === 'number') duration = arg3;
-      else if (typeof arg2 === 'number') duration = arg2;
-    }
-
-    // 同步记入通知中心历史，避免一闪而过没看清
     if (message) addNotification({ kind: 'toast', type, message });
 
     // 写入全局单例状态
-    toastState.value = {
-      show: true,
-      message,
-      type
-    };
+    toastState.value = { show: true, message, type };
 
     // 自动无感关闭
     toastTimer = setTimeout(() => {
@@ -71,6 +44,6 @@ export function useToast() {
     toastState,
     showToast
   };
-  
+
 }
 

@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { ref, onMounted, computed, watch } from 'vue';
 import { zipSync, strToU8 } from 'fflate';
-import { inject } from 'vue';
 import { p256 } from '@noble/curves/nist.js';
 import { b64ToBytes, bytesToB64, bytesToHex } from '../lib/b64';
+import { useToast } from '../composables/useToast';
 import {
   AGENT_REPO,
   fetchLatestReleaseTagOrMain,
@@ -159,7 +159,7 @@ const emit = defineEmits<{
   (e: 'close'): void;
 }>();
 
-const showNotification = inject<(message: string, type?: 'success' | 'error' | 'info') => void>('showNotification')!;
+const { showToast: showNotification } = useToast();
 
 // 计算 Go 和 Java 部署通用的 33字节 压缩版 Base64 格式 ECDSA 公钥
 const compressedEcdsaB64 = computed(() => {

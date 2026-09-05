@@ -2,6 +2,9 @@
 import { ref, watch } from 'vue';
 import { WebDavClient, loadWebDavConfig, saveWebDavConfig, clearWebDavConfig } from '../lib/webdav';
 import { readProxyConfig } from '../lib/proxy-health';
+import { useToast } from '../composables/useToast';
+
+const { showToast } = useToast();
 
 const props = defineProps<{
   visible: boolean;
@@ -9,7 +12,6 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'update:visible', value: boolean): void;
-  (e: 'toast', payload: { message: string; type: 'success' | 'error' | 'info' }): void;
   (e: 'changed'): void;
   (e: 'logged-in'): void;
 }>();
@@ -73,16 +75,16 @@ watch(form, () => { testPassedAt.value = 0; }, { deep: true });
 const handleTest = async () => {
   const err = validate();
   if (err) {
-    emit('toast', { message: `❌ ${err}`, type: 'error' });
+    showToast(`❌ ${err}`, 'error');
     return;
   }
   testing.value = true;
   try {
     await buildClient().testConnection();
     testPassedAt.value = Date.now();
-    emit('toast', { message: '✓ 连接成功，WebDAV 服务可达', type: 'success' });
+    showToast('✓ 连接成功，WebDAV 服务可达', 'success');
   } catch (e: any) {
-    emit('toast', { message: `连接失败: ${e.message || e}`, type: 'error' });
+    showToast(`连接失败: ${e.message || e}`, 'error');
   } finally {
     testing.value = false;
   }
@@ -92,7 +94,7 @@ const handleTest = async () => {
 const handleLogin = async () => {
   const err = validate();
   if (err) {
-    emit('toast', { message: `❌ ${err}`, type: 'error' });
+    showToast(`❌ ${err}`, 'error');
     return;
   }
   // 💡 刚点过「测试连接」且参数未再改动 → 复用结果，免二次校验；
@@ -103,13 +105,13 @@ const handleLogin = async () => {
       await buildClient().testConnection();
       testPassedAt.value = Date.now();
     } catch (e: any) {
-      emit('toast', { message: `连接校验失败，已阻止保存: ${e.message || e}`, type: 'error' });
+      showToast(`连接校验失败，已阻止保存: ${e.message || e}`, 'error');
       return;
     } finally {
       testing.value = false;
     }
   } else {
-    emit('toast', { message: '⚡ 参数未变，已复用刚才的连接测试结果', type: 'info' });
+    showToast('⚡ 参数未变，已复用刚才的连接测试结果', 'info');
   }
   saveWebDavConfig({
     serverUrl: form.value.serverUrl.trim(),
@@ -121,7 +123,7 @@ const handleLogin = async () => {
   loggedIn.value = true;
   loggedInServer.value = form.value.serverUrl.trim();
   emit('changed');
-  emit('toast', { message: '🎉 登录成功，正在执行首次云端配置同步...', type: 'success' });
+  showToast('🎉 登录成功，正在执行首次云端配置同步...', 'success');
   emit('logged-in');
   emit('update:visible', false);
 };
@@ -130,7 +132,7 @@ const handleLogout = () => {
   clearWebDavConfig();
   loggedIn.value = false;
   emit('changed');
-  emit('toast', { message: '已退出登录并清除本地保存的 WebDAV 配置', type: 'info' });
+  showToast('已退出登录并清除本地保存的 WebDAV 配置', 'info');
 };
 </script>
 

@@ -4,13 +4,13 @@ import { generateProxyKeys, deriveEcdsaPublicKey, deriveEciesPublicKey } from '.
 import { strToU8, zip } from 'fflate';
 import { validatePemKey } from "../lib/validatePemKey";
 import { sanitizeKeyInput } from '../lib/key-normalize';
-import { inject } from 'vue';
 // 💡 ✨ 引入刚才升级好的安保网络层单例
 import { AgentClient } from '../lib/agent-client'; //
 import { readProxyConfig, probeDomains } from '../lib/proxy-health'; //
 // ☁️ 状态页推送节点名单统一取自 useNodes（单一数据源）
 import { useNodes } from '../composables/useNodes';
-const showNotification = inject<(message: string, type?: 'success' | 'error' | 'info') => void>('showNotification');
+import { useToast } from '../composables/useToast';
+const { showToast } = useToast();
 
 const props = defineProps<{
   visible: boolean;
@@ -20,7 +20,6 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'update:visible', value: boolean): void;
   (e: 'save', payload: { config: any; customStyle: string; customScript: string }): void;
-  (e: 'toast', payload: { message: string; type: 'success' | 'error' | 'info' }): void;
 }>();
 
 // ---- Tab 状态 ----
@@ -115,10 +114,10 @@ const handleManualStatusUpload = async () => { //
   const success = await triggerStatusPageUpload(statusPageUrl.value.trim(), statusPageToken.value.trim()); //
   if (success) { //
     statusPageSyncStatus.value = 'success'; //
-    emit('toast', { message: '监控状态页面数据同步成功！', type: 'success' }); //
+    showToast('监控状态页面数据同步成功！', 'success'); //
   } else { //
     statusPageSyncStatus.value = 'error'; //
-    emit('toast', { message: '同步失败，请检查接收端 URL 或 Token', type: 'error' }); //
+    showToast('同步失败，请检查接收端 URL 或 Token', 'error'); //
   } //
 }; //
 
@@ -168,12 +167,12 @@ const handleGenerateAllKeys = async () => { //
   try { //
     const keys = await generateProxyKeys(); //
     globalForm.value = { ecdsaPrivateKey: keys.controlEcdsaPrivate, ecdsaPublicKey: keys.agentEcdsaPublic, eciesPrivateKey: keys.controlEciesPrivate, eciesPublicKey: keys.agentEciesPublic }; //
-    emit('toast', { message: '密钥已成功生成', type: 'success' }); //
-  } catch (err: any) { emit('toast', { message: '生成失败: ' + err.message, type: 'error' }); } finally { isGenerating.value = false; } //
+    showToast('密钥已成功生成', 'success'); //
+  } catch (err: any) { showToast('生成失败: ' + err.message, 'error'); } finally { isGenerating.value = false; } //
 }; //
  //
 const downloadSingleFile = (content: string, fileName: string) => { //
-  if (!content) return emit('toast', { message: '内容为空', type: 'error' }); //
+  if (!content) return showToast('内容为空', 'error'); //
   const blob = new Blob([content], { type: 'text/plain' }); //
   const url = URL.createObjectURL(blob); //
   const a = document.createElement('a'); a.href = url; a.download = fileName; a.click(); URL.revokeObjectURL(url); //
@@ -181,12 +180,12 @@ const downloadSingleFile = (content: string, fileName: string) => { //
  //
 const handleDownloadBundle = () => { //
   const { ecdsaPublicKey, eciesPublicKey } = globalForm.value; //
-  if (!ecdsaPublicKey || !eciesPublicKey) return emit('toast', { message: '未找到已生成的公钥', type: 'error' }); //
+  if (!ecdsaPublicKey || !eciesPublicKey) return showToast('未找到已生成的公钥', 'error'); //
   zip({ "agent_ecdsa_pub.pem": strToU8(ecdsaPublicKey), "agent_ecies_pub.b64": strToU8(eciesPublicKey) }, (err, data) => { //
-    if (err) return emit('toast', { message: '打包失败', type: 'error' }); //
+    if (err) return showToast('打包失败', 'error'); //
     const url = URL.createObjectURL(new Blob([data as any], { type: 'application/zip' })); //
     const a = document.createElement('a'); a.href = url; a.download = 'agent_keys.zip'; a.click(); URL.revokeObjectURL(url); //
-    emit('toast', { message: '配置包已导出', type: 'success' }); //
+    showToast('配置包已导出', 'success'); //
   }); //
 }; //
 
@@ -216,12 +215,7 @@ const handleSaveSettings = () => { //
 
   // 🚫 站点池门禁：开启中转模式的前提是至少录入了一个中转站点
   if (proxyEnabled.value && proxyDomains.value.length === 0) {
-    const msg = '🚫 中转站点池为空：请先在「通用设置」中录入至少一个中转站点，再开启全局中转！';
-    if (showNotification) {
-      showNotification(msg, 'error');
-    } else {
-      emit('toast', { message: msg, type: 'error' });
-    }
+    showToast('🚫 中转站点池为空：请先在「通用设置」中录入至少一个中转站点，再开启全局中转！', 'error');
     activeTab.value = 'general';
     return;
   }
@@ -231,12 +225,7 @@ const handleSaveSettings = () => { //
   const hasChecking = activeTab.value === 'general' &&
     proxyDomains.value.some(d => domainStatuses.value[d] === 'checking');
   if (hasChecking) {
-    // 💡 优先走原装 emit 机制投递消息，如果存在注入的 showNotification 则做兜底，确保 100% 不崩
-    if (showNotification) {
-      showNotification('⏳ 探针仍在密集检测中，请稍等 1~2 秒状态刷新后再点击保存！', 'info');
-    } else {
-      emit('toast', { message: '⏳ 探针仍在密集检测中，请稍等 1~2 秒状态刷新后再点击保存！', type: 'info' });
-    }
+    showToast('⏳ 探针仍在密集检测中，请稍等 1~2 秒状态刷新后再点击保存！', 'info');
     return; // 刚性熔断，直接返回
   }
 

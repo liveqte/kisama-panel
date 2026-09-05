@@ -91,7 +91,7 @@ const viewerKind = ref<MediaKind>('image')
 
 async function viewMediaFile(file: any, kind: MediaKind) {
   if (file.size > 200 * 1024 * 1024) {
-    showToast('info', '文件大于200MB，无法预览')
+    showToast('文件大于200MB，无法预览', 'info')
     return
   }
   try {
@@ -103,7 +103,7 @@ async function viewMediaFile(file: any, kind: MediaKind) {
     viewerKind.value = kind
     showFileViewer.value = true
   } catch (err: any) {
-    showToast('error', `读取失败: ${err.message}`)
+    showToast(`读取失败: ${err.message}`, 'error')
   } finally {
     loading.value = false
   }
@@ -163,7 +163,7 @@ async function saveNewFile() {
   const targetDir = currentPath.value;
 
   if (!filename) {
-    showToast('error', '文件名不能为空');
+    showToast('文件名不能为空', 'error');
     return;
   }
 
@@ -188,10 +188,10 @@ async function saveNewFile() {
         content: textToBase64(content)
       });
     }
-    showToast('success', `文件 “${filename}” 创建成功`);
+    showToast(`文件 “${filename}” 创建成功`, 'success');
     refresh(); 
   } catch (err: any) {
-    showToast('error', `创建失败: ${err.message || '网络或网关故障'}`);
+    showToast(`创建失败: ${err.message || '网络或网关故障'}`, 'error');
     console.error('Upload failed:', err);
   }
 }
@@ -225,7 +225,7 @@ async function loadDirsForPicker(path: string, state: Ref<DirPickerState>) {
     state.value.dirs = (res.files || []).filter(f => isDirectory(f))
     state.value.currentPath = path
   } catch (err: any) {
-    showToast('error',`加载目录失败: ${err.message}`)
+    showToast(`加载目录失败: ${err.message}`, 'error')
   }
 }
 
@@ -276,7 +276,7 @@ async function loadFiles(path?: string) {
     selectedFiles.value.clear()
   } catch (err: any) {
     console.error(`[FileManager] 请求失败:`, err)
-    showToast('error',`加载目录失败: ${err.message}`)
+    showToast(`加载目录失败: ${err.message}`, 'error')
   } finally {  // 🎯 修正为 finally
     loading.value = false
   }
@@ -382,9 +382,9 @@ async function createNewFolder() {
   try {
     await client.value!.createDirectory(targetPath)
     refresh()
-    showToast('success', `文件夹 “${folderName}” 创建成功`)
+    showToast(`文件夹 “${folderName}” 创建成功`, 'success')
   } catch (err: any) {
-    showToast('error', `创建失败：${err.message}`)
+    showToast(`创建失败：${err.message}`, 'error')
   }
 }
 
@@ -412,9 +412,9 @@ async function confirmDelete() {
       await client.value!.deleteFiles(paths)
     }
     refresh()
-    showToast('success', `成功删除 ${count} 个项目`)
+    showToast(`成功删除 ${count} 个项目`, 'success')
   } catch (err: any) {
-    showToast('error', `删除失败：${err.message}`)
+    showToast(`删除失败：${err.message}`, 'error')
   }
 }
 function deleteSingle(file: any) {
@@ -447,16 +447,16 @@ async function doRename() {
   newName.value = ''
 
   if (oldPath === newPath) {
-    showToast('info', '文件名未改变', 2000)
+    showToast('文件名未改变', 'info', 2000)
     return
   }
 
   try {
     await client.value!.moveFiles({ [oldPath]: newPath })
     refresh()
-    showToast('success', `重命名成功：${renameTarget.value.name} → ${newNameTrim}`)
+    showToast(`重命名成功：${renameTarget.value.name} → ${newNameTrim}`, 'success')
   } catch (err: any) {
-    showToast('error', `重命名失败：${err.message}`)
+    showToast(`重命名失败：${err.message}`, 'error')
   } finally {
     renameTarget.value = null
   }
@@ -464,7 +464,7 @@ async function doRename() {
 
 async function downloadFile(file: any) {
   if (isDirectory(file)) {
-    showToast('info','暂不支持下载文件夹')
+    showToast('暂不支持下载文件夹', 'info')
     return
   }
   try {
@@ -477,7 +477,7 @@ async function downloadFile(file: any) {
     a.click()
     URL.revokeObjectURL(url)
   } catch (err: any) {
-    showToast('error',`下载失败: ${err.message}`)
+    showToast(`下载失败: ${err.message}`, 'error')
   }
 }
 
@@ -506,7 +506,7 @@ async function handleUpload(e: Event) {
     const useRaw = isVersionAtLeast(agentVersion.value, '0.3.0');
     if (file.size > CHUNK_SIZE) {
       totalChunksCount.value = Math.ceil(file.size / CHUNK_SIZE)
-      showToast('info', useRaw ? `大文件自动建立裸字节切片(共 ${totalChunksCount.value} 块)...` : `文件较大，正在分块编码上传 (共 ${totalChunksCount.value} 块)...`, 3000)
+      showToast(useRaw ? `大文件自动建立裸字节切片(共 ${totalChunksCount.value} 块)...` : `文件较大，正在分块编码上传 (共 ${totalChunksCount.value} 块)...`, 'info', 3000)
     }
 
     await uploadFileInChunks(client.value!, currentPath.value, file, useRaw, (p) => {
@@ -519,13 +519,13 @@ async function handleUpload(e: Event) {
     })
 
     if (file.size <= CHUNK_SIZE) {
-      showToast('success', `文件 “${file.name}” 上传成功`)
+      showToast(`文件 “${file.name}” 上传成功`, 'success')
     } else {
-      showToast('success', `大文件 “${file.name}” 上传并最终安全合并！`)
+      showToast(`大文件 “${file.name}” 上传并最终安全合并！`, 'success')
     }
     refresh()
   } catch (err: any) {
-    showToast('error', `上传失败: ${err.message || '网络或接口故障'}`)
+    showToast(`上传失败: ${err.message || '网络或接口故障'}`, 'error')
     console.error('Upload Error:', err)
   } finally {
     input.value = ''
@@ -537,7 +537,7 @@ async function handleUpload(e: Event) {
 async function viewFileContent(file: any) {
   if (isDirectory(file)) return
   if (file.size > 1024 * 1024) {
-    showToast('info','文件大于1MB，无法预览')
+    showToast('文件大于1MB，无法预览', 'info')
     return
   }
   try {
@@ -547,7 +547,7 @@ async function viewFileContent(file: any) {
     editableContent.value = res.content   
     showFileContentDialog.value = true
   } catch (err: any) {
-    showToast('error',`读取失败: ${err.message}`)
+    showToast(`读取失败: ${err.message}`, 'error')
   }
 }
 
@@ -577,11 +577,11 @@ async function saveAndClosePreview() {
       });
       if (!res || res.status !== 'ok') throw new Error(res?.message || '服务器保存失败');
     }
-    showToast('success', `文件 “${filename}” 保存成功`)
+    showToast(`文件 “${filename}” 保存成功`, 'success')
     refresh()                    
     showFileContentDialog.value = false
   } catch (err: any) {
-    showToast('error',`保存失败: ${err.message}`)
+    showToast(`保存失败: ${err.message}`, 'error')
   }
 }
 
@@ -633,9 +633,9 @@ async function doSetPermission() {
   try {
     await client.value!.setFileAuthority({ [target.path]: mode })
     refresh()
-    showToast('success', `权限设置成功：${target.name} → ${mode}`)
+    showToast(`权限设置成功：${target.name} → ${mode}`, 'success')
   } catch (err: any) {
-    showToast('error', `权限设置失败：${err.message}`)
+    showToast(`权限设置失败：${err.message}`, 'error')
   }
 }
 
@@ -662,7 +662,7 @@ async function doCut() {
   for (const file of targets) {
     const destPath = joinPath(dest, file.name)
     if (file.path === destPath) {
-      showToast('info', '源路径与目标路径相同，操作取消', 2000)
+      showToast('源路径与目标路径相同，操作取消', 'info', 2000)
       return
     }
     mappings[file.path] = destPath
@@ -670,9 +670,9 @@ async function doCut() {
   try {
     await client.value!.moveFiles(mappings)
     refresh()
-    showToast('success', `成功剪切 ${targets.length} 个项目到 ${dest}`)
+    showToast(`成功剪切 ${targets.length} 个项目到 ${dest}`, 'success')
   } catch (err: any) {
-    showToast('error', `剪切失败：${err.message}`)
+    showToast(`剪切失败：${err.message}`, 'error')
   }
 }
 
@@ -723,9 +723,9 @@ async function doCopy() {
     }
     await client.value!.copyFiles(mappings)
     refresh()
-    showToast('success', `成功复制 ${targets.length} 个项目到 ${destDir}`)
+    showToast(`成功复制 ${targets.length} 个项目到 ${destDir}`, 'success')
   } catch (err: any) {
-    showToast('error', `复制失败：${err.message}`)
+    showToast(`复制失败：${err.message}`, 'error')
   }
 }
 

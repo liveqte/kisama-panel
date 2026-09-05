@@ -32,8 +32,6 @@ const { toastState, showToast } = useToast();
 // 🔔 通知中心：公告 + toast 历史
 import NotificationCenter from './components/NotificationCenter.vue';
 import RecycleBin from './components/RecycleBin.vue';
-import { useNotificationCenter } from './composables/useNotificationCenter';
-const { addNotification } = useNotificationCenter();
 
 // 💡 ✨ 2. 新增：记录当前正在执行后台更新的节点 ID 集合（用于防止用户高频连击）
 const updatingNodeIds = ref<Set<string>>(new Set());
@@ -172,22 +170,6 @@ const handleSaveGlobalSettings = (payload: { config: any; customStyle: string; c
 };
 
 const editNode = ref<NodeFormData | null>(null);
-
-// ⚡ 【重命名落地】：将 App.vue 原有局部的基础 Toast 升级改名为独立 notification 变量
-const notification = ref<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
-
-// ⚡ 【重命名落地】：原有本地方网 showToast 改名为 showNotification，用于触发特定的独立右下角通知
-const showNotification = (message: string, type: 'success' | 'error' | 'info' = 'info') => {
-  notification.value = { message, type };
-  addNotification({ kind: 'toast', type, message });
-  setTimeout(() => notification.value = null, 3000);
-};
-provide('showNotification', showNotification);
-
-// 子组件通过 @toast 回调时，直接顺畅投递给全新全局 showToast
-const handleToast = (payload: { message: string; type: 'success' | 'error' | 'info' }) => {
-  showToast(payload.message, payload.type); 
-};
 
 // 🔥 修复 2️⃣：添加参数 + 传递给 addNode
 const handleAddSubmit = async (data: NodeFormData) => {
@@ -473,18 +455,15 @@ const getTerminalWsUrl = (node: AgentNode) => {
     <AgentDownload 
       v-if="showAgentDownload" 
       :global-config="globalConfig" 
-      @close="showAgentDownload = false" 
-      @toast="handleToast"
+      @close="showAgentDownload = false"
     />
     <Setting
       v-model:visible="showGlobalSettings"
       :global-config="globalConfig"
       @save="handleSaveGlobalSettings"
-      @toast="handleToast"
     />
     <WebDavLogin
       v-model:visible="showWebDavLogin"
-      @toast="handleToast"
       @changed="refreshWebDavLoginState"
       @logged-in="handleInitialCloudSync"
     />
@@ -523,12 +502,6 @@ const getTerminalWsUrl = (node: AgentNode) => {
       />
       
     </main>
-
-    <Transition name="fade">
-      <div v-if="notification" class="toast" :class="notification.type">
-        {{ notification.message }}
-      </div>
-    </Transition>
 
     <Transition name="global-toast">
       <div v-if="toastState.show" class="global-toast" :class="toastState.type">
@@ -1086,28 +1059,6 @@ body {
   margin-bottom: 20px;
 }
 
-/* ============ 右下角系统 Toast 通知 ============ */
-.toast {
-  position: fixed;
-  bottom: 24px;
-  right: 24px;
-  padding: 14px 24px;
-  border-radius: 40px;
-  background: var(--btn-bg);
-  border: 1px solid var(--border);
-  box-shadow: var(--shadow-lg);
-  color: var(--text);
-  z-index: 2000;
-  font-weight: 500;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  animation: toastSlideIn 0.3s ease;
-}
-.toast.success { border-left: 6px solid var(--success); }
-.toast.error { border-left: 6px solid var(--danger); }
-.toast.info { border-left: 6px solid var(--primary); }
-
 /* ============ ✨ 新增：高维全局统一胶囊样式的 Toast 展现 ============ */
 .global-toast {
   position: fixed;
@@ -1149,11 +1100,6 @@ body {
 @keyframes modalSlideIn {
   from { opacity: 0; transform: translateY(10px); }
   to { opacity: 1; transform: translateY(0); }
-}
-
-@keyframes toastSlideIn {
-  from { transform: translateX(100%); opacity: 0; }
-  to { transform: translateX(0); opacity: 1; }
 }
 
 /* Vue 内置 Transition 路由过渡态控制 */
