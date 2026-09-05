@@ -904,7 +904,7 @@ function doDestConfirm() {
 
 <style scoped>
 /* 保持原有文件管理表格与弹窗样式，已剔除 .global-toast 等样式块 */
-.filemanager-overlay { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.5); backdrop-filter: blur(8px); display: flex; align-items: center; justify-content: center; z-index: 1001; padding: 40px; }
+.filemanager-overlay { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.5); backdrop-filter: blur(8px); display: flex; align-items: center; justify-content: center; z-index: var(--z-modal-base); padding: 40px; }
 .filemanager-modal { width: 100%; max-width: 1100px; height: 80vh; background: var(--card); border-radius: 16px; box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.25); display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--border); color: var(--text); }
 .fm-header { display: flex; justify-content: space-between; align-items: center; padding: 18px 24px; background: var(--header-bg); border-bottom: 1px solid var(--border); }
 .fm-title { font-size: 1.1rem; font-weight: 700; color: var(--text); display: flex; align-items: center; gap: 10px; }

@@ -55,7 +55,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.viewer-overlay { position: fixed; inset: 0; z-index: 2100; background: rgba(2, 6, 23, 0.92); display: flex; flex-direction: column; }
+.viewer-overlay { position: fixed; inset: 0; z-index: var(--z-drawer); background: rgba(2, 6, 23, 0.92); display: flex; flex-direction: column; }
 .viewer-toolbar { display: flex; align-items: center; justify-content: space-between; padding: 14px 24px; color: #e2e8f0; background: rgba(15, 23, 42, 0.6); border-bottom: 1px solid rgba(148, 163, 184, 0.2); }
 .viewer-name { font-size: 1rem; font-weight: 700; word-break: break-all; }
 .viewer-close { background: transparent; border: none; font-size: 1.5rem; cursor: pointer; color: #94a3b8; padding: 4px 10px; border-radius: 8px; line-height: 1; transition: all 0.2s ease; }

@@ -107,7 +107,7 @@ const formatTime = (time: number) => {
   position: fixed;
   inset: 0;
   background: rgba(15, 23, 42, 0.4);
-  z-index: 2100;
+  z-index: var(--z-drawer);
 }
 
 .nc-drawer {
@@ -120,7 +120,7 @@ const formatTime = (time: number) => {
   background: var(--card);
   border-right: 1px solid var(--border);
   box-shadow: var(--shadow-lg);
-  z-index: 2101;
+  z-index: calc(var(--z-drawer) + 1);
   display: flex;
   flex-direction: column;
 }

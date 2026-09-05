@@ -1,6 +1,6 @@
 <script setup lang="ts">
 //动态导入依赖
-import { defineAsyncComponent } from 'vue';
+import { reactive, defineAsyncComponent } from 'vue';
 import { ref , watch, onMounted, onUnmounted, provide } from 'vue';
 import { useNodes } from './composables/useNodes';
 // 1. 引入守护进程
@@ -288,72 +288,43 @@ const handleSyncAll = async () => {
     showToast('部分节点同步失败', 'error');
   }
 };
-//-----终端功能
-const showTerminal = ref(false);
-const selectedTerminalNode = ref<AgentNode | null>(null);
-// 🔹 新增：全能终端状态
-const showTerminal2 = ref(false);
-const selectedTerminal2Node = ref<AgentNode | null>(null);
+// ===== 弹窗开窗注册表：6 组 show/selected ref 与 6 个开窗工厂收敛为一张表 =====
+type PanelName = 'terminal' | 'terminal2' | 'fileManager' | 'taskManager' | 'aiPrompt' | 'argoTunnel';
+const panels = reactive<Record<PanelName, { visible: boolean; node: AgentNode | null }>>({
+  terminal: { visible: false, node: null },
+  terminal2: { visible: false, node: null },
+  fileManager: { visible: false, node: null },
+  taskManager: { visible: false, node: null },
+  aiPrompt: { visible: false, node: null },
+  argoTunnel: { visible: false, node: null },
+});
 
-function openTerminal(nodeId: string) {
+function openPanel(name: PanelName, nodeId: string, prepare?: (node: AgentNode) => AgentNode | void) {
   const node = nodes.value.find(n => n.id === nodeId);
-  if (node) {
-    selectedTerminalNode.value = node;
-    showTerminal.value = true;
-  }
+  if (!node) return;
+  const resolved = prepare?.(node) || node;
+  // terminal2 持有节点副本（终端内部会改写自身状态，避免污染列表数据）
+  panels[name].node = name === 'terminal2' ? { ...resolved } : resolved;
+  panels[name].visible = true;
 }
-function openTerminal2(nodeId: string) {
-  const node = nodes.value.find(n => n.id === nodeId);
-  if (node) {
-    selectedTerminal2Node.value = { ...node };
-    terminalWsUrl.value = getTerminalWsUrl(node);
-    showTerminal2.value = true;
-    showToast(`🚀 打开全能终端: ${node.name}`, 'info');
-  }
-}
-// 状态定义
-const showFileManager = ref(false)                        // ✅ 新增
-const selectedFileNode = ref<AgentNode | null>(null)      // ✅ 新增
 
-// 打开文件管理器的方法
-function openFileManager(nodeId: string) {
-  const node = nodes.value.find(n => n.id === nodeId)
-  if (node) {
-    selectedFileNode.value = node
-    showFileManager.value = true
-  }
-}
-const showTaskManager = ref(false)
-const selectedTaskNode = ref<AgentNode | null>(null)
+// 关窗即清空选中节点 → v-if 真卸载，修复弹窗组件常驻内存（TaskManager 快照 Map 只增不减）
+(Object.keys(panels) as PanelName[]).forEach(name => {
+  watch(() => panels[name].visible, (v) => {
+    if (!v) panels[name].node = null;
+  });
+});
 
-function openTaskManager(nodeId: string) {
-  const node = nodes.value.find(n => n.id === nodeId)
-  if (node) {
-    selectedTaskNode.value = node
-    showTaskManager.value = true
-  }
-}
-const showAiPrompt = ref(false)
-const selectedAiNode = ref<AgentNode | null>(null)
-
-function openAiPrompt(nodeId: string) {
-  const node = nodes.value.find(n => n.id === nodeId)
-  if (node) {
-    selectedAiNode.value = node
-    showAiPrompt.value = true
-  }
-}
-// 🌐 内网映射（Argo 临时隧道）
-const showArgoTunnel = ref(false)
-const selectedArgoNode = ref<AgentNode | null>(null)
-
-function openArgoTunnel(nodeId: string) {
-  const node = nodes.value.find(n => n.id === nodeId)
-  if (node) {
-    selectedArgoNode.value = node
-    showArgoTunnel.value = true
-  }
-}
+const openTerminal = (nodeId: string) => openPanel('terminal', nodeId);
+const openTerminal2 = (nodeId: string) => openPanel('terminal2', nodeId, (node) => {
+  terminalWsUrl.value = getTerminalWsUrl(node);
+  showToast(`🚀 打开全能终端: ${node.name}`, 'info');
+});
+const openFileManager = (nodeId: string) => openPanel('fileManager', nodeId);
+const openTaskManager = (nodeId: string) => openPanel('taskManager', nodeId);
+const openAiPrompt = (nodeId: string) => openPanel('aiPrompt', nodeId);
+const openArgoTunnel = (nodeId: string) => openPanel('argoTunnel', nodeId);
+const closePanel = (name: PanelName) => { panels[name].visible = false; panels[name].node = null; };
 //任务守护
 onMounted(() => {
   initTheme();
@@ -514,49 +485,49 @@ const getTerminalWsUrl = (node: AgentNode) => {
   </div>
 
   <Terminal
-    v-if="selectedTerminalNode"
-    v-model:visible="showTerminal"
-    :node="selectedTerminalNode"
+    v-if="panels.terminal.node"
+    v-model:visible="panels.terminal.visible"
+    :node="panels.terminal.node"
     :global-config="globalConfig"
-    @close="showTerminal = false"
+    @close="closePanel('terminal')"
   />
   <FileManager
-    v-if="selectedFileNode"
-    v-model:visible="showFileManager"
-    :node="selectedFileNode"
+    v-if="panels.fileManager.node"
+    v-model:visible="panels.fileManager.visible"
+    :node="panels.fileManager.node"
     :global-config="globalConfig"
-    @close="showFileManager = false"
+    @close="closePanel('fileManager')"
   />
   <TaskManager
-    v-if="selectedTaskNode"
-    v-model:visible="showTaskManager"
-    :node="selectedTaskNode"
+    v-if="panels.taskManager.node"
+    v-model:visible="panels.taskManager.visible"
+    :node="panels.taskManager.node"
     :global-config="globalConfig"
-    @close="showTaskManager = false"
+    @close="closePanel('taskManager')"
   />
   <AiPrompt
-    v-if="selectedAiNode"
-    v-model:visible="showAiPrompt"
-    :node="selectedAiNode"
+    v-if="panels.aiPrompt.node"
+    v-model:visible="panels.aiPrompt.visible"
+    :node="panels.aiPrompt.node"
     :global-config="globalConfig"
-    @close="showAiPrompt = false"
+    @close="closePanel('aiPrompt')"
   />
   <ArgoTunnel
-    v-if="selectedArgoNode"
-    v-model:visible="showArgoTunnel"
-    :node="selectedArgoNode"
+    v-if="panels.argoTunnel.node"
+    v-model:visible="panels.argoTunnel.visible"
+    :node="panels.argoTunnel.node"
     :global-config="globalConfig"
-    @close="showArgoTunnel = false"
+    @close="closePanel('argoTunnel')"
   />
   <Terminal2
-    v-if="showTerminal2 && selectedTerminal2Node"
-    v-model:visible="showTerminal2"
-    :node="selectedTerminal2Node"
+    v-if="panels.terminal2.node"
+    v-model:visible="panels.terminal2.visible"
+    :node="panels.terminal2.node"
     :global-config="globalConfig"
-    :node-id="selectedTerminal2Node.id"
-    :node-name="selectedTerminal2Node.name"
+    :node-id="panels.terminal2.node.id"
+    :node-name="panels.terminal2.node.name"
     :ws-url="terminalWsUrl"
-    @close="() => { showTerminal2 = false; selectedTerminal2Node = null; }"
+    @close="closePanel('terminal2')"
   />
   <UpdateModal
     v-if="showUpdateModal && targetUpdateNode"
@@ -575,6 +546,13 @@ const getTerminalWsUrl = (node: AgentNode) => {
    ======================================================== */
 :root {
   color-scheme: light;
+
+  /* ============ 弹层 z-index 阶梯（全站唯一登记处，弹窗/抽屉统一引用） ============ */
+  --z-modal-base: 1000;   /* 普通页面级弹窗（终端/文件管理器/任务管理等重工作区） */
+  --z-fab: 1500;          /* 悬浮按钮（回收站/通知中心入口） */
+  --z-drawer: 2100;       /* 右侧抽屉（回收站/通知中心） */
+  --z-dialog: 2200;       /* 确认对话框（永远盖过抽屉与普通弹窗） */
+  --z-toast: 9999;        /* 全局 toast / 全屏预览 */
 
   --bg: #f5f7fa;
   --card: #ffffff;
@@ -1010,7 +988,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 1000;
+  z-index: var(--z-modal-base);
   padding: 20px;
 }
 
@@ -1078,7 +1056,7 @@ body {
   gap: 12px;
   font-size: 1rem;
   font-weight: 500;
-  z-index: 9999;
+  z-index: var(--z-toast);
   pointer-events: none;
   backdrop-filter: blur(8px);
   border: 1px solid rgba(255, 255, 255, 0.1);

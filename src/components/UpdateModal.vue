@@ -428,7 +428,7 @@ const handleCancel = () => {
 .readonly-style { background-color: var(--surface-2); cursor: not-allowed; border-style: dashed; }
 
 /* 远程资产浏览器浮层 */
-.picker-overlay { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.4); backdrop-filter: blur(4px); display: flex; align-items: center; justify-content: center; z-index: 2200; }
+.picker-overlay { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.4); backdrop-filter: blur(4px); display: flex; align-items: center; justify-content: center; z-index: var(--z-dialog); }
 .picker-container { background: var(--card); border-radius: 16px; padding: 20px; width: 500px; max-height: 75vh; box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.25); display: flex; flex-direction: column; gap: 14px; border: 1px solid var(--border); }
 .picker-header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
 .picker-header h5 { font-size: 1.05rem; font-weight: 600; color: var(--text); }

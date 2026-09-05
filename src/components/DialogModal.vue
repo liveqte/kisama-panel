@@ -1,12 +1,19 @@
 <!-- src/components/DialogModal.vue -->
 <script setup lang="ts">
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   modelValue: boolean
   title?: string
   width?: 'small' | 'medium' | 'large'
   confirmText?: string
   cancelText?: string
-}>()
+  /** modal=居中对话框（默认）；drawer=右侧抽屉 */
+  variant?: 'modal' | 'drawer'
+  /** 是否渲染底部确认/取消区（默认 true；传 actions 插槽可完全自定义内容） */
+  showFooter?: boolean
+}>(), {
+  variant: 'modal',
+  showFooter: true,
+})
 
 const emit = defineEmits<{
   (e: 'update:modelValue', value: boolean): void
@@ -27,8 +34,8 @@ function confirm() {
 <template>
   <Teleport to="body">
     <Transition name="fade">
-      <div v-if="modelValue" class="dialog-overlay" @click.self="close">
-        <div class="dialog-content" :class="width">
+      <div v-if="modelValue" class="dialog-overlay" :class="[variant, width]" @click.self="close">
+        <div class="dialog-content" :class="[variant, width]">
           <div class="dialog-header">
             <h3 v-if="title">{{ title }}</h3>
             <button class="close-btn" @click="close">✕</button>
@@ -36,7 +43,7 @@ function confirm() {
           <div class="dialog-body">
             <slot />
           </div>
-          <div class="dialog-footer">
+          <div v-if="showFooter" class="dialog-footer">
             <slot name="actions">
               <button class="btn secondary" @click="close">{{ cancelText || '取消' }}</button>
               <button class="btn primary" @click="confirm">{{ confirmText || '确定' }}</button>
@@ -49,6 +56,7 @@ function confirm() {
 </template>
 
 <style scoped>
+/* z-index 统一走 :root 变量（App.vue 集中定义），确认弹窗永远盖过抽屉与普通弹窗 */
 .dialog-overlay {
   position: fixed;
   inset: 0;
@@ -57,8 +65,13 @@ function confirm() {
   display: flex;
   align-items: center;
   justify-content: center;
-  /* 2200：需盖过通知/回收站抽屉（2100/2101），确认弹窗永远最顶层 */
-  z-index: 2200;
+  z-index: var(--z-dialog);
+}
+.dialog-overlay.drawer {
+  justify-content: flex-end;
+  align-items: stretch;
+  background: rgba(0, 0, 0, 0.35);
+  z-index: var(--z-drawer);
 }
 .dialog-content {
   background: var(--card);
@@ -82,6 +95,22 @@ function confirm() {
   max-width: 1600px;
   height: 85vh;
   max-height: 85vh;
+}
+/* 右侧抽屉形态：全高贴边滑入，宽度自适应内容 */
+.dialog-content.drawer {
+  min-width: 360px;
+  max-width: min(480px, 92vw);
+  height: 100%;
+  max-height: 100%;
+  border-radius: 0;
+  border-top: none;
+  border-bottom: none;
+  border-right: none;
+  animation: drawer-in 0.25s ease;
+}
+@keyframes drawer-in {
+  from { transform: translateX(30px); opacity: 0; }
+  to { transform: translateX(0); opacity: 1; }
 }
 .dialog-header {
   display: flex;
