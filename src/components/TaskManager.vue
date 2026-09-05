@@ -3,6 +3,11 @@ import { ref, computed, watch } from 'vue'
 import { AgentClient } from '../lib/agent-client'
 import type { AgentNode, OnetimeTaskLog ,CronTaskLog } from '../types'
 import { useNodes } from '../composables/useNodes'
+import { useToast } from '../composables/useToast'
+import { useConfirm } from '../composables/useConfirm'
+
+const { showToast } = useToast()
+const { confirmDialog } = useConfirm()
 
 const props = defineProps<{
   node: AgentNode
@@ -213,17 +218,17 @@ async function saveOnetime() {
     updateNode(props.node.id, { onetimeTasks: onetimeTasks.value })
     await loadAllData() 
   } catch (err: any) {
-    alert(`保存失败: ${err.message}`)
+    showToast(`保存失败: ${err.message}`, 'error')
   }
 }
 
 async function triggerOnetime() {
-  if (!confirm('确定立即执行所有启动任务吗？')) return
+  if (!(await confirmDialog({ title: '执行启动任务', message: '确定立即执行所有启动任务吗？' }))) return
   try {
     await client.value!.triggerOneTimeTasks()
     await loadAllData()
   } catch (err: any) {
-    alert(`执行失败: ${err.message}`)
+    showToast(`执行失败: ${err.message}`, 'error')
   }
 }
 
@@ -247,12 +252,12 @@ function addCronTask() {
   const cmd = cronInputCmd.value.trim()
   
   if (!expr || !cmd) {
-    alert('请填写 Cron 表达式和命令')
+    showToast('请填写 Cron 表达式和命令', 'info')
     return
   }
   
   if (!validateCronExpr(expr)) {
-    alert('Cron 表达式格式无效，请使用标准5位格式：分 时 日 月 周')
+    showToast('Cron 表达式格式无效，请使用标准5位格式：分 时 日 月 周', 'info')
     return
   }
   
@@ -277,13 +282,13 @@ async function saveCron() {
     await loadAllData()
     console.log('定时任务已保存并同步状态')
   } catch (err: any) {
-    alert(`保存失败: ${err.message}`)
+    showToast(`保存失败: ${err.message}`, 'error')
   }
 }
 
 // -------------------- 日志操作 --------------------
 async function clearLogs(type: 'onetime' | 'cron') {
-  if (!confirm(`确定清空${type === 'onetime' ? '启动任务' : '定时任务'}日志吗？`)) return
+  if (!(await confirmDialog({ title: '清空日志', message: `确定清空${type === 'onetime' ? '启动任务' : '定时任务'}日志吗？`, danger: true }))) return
   try {
     if (type === 'onetime') {
       await client.value!.clearOneTimeLogs()
@@ -296,7 +301,7 @@ async function clearLogs(type: 'onetime' | 'cron') {
     }
     await loadAllData()
   } catch (err: any) {
-    alert(`清空失败: ${err.message}`)
+    showToast(`清空失败: ${err.message}`, 'error')
   }
 }
 

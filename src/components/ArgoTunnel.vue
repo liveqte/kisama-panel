@@ -6,6 +6,9 @@
 <script setup lang="ts">
 import { ref, watch, computed } from 'vue';
 import { AgentClient, type ArgoTunnel } from '../lib/agent-client';
+import { useConfirm } from '../composables/useConfirm';
+
+const { confirmDialog } = useConfirm();
 import type { AgentNode } from '../types';
 
 const props = defineProps<{
@@ -109,7 +112,14 @@ const handleCreate = async () => {
 
 const handleDelete = async (t: ArgoTunnel) => {
   if (deletingDomains.value.has(t.tunnel_domain)) return;
-  if (!confirm(`确定删除隧道？\n\n域名: ${t.tunnel_domain}\n端口: ${t.port}\n\n删除后该公网域名将立即失效，且不可恢复。`)) return;
+  if (!(await confirmDialog({
+    title: '删除隧道',
+    message: `域名: ${t.tunnel_domain}
+端口: ${t.port}
+
+删除后该公网域名将立即失效，且不可恢复。`,
+    danger: true,
+  }))) return;
   deletingDomains.value.add(t.tunnel_domain);
   try {
     const client = buildClient();

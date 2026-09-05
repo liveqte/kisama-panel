@@ -2,6 +2,9 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { validatePemKey } from '../lib/validatePemKey'
+import { useToast } from '../composables/useToast'
+
+const { showToast } = useToast()
 import type { NodeFormData } from '../types' // [新增] 引入刚刚定义的公共类型
 
 const props = defineProps<{
@@ -61,7 +64,7 @@ watch(
 
 const handleSubmit = () => {
   if (!form.value.name.trim() || !form.value.domain.trim()) {
-    alert('请填写节点名称和 Domain')
+    showToast('请填写节点名称和 Domain', 'info')
     return
   }
 

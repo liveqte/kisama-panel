@@ -7,10 +7,12 @@ import { sanitizeKeyInput } from '../lib/key-normalize';
 // 💡 ✨ 引入刚才升级好的安保网络层单例
 import { AgentClient } from '../lib/agent-client'; //
 import { readProxyConfig, probeDomains } from '../lib/proxy-health'; //
+import { useConfirm } from '../composables/useConfirm';
 // ☁️ 状态页推送节点名单统一取自 useNodes（单一数据源）
 import { useNodes } from '../composables/useNodes';
 import { useToast } from '../composables/useToast';
 const { showToast } = useToast();
+const { confirmDialog } = useConfirm();
 
 const props = defineProps<{
   visible: boolean;
@@ -62,9 +64,9 @@ const checkAllDomains = () => {
 const addProxyDomain = () => { //
   let url = newDomainInput.value.trim(); //
   if (!url) return; //
-  if (!url.startsWith('https://')) { alert('中转连接域名必须以 https:// 开头！'); return; } //
+  if (!url.startsWith('https://')) { showToast('中转连接域名必须以 https:// 开头！', 'info'); return; } //
   url = url.replace(/\/+$/, ''); //
-  if (proxyDomains.value.includes(url)) { alert('请勿重复添加。'); return; } //
+  if (proxyDomains.value.includes(url)) { showToast('请勿重复添加。', 'info'); return; } //
   proxyDomains.value.push(url); //
   newDomainInput.value = ''; //
   // 💡 设置页内同样豁免门禁：开关已打开但尚未保存时也要即时探测出可用状态
@@ -162,7 +164,7 @@ watch(() => props.visible, (val) => { //
 
 // ---- 密钥核心方法 ----
 const handleGenerateAllKeys = async () => { //
-  if (!confirm('确定要生成新的密钥对吗？')) return; //
+  if (!(await confirmDialog({ title: '生成新密钥对', message: '确定要生成新的密钥对吗？生成后旧密钥将失效，已部署的探针需要同步更新公钥。', danger: true }))) return; //
   isGenerating.value = true; //
   try { //
     const keys = await generateProxyKeys(); //

@@ -176,7 +176,7 @@ const handlePickerItemClick = async (item: any) => {
     await pickerEnter(`${base}/${item.name}/`);
   } else {
     if (!isFileCompliantWithTrack(item.name)) {
-      alert(`⚠️ 策略拒绝：当前处于 ${detectedType.value.toUpperCase()} 体系，您只能指定并覆盖与之对等的脚本或组件包！`);
+      showToast(`⚠️ 策略拒绝：当前处于 ${detectedType.value.toUpperCase()} 体系，您只能指定并覆盖与之对等的脚本或组件包！`, 'error');
       return;
     }
     
@@ -211,11 +211,11 @@ onMounted(() => {
 
 const handleConfirm = () => {
   if (detectedType.value === 'unknown') {
-    alert('请先手动选择该节点的运行环境类型！');
+    showToast('请先手动选择该节点的运行环境类型！', 'info');
     return;
   }
   if (!selectedPrimaryFile.value) {
-    alert('请先指定需要覆盖的核心主文件名！');
+    showToast('请先指定需要覆盖的核心主文件名！', 'info');
     return;
   }
   

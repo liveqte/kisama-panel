@@ -23,6 +23,9 @@ import { webdavLinkStatus, webdavLinkMessage, reportWebDavLink } from './lib/web
 import { buildFullBackupBundle, applyFullBackupBundle, runConfigSync } from './lib/configsync'; // ☁️ 配置云同步引擎
 import { injectCustomStyle, injectCustomScript } from './lib/runtime-inject'; // 🎨 自定义样式/脚本注入器
 import { isVersionAtLeast } from './lib/version'; // 🏷️ 版本号比较（统一走 lib/version）
+import DialogModal from './components/DialogModal.vue';
+import { useConfirm, resolveConfirm } from './composables/useConfirm';
+const { confirmState, confirmDialog } = useConfirm();
 import { version as panelVersion } from '../package.json'; // 🏷️ 面板版本号（与 package.json 保持同步）
 
 // 💡 ✨【接入全新全局组合式通知中心】
@@ -262,8 +265,8 @@ const handleImport = (e: Event) => {
         
         // ⚡ 强约束提示：由于 Setting 设置弹窗打开时会读取 LocalStorage 状态，
         // 提示用户刷新可以确保 Setting 面板里的开关完全对齐刚导入的最新的状态数据。
-        setTimeout(() => {
-          if (confirm('控制面板全量配置已导入成功，建议刷新页面以彻底刷新表单状态，是否立即刷新？')) {
+        setTimeout(async () => {
+          if (await confirmDialog({ title: '导入成功', message: '控制面板全量配置已导入成功，建议刷新页面以彻底刷新表单状态，是否立即刷新？' })) {
             window.location.reload();
           }
         }, 800);
@@ -529,6 +532,18 @@ const getTerminalWsUrl = (node: AgentNode) => {
     :ws-url="terminalWsUrl"
     @close="closePanel('terminal2')"
   />
+  <!-- ⚠️ 全局确认弹窗 Host：useConfirm 的 Promise 化 confirmDialog() 渲染载体 -->
+  <DialogModal
+    v-model="confirmState.visible"
+    :title="confirmState.opts?.title"
+    :confirm-text="confirmState.opts?.confirmText"
+    :cancel-text="confirmState.opts?.cancelText"
+    :danger="confirmState.opts?.danger"
+    @confirm="resolveConfirm(true)"
+    @cancel="resolveConfirm(false)"
+  >
+    <p style="white-space: pre-wrap; line-height: 1.7;">{{ confirmState.opts?.message }}</p>
+  </DialogModal>
   <UpdateModal
     v-if="showUpdateModal && targetUpdateNode"
     v-model:visible="showUpdateModal"

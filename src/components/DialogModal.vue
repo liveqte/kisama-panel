@@ -10,6 +10,8 @@ const props = withDefaults(defineProps<{
   variant?: 'modal' | 'drawer'
   /** 是否渲染底部确认/取消区（默认 true；传 actions 插槽可完全自定义内容） */
   showFooter?: boolean
+  /** 危险操作样式：确认按钮呈红色 */
+  danger?: boolean
 }>(), {
   variant: 'modal',
   showFooter: true,
@@ -46,7 +48,7 @@ function confirm() {
           <div v-if="showFooter" class="dialog-footer">
             <slot name="actions">
               <button class="btn secondary" @click="close">{{ cancelText || '取消' }}</button>
-              <button class="btn primary" @click="confirm">{{ confirmText || '确定' }}</button>
+              <button class="btn primary" :class="{ danger }" @click="confirm">{{ confirmText || '确定' }}</button>
             </slot>
           </div>
         </div>
@@ -140,6 +142,13 @@ function confirm() {
   justify-content: flex-end;
   gap: 12px;
   margin-top: 20px;
+}
+.btn.danger {
+  background: var(--danger);
+  border-color: var(--danger);
+}
+.btn.danger:hover {
+  filter: brightness(0.92);
 }
 .fade-enter-active, .fade-leave-active {
   transition: opacity 0.2s;
