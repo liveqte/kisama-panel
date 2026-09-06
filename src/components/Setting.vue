@@ -7,6 +7,9 @@ import { sanitizeKeyInput } from '../lib/key-normalize';
 import { inject } from 'vue';
 // 💡 ✨ 引入刚才升级好的安保网络层单例
 import { AgentClient } from '../lib/agent-client'; //
+import { readProxyConfig, probeDomains } from '../lib/proxy-health'; //
+// ☁️ 状态页推送节点名单统一取自 useNodes（单一数据源）
+import { useNodes } from '../composables/useNodes';
 const showNotification = inject<(message: string, type?: 'success' | 'error' | 'info') => void>('showNotification');
 
 const props = defineProps<{
@@ -46,32 +49,17 @@ const statusPageUrl = ref(''); //
 const statusPageToken = ref(''); //
 const statusPageSyncStatus = ref<'idle' | 'syncing' | 'success' | 'error'>('idle'); //
 
-// ---- 中转代理探针检测（官方 API 极速修正版） ----
-const checkDomainAvailability = async (domain: string) => {
-  domainStatuses.value[domain] = 'checking';
-  try {
-    const controller = new AbortController();
-    const id = setTimeout(() => controller.abort(), 4000);
-    
-    // 💡 ✨【核心修改】：将主机头修正为合规的 api.cdnjs.com，满足中转 api 字样匹配的同时刚性确保 200 返回
-    const testUrl = `${domain}/kisamaproxy/https://api.cdnjs.com/libraries?limit=1`;
-    const res = await fetch(testUrl, { method: 'GET', signal: controller.signal });
-    clearTimeout(id);
-    
-    if (res.ok && res.status >= 200 && res.status < 300) {
-      domainStatuses.value[domain] = 'available';
-    } else {
-      domainStatuses.value[domain] = 'unavailable';
-    }
-  } catch {
-    domainStatuses.value[domain] = 'unavailable';
-  }
-};
+// ---- 中转代理探针检测（探测原语统一走 lib/proxy-health，本组件只负责 UI 状态） ----
 const checkAllDomains = () => {
-  // 💡 进入设置页面时豁免门禁：中转可能已启用但尚未保存生效（localStorage 仍为旧值），
-  // 因此进入页面一律真实探测，让用户在保存前就能看到每个中转的可用状态
-  proxyDomains.value.forEach(d => checkDomainAvailability(d));
-}; //
+  // 💡 进入设置页面时豁免冷却：中转可能已启用但尚未保存生效（localStorage 仍为旧值），
+  // 因此进入页面一律真实探测表单内域名（可含未保存项），让用户在保存前就能看到每个中转的可用状态；
+  // 探测结果仅更新本页 UI，不回写 healthyDomains 绿灯池
+  probeDomains(proxyDomains.value, {
+    onResult: (domain, alive) => {
+      domainStatuses.value[domain] = alive ? 'available' : 'unavailable';
+    }
+  });
+};
 const addProxyDomain = () => { //
   let url = newDomainInput.value.trim(); //
   if (!url) return; //
@@ -81,7 +69,12 @@ const addProxyDomain = () => { //
   proxyDomains.value.push(url); //
   newDomainInput.value = ''; //
   // 💡 设置页内同样豁免门禁：开关已打开但尚未保存时也要即时探测出可用状态
-  checkDomainAvailability(url); //
+  domainStatuses.value[url] = 'checking';
+  probeDomains([url], {
+    onResult: (domain, alive) => {
+      domainStatuses.value[domain] = alive ? 'available' : 'unavailable';
+    }
+  }); //
 }; //
 const removeProxyDomain = (d: string) => { proxyDomains.value = proxyDomains.value.filter(x => x !== d); delete domainStatuses.value[d]; }; //
 
@@ -89,17 +82,16 @@ const removeProxyDomain = (d: string) => { proxyDomains.value = proxyDomains.val
 // ---- 💡 💡 💡 核心资产数据剥离提取与同步函数 (精简无 Bug 终极版) ----
 const triggerStatusPageUpload = async (url: string, token: string) => {
   try {
-    // 1. 从本地存储读取当前时刻的原始资产名录
-    const rawNodes = localStorage.getItem('agent_nodes_config') || '[]';
-    const parsedNodes = JSON.parse(rawNodes);
-    
+    // 1. 取当前时刻的资产名录（useNodes 模块级单例内存态，单一数据源）
+    const { nodes } = useNodes();
+
     // 🔒【安保核心】：严格过滤，仅隔离提取三项非敏感字段，彻底熔断密钥泄漏
-    const cleanNodes = parsedNodes.map((n: any) => ({
+    const cleanNodes = nodes.value.map((n) => ({
       id: n.id,
       name: n.name,
       domain: n.domain
     })); //
-    
+
     // 💡 ✨【核心优化】：彻底移除多余的 local 变量和对全局状态产生副作用的 localStorage 覆写块。
     // 直接组装大信封，proxies 刚性绑定组件原生、处于最新状态的 proxyDomains.value 即可！
     const bigEnvelope = {
@@ -142,12 +134,11 @@ watch(() => props.visible, (val) => { //
     globalErrors.value = { ecdsa: '', ecies: '' }; //
     customStyle.value = localStorage.getItem('kisama_custom_style') || ''; //
     customScript.value = localStorage.getItem('kisama_custom_script') || ''; //
-     //
-      // 读取中转配置
+    //
+      // 读取中转配置（统一走 proxy-health 的共享读取器）
     try { //
-      const proxyRaw = localStorage.getItem('kisama_proxy_config'); //
-      if (proxyRaw) { //
-        const parsed = JSON.parse(proxyRaw); //
+      const parsed = readProxyConfig(); //
+      if (parsed) { //
         proxyDomains.value = Array.isArray(parsed.domains) ? parsed.domains : []; //
         // 🛡️ 站点池为空时禁止处于启用态（历史脏数据归一化），必须先录入站点
         proxyEnabled.value = !!parsed.enabled && proxyDomains.value.length > 0; //

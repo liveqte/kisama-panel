@@ -15,13 +15,14 @@ import NodeFilterSort from './components/NodeFilterSort.vue';
 //---------------------更新相关----------------------------------------
 // 💡 ✨ 1. 引入刚才编写好的全自动热升级高可用核心库
 import { executeAgentUpdate } from './lib/update';
-import { AgentClient } from './lib/agent-client';
+import { AgentClient, pickProxyTunnelFor } from './lib/agent-client';
 import { sanitizeKeyInput } from './lib/key-normalize';
 import UpdateModal from './components/UpdateModal.vue'; // 💡 引入新组件
 import { loadWebDavConfig } from './lib/webdav'; // ☁️ WebDAV 登录态读取
 import { webdavLinkStatus, webdavLinkMessage, reportWebDavLink } from './lib/webdav-status'; // ☁️ 云端链路健康状态
 import { buildFullBackupBundle, applyFullBackupBundle, runConfigSync } from './lib/configsync'; // ☁️ 配置云同步引擎
 import { injectCustomStyle, injectCustomScript } from './lib/runtime-inject'; // 🎨 自定义样式/脚本注入器
+import { isVersionAtLeast } from './lib/version'; // 🏷️ 版本号比较（统一走 lib/version）
 import { version as panelVersion } from '../package.json'; // 🏷️ 面板版本号（与 package.json 保持同步）
 
 // 💡 ✨【接入全新全局组合式通知中心】
@@ -401,67 +402,24 @@ onUnmounted(() => {
 // 生成随机 8 位字母数字字符串
 const generateRandomPath = () => Math.random().toString(36).substring(2, 10);
 
-// 版本号比较逻辑 (判断 v1 是否大于 v2)
-const isVersionGreater = (v1: string, v2: string) => {
-  // 处理格式如 "0.0.6-python"，只取前面的数字部分
-  const cleanV1 = v1.split('-')[0].split('.').map(Number);
-  const cleanV2 = v2.split('-')[0].split('.').map(Number);
-  
-  for (let i = 0; i < 3; i++) {
-    const a = cleanV1[i] || 0;
-    const b = cleanV2[i] || 0;
-    
-    if (a > b) return true; 
-    if (a < b) return false;
-    
-  }
-  return true; 
-};
-
 // 获取最终的 WebSocket URL
 const getTerminalWsUrl = (node: AgentNode) => {
-  let isProxyEnabled = false;
-  let shouldProxyAll = false;
-  let chosenProxy = '';
-  try {
-    const proxyRaw = localStorage.getItem('kisama_proxy_config');
-    if (proxyRaw) {
-      const parsed = JSON.parse(proxyRaw);
-      const targetPool = Array.isArray(parsed.healthyDomains) ? parsed.healthyDomains : parsed.domains;
-
-      if (parsed.enabled && Array.isArray(targetPool) && targetPool.length > 0) {
-        isProxyEnabled = true;
-        shouldProxyAll = !!parsed.allSites;
-        // 🔥 自己不能中转自己：剔除与被访问节点自身同域名的中转站，找不到其它中转站则保持直连
-        const nodeHost = node.domain.replace(/^https?:\/\//i, '').split('/')[0].split('?')[0].toLowerCase();
-        const usablePool = targetPool.filter((d: string) =>
-          d.replace(/^https?:\/\//i, '').split('/')[0].split('?')[0].toLowerCase() !== nodeHost
-        );
-        if (usablePool.length > 0) {
-          chosenProxy = usablePool[Math.floor(Math.random() * usablePool.length)];
-        }
-      }
-    }
-  } catch (e) {
-    console.error('[Proxy Terminal] 提取全局中转配置失败:', e);
-  }
-
   const nodeProtocol = node.domain.startsWith('https') ? 'https' : 'http';
   const wsProtocol = node.domain.startsWith('https') ? 'wss' : 'ws';
   const host = node.domain.replace(/^https?:\/\//, '').replace(/\/+$/, '');
-  
+
   const version = node.baseinfo?.version || '0.0.0';
-  const useRandomPath = isVersionGreater(version, '0.0.9');
+  const useRandomPath = isVersionAtLeast(version, '0.0.9');
   const path = useRandomPath ? generateRandomPath() : 'terminal';
 
-  const isNodeHttps = node.domain.toLowerCase().startsWith('https://');
-  // 🔥 PHP 反代节点（域名带 #，已通过一次反代到达）不再接受第二次中转，强制直连
+  // 💡 中转选路统一走 agent-client 的共享调度器（allSites 门禁 / 自中转剔除语义一致）；
+  //    PHP 反代节点（域名带 #）由 pickProxyTunnelFor 内部判据外，此处显式保持直连
   const isPhpProxyNode = node.domain.includes('#');
-  // 🔥 即使配置了「中转全部站点（含 HTTPS）」，只要候选池只剩被访问节点自身（chosenProxy 为空），
-  //    也强制回退为直连，绝不触发无意义的“自中转”
-  const finalShouldProxy = isProxyEnabled && !!chosenProxy && !isPhpProxyNode && (shouldProxyAll || !isNodeHttps);
+  const chosenProxy = isPhpProxyNode
+    ? null
+    : pickProxyTunnelFor(`${nodeProtocol}://${host}`);
 
-  if (finalShouldProxy) {
+  if (chosenProxy) {
     const proxyHost = chosenProxy.replace(/^https?:\/\//, '').replace(/\/+$/, '');
     const proxyWsProtocol = chosenProxy.startsWith('https') ? 'wss' : 'ws';
     return `${proxyWsProtocol}://${proxyHost}/kisamaproxy/${nodeProtocol}://${host}/api/ws/${path}`;

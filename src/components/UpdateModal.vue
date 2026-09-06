@@ -2,6 +2,7 @@
 import { ref, watch, computed, onMounted } from 'vue';
 import DialogModal from './DialogModal.vue';
 import { AgentClient } from '../lib/agent-client';
+import { getVersionSuffix } from '../lib/version';
 import type { AgentNode } from '../types';
 
 // ==================== 1. 契约定义 ====================
@@ -70,7 +71,7 @@ const probeRemoteEnvironment = async () => {
 
   const versionStr = props.node.baseinfo?.version || '';
   if (versionStr.includes('-')) {
-    const suffix = versionStr.split('-').slice(1).join('-').toLowerCase();
+    const suffix = getVersionSuffix(versionStr);
     if (suffix === 'js' || suffix === 'nodejs') {
       detectedType.value = 'nodejs';
     } else if (suffix === 'py' || suffix === 'python') {

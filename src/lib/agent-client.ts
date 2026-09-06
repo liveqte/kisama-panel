@@ -11,6 +11,60 @@ import { hmac } from '@noble/hashes/hmac.js';
 import { gcm } from '@noble/ciphers/aes';
 import type { AgentProtoScheme } from './proto-detect';
 import { getProtoScheme, saveProtoScheme, clearProtoScheme } from './proto-detect';
+import { readProxyConfig } from './proxy-health';
+
+// ==================== 中转选路共享调度 ====================
+
+/**
+ * 归一化域名为纯主机名（去协议、去路径、去查询、转小写），用于中转站与被访问节点自身的域名比对
+ */
+export function normalizeProxyHost(domain: string): string {
+  return String(domain || '')
+    .replace(/^https?:\/\//i, '')
+    .split('/')[0]
+    .split('?')[0]
+    .toLowerCase();
+}
+
+/**
+ * 智能中传调度（模块级共享版）：选出中转站点（返回站点前缀，如 https://relay.example.com；
+ * 不可用则返回 null 直连）。
+ * 🔥 核心反自吃策略：自己不能中转自己 —— 候选池中与被访问节点自身域名相同的中转站直接剔除；
+ *    即使配置了「中转全部站点（含 HTTPS）」且候选池只剩自己，也绝不选中，找不到别的中转站就降级直连。
+ * opts.alwaysTunnel：跳过 allSites/HTTPS 门禁强制走中转（保留给特殊场景，默认关闭与实例语义一致）
+ */
+export function pickProxyTunnelFor(
+  targetUrl: string,
+  opts?: { alwaysTunnel?: boolean }
+): string | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const parsed = readProxyConfig();
+    if (!parsed) return null;
+    // 优先提取健康的绿灯站点池，如果全灭则降级回总池
+    const targetPool = Array.isArray(parsed.healthyDomains) ? parsed.healthyDomains : parsed.domains;
+
+    if (!parsed.enabled || !Array.isArray(targetPool) || targetPool.length === 0) return null;
+
+    const isTargetHttps = targetUrl.toLowerCase().startsWith('https://');
+    const shouldTunnel = opts?.alwaysTunnel || parsed.allSites || !isTargetHttps;
+    if (!shouldTunnel) return null;
+
+    // 🔥 剔除与被访问节点自身域名相同的中转站（自己不能中转自己）
+    const nodeHost = normalizeProxyHost(targetUrl);
+    const usablePool = targetPool.filter(
+      (d: string) => normalizeProxyHost(d) !== nodeHost
+    );
+    // 找不到其它中转站 → 直连回退
+    if (usablePool.length === 0) return null;
+
+    // 从可用的站点池中随机盲调，彻底杜绝抽中离线死节点或“自中转”
+    return usablePool[Math.floor(Math.random() * usablePool.length)];
+  } catch (e) {
+    console.error('[Proxy Tunnel] Error:', e);
+    return null;
+  }
+}
 
 // ==================== 类型定义 ====================
 
@@ -406,52 +460,13 @@ export class AgentClient {
   }
 
   /**
-   * 归一化域名为纯主机名（去协议、去路径、去查询、转小写），用于中转站与被访问节点自身的域名比对
-   */
-  private static normalizeProxyHost(domain: string): string {
-    return String(domain || '')
-      .replace(/^https?:\/\//i, '')
-      .split('/')[0]
-      .split('?')[0]
-      .toLowerCase();
-  }
-
-  /**
-   * 智能中传调度：选出中转站点（返回站点前缀，如 https://relay.example.com；不可用则返回 null 直连）
-   * 🔥 核心反自吃策略：自己不能中转自己 —— 候选池中与被访问节点自身域名相同的中转站直接剔除；
-   *    即使配置了「中转全部站点（含 HTTPS）」且候选池只剩自己，也绝不选中，找不到别的中转站就降级直连
+   * 智能中传调度：选出中转站点（返回站点前缀，如 https://relay.example.com；不可用则返回 null 直连）。
+   * 判定逻辑统一在模块级 pickProxyTunnelFor，此处仅补充实例自身语义。
    */
   private pickProxyTunnel(url: string): string | null {
-    try {
-      if (typeof window === 'undefined') return null;
-      // 🔥 PHP 反代节点（域名带 #，请求已通过 x-target-host 完成一次反代）不再接受第二次中转，强制直连
-      if (this.isPhpProxyNode) return null;
-      const proxyRaw = localStorage.getItem('kisama_proxy_config');
-      if (!proxyRaw) return null;
-      const parsed = JSON.parse(proxyRaw);
-      // 优先提取健康的绿灯站点池，如果全灭则降级回总池
-      const targetPool = Array.isArray(parsed.healthyDomains) ? parsed.healthyDomains : parsed.domains;
-
-      if (!parsed.enabled || !Array.isArray(targetPool) || targetPool.length === 0) return null;
-
-      const isTargetHttps = url.toLowerCase().startsWith('https://');
-      const shouldTunnel = parsed.allSites || !isTargetHttps;
-      if (!shouldTunnel) return null;
-
-      // 🔥 剔除与被访问节点自身域名相同的中转站（自己不能中转自己）
-      const nodeHost = AgentClient.normalizeProxyHost(this.baseURL);
-      const usablePool = targetPool.filter(
-        (d: string) => AgentClient.normalizeProxyHost(d) !== nodeHost
-      );
-      // 找不到其它中转站 → 直连回退
-      if (usablePool.length === 0) return null;
-
-      // 从可用的站点池中随机盲调，彻底杜绝抽中离线死节点或“自中转”
-      return usablePool[Math.floor(Math.random() * usablePool.length)];
-    } catch (e) {
-      console.error('[Proxy Tunnel] Error:', e);
-      return null;
-    }
+    // 🔥 PHP 反代节点（域名带 #，请求已通过 x-target-host 完成一次反代）不再接受第二次中转，强制直连
+    if (this.isPhpProxyNode) return null;
+    return pickProxyTunnelFor(url);
   }
 
   // src/lib/agent-client.ts (只修改静态 uploadStatusPage 方法)

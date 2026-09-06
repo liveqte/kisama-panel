@@ -5,30 +5,20 @@
 <script setup lang="ts">
 import { ref, watch, computed } from 'vue';
 import { AgentClient, type TempKeyResponse } from '../lib/agent-client';
+import { AGENT_REPO, fetchLatestReleaseTagOrMain } from '../lib/agent-source';
 import { sanitizeKeyInput } from '../lib/key-normalize';
 import type { AgentNode } from '../types';
 
 // 🔗 Kisama Control 技能包（从 Kisama_agent 仓库最新 release tag 中获取 kisama-skill.zip）
-const KISAMA_REPO = 'liveqte/Kisama_agent';
+const KISAMA_REPO = AGENT_REPO;
 const KISAMA_SKILL_FILE = 'kisama-skill.zip';
 // 🎯 兜底直链（非 HTML 页面，保证 AI 可以直接下载）
 const KISAMA_SKILL_FALLBACK = `https://raw.githubusercontent.com/${KISAMA_REPO}/main/${KISAMA_SKILL_FILE}`;
 
-// 获取仓库最新 release 的 tag 名称（无正式 Release 时 fallback 'main'）
-async function getLatestTag(repo: string): Promise<string> {
-  try {
-    const response = await fetch(`https://api.github.com/repos/${repo}/releases/latest`);
-    const data = await response.json();
-    return data.tag_name || 'main';
-  } catch (e) {
-    return 'main';
-  }
-}
-
 // 💡 解析最新 tag 下技能包的【真实下载直链】注入提示词（而非 main 分支或 blob HTML 页面）
 async function resolveSkillUrl(): Promise<string> {
   try {
-    const latestTag = await getLatestTag(KISAMA_REPO);
+    const latestTag = await fetchLatestReleaseTagOrMain(KISAMA_REPO);
     // 1. 优先走 GitHub Contents API：返回 download_url，即 raw.githubusercontent.com 直链
     try {
       const fileResp = await fetch(

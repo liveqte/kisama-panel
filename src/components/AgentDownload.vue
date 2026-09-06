@@ -2,21 +2,17 @@
 import { ref, onMounted, computed, watch } from 'vue';
 import { zipSync, strToU8 } from 'fflate';
 import { inject } from 'vue';
+import {
+  AGENT_REPO,
+  fetchLatestReleaseTagOrMain,
+  PY_PLACEHOLDER_REGEX,
+  JS_PLACEHOLDER_REGEX,
+  toPythonUnicodeEscape
+} from '../lib/agent-source';
 
-//版本号获取
-async function getLatestTag(repo: string): Promise<string> {
-    try {
-        const response = await fetch(`https://api.github.com/repos/${repo}/releases/latest`);
-        const data = await response.json();
-        // 如果没有正式 Release，可以请求 /tags 获取最新的一个
-        return data.tag_name || 'main'; 
-    } catch (e) {
-        return 'main'; // 兜底策略
-    }
-}
 // ============ 配置区域 ============
 const GITHUB_CONFIG = ref({
-  repo: 'liveqte/Kisama_agent',
+  repo: AGENT_REPO,
   branch: 'refs/tags/0.0.7', // 默认版本
 });
 
@@ -33,7 +29,7 @@ const REMOTE_PATHS = ref({
 // 2. 将异步逻辑包装在函数中
 async function initVersion() {
   try {
-    const latestTag = await getLatestTag(GITHUB_CONFIG.value.repo);
+    const latestTag = await fetchLatestReleaseTagOrMain(GITHUB_CONFIG.value.repo);
     
     // 更新响应式数据
     GITHUB_CONFIG.value.branch = `refs/tags/${latestTag}`;
@@ -63,26 +59,7 @@ onMounted(() => {
   initVersion();
 });
 
-// ============ 占位符正则定义 ============
-// Python 端的 Unicode 替换正则
-const PY_PLACEHOLDER_REGEX = {
-  ECDSA: /or codecs\.decode\('\\\\u0045\\\\u0043\\\\u0044\\\\u0053\\\\u0041\\\\u516c\\\\u94a5\\\\u5185\\\\u5bb9', 'unicode_escape'\)/g,
-  ECIES: /or codecs\.decode\('\\\\u0045\\\\u0043\\\\u0049\\\\u0045\\\\u0053\\\\u516c\\\\u94a5\\\\u5185\\\\u5bb9', 'unicode_escape'\)/g,
-} as const;
-
-// Node.js 端的纯文本替换正则
-const JS_PLACEHOLDER_REGEX = {
-  ECDSA: /["']ECDSA公钥内容["']/g,
-  ECIES: /["']ECIES公钥内容["']/g,
-} as const;
-
-// Python 用 Unicode 编码函数
-function toPythonUnicodeEscape(str: string): string {
-  return str.split('').map(char => {
-    const code = char.charCodeAt(0);
-    return '\\\\u' + code.toString(16).padStart(4, '0');
-  }).join('');
-}
+// ============ 占位符正则与 Python 转义已收编至 src/lib/agent-source.ts ============
 
 // ============ KMODE 隧道启动模式（agent 0.4.8+，Go 版不支持） ============
 const KMODE_STORAGE_KEY = 'kisama_kmode_config';

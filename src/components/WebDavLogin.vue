@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue';
 import { WebDavClient, loadWebDavConfig, saveWebDavConfig, clearWebDavConfig } from '../lib/webdav';
+import { readProxyConfig } from '../lib/proxy-health';
 
 const props = defineProps<{
   visible: boolean;
@@ -45,13 +46,8 @@ watch(() => props.visible, (val) => {
   testPassedAt.value = 0;
 
   // 读取「设置 → 全局网络中转配置」维护的中转域名池，供下拉联想选择
-  try {
-    const raw = localStorage.getItem('kisama_proxy_config');
-    const parsed = raw ? JSON.parse(raw) : null;
-    proxyPresets.value = Array.isArray(parsed?.domains) ? parsed.domains : [];
-  } catch {
-    proxyPresets.value = [];
-  }
+  const parsed = readProxyConfig();
+  proxyPresets.value = Array.isArray(parsed?.domains) ? parsed.domains : [];
 });
 
 const buildClient = (): WebDavClient =>

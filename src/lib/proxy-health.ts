@@ -18,13 +18,54 @@ export interface ProxyPoolConfig {
 let inflight: Promise<ProxyPoolConfig | null> | null = null;
 let lastProbedAt = 0;
 
-function readProxyConfig(): ProxyPoolConfig | null {
+export function readProxyConfig(): ProxyPoolConfig | null {
   try {
     const raw = localStorage.getItem(PROXY_CONFIG_KEY);
     return raw ? JSON.parse(raw) : null;
   } catch {
     return null;
   }
+}
+
+/**
+ * 单域名探活原语（全项目唯一判据）：GET {domain}/kisamaproxy/https://api.cdnjs.com/libraries?limit=1
+ * 返回 2xx 即视为可用
+ */
+export async function probeDomain(domain: string, timeoutMs: number = PROBE_TIMEOUT_MS): Promise<boolean> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${domain}${PROBE_PATH}`, { method: 'GET', signal: controller.signal });
+    return res.ok && res.status >= 200 && res.status < 300;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+export interface ProbeDomainsOptions {
+  timeoutMs?: number;
+  /** 每个域名探测完成后回调（供设置页实时更新可用状态圆点） */
+  onResult?: (domain: string, alive: boolean) => void;
+}
+
+/**
+ * UI 探测入口：探测指定域名列表（可包含设置表单中尚未保存的域名），结果经 onResult 回传。
+ * 不回写 healthyDomains 绿灯池、不受冷却/single-flight 约束 —— 与 probeProxyPoolHealth
+ * 的后台自动探测各司其职，互不干扰。
+ */
+export async function probeDomains(
+  domains: string[],
+  opts?: ProbeDomainsOptions
+): Promise<Record<string, boolean>> {
+  const results: Record<string, boolean> = {};
+  await Promise.all(domains.map(async (domain) => {
+    const alive = await probeDomain(domain, opts?.timeoutMs);
+    results[domain] = alive;
+    opts?.onResult?.(domain, alive);
+  }));
+  return results;
 }
 
 function writeProxyConfig(config: ProxyPoolConfig) {
@@ -48,20 +89,12 @@ async function doProbe(): Promise<ProxyPoolConfig | null> {
     return parsed;
   }
 
-  // 并发探测所有中传域名的存活状态（3 秒超时封顶，防止拖慢调用方）
+  // 并发探测所有中传域名的存活状态（共享探活原语，超时封顶防止拖慢调用方）
   const results = await Promise.all(
-    parsed.domains.map(async (domain: string) => {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
-      try {
-        const res = await fetch(`${domain}${PROBE_PATH}`, { method: 'GET', signal: controller.signal });
-        return { domain, alive: res.ok && res.status >= 200 && res.status < 300 };
-      } catch {
-        return { domain, alive: false };
-      } finally {
-        clearTimeout(timeoutId);
-      }
-    })
+    parsed.domains.map(async (domain: string) => ({
+      domain,
+      alive: await probeDomain(domain)
+    }))
   );
 
   const activeHealthyDomains = results.filter(r => r.alive).map(r => r.domain);

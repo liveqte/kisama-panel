@@ -206,20 +206,15 @@ const autoPushToStatusPage = async () => {
     // 名称/域名/ID 均无变化 → 无需重新发布
     if (currentSnapshot === _lastPushedSnapshot) return;
 
-    // 3. 发送请求
+    // 3. 发送请求（统一走 AgentClient.uploadStatusPage：text/plain 简单请求绕过 CORS 预检）
     _lastPushedSnapshot = currentSnapshot;
-    const targetUrl = new URL(parsed.url);
-    targetUrl.searchParams.set('token', parsed.token || '');
-
-    fetch(targetUrl.toString(), {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-      body: currentSnapshot
-    }).then(res => {
-      if (res.ok) console.log('[Status Page] 资产名单发生变更，已全自动无感同步至监控站。');
-    }).catch(e => {
-      console.error('[Status Page] 自动发布由于网络原因在后台失败:', e);
-    });
+    AgentClient.uploadStatusPage(parsed.url, parsed.token || '', currentClean)
+      .then(() => {
+        console.log('[Status Page] 资产名单发生变更，已全自动无感同步至监控站。');
+      })
+      .catch(e => {
+        console.error('[Status Page] 自动发布由于网络原因在后台失败:', e);
+      });
 
   } catch (e) {
     console.error('[Status Page] 自动发布解析异常:', e);

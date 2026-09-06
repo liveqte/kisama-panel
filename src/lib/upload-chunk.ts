@@ -1,6 +1,9 @@
 // src/lib/upload-chunk.ts
-// 上传分块大小统一决策器 + 裸流分块重试执行器
-// （FileManager.vue 文件管理器与 update.ts agent 自更新两条上传链路共用，勿在调用方各自硬编码）
+// 上传链路共享内核：分块大小决策、裸流重试、路径切分、Base64 编码与
+// 双通道分块上传引擎（FileManager.vue 文件管理器与 update.ts agent 自更新
+// 两条上传链路共用，勿在调用方各自硬编码）
+import type { AgentClient } from './agent-client';
+import { readProxyConfig } from './proxy-health';
 
 /**
  * 串行逐块上传的主要开销是每块一次完整 HTTP 往返（中转链路还要过 PHP 反代两跳），
@@ -19,8 +22,7 @@ const UPLOAD_CHUNK_DIRECT = 2 * 1024 * 1024;
 export function getUploadChunkSize(): number {
   try {
     if (typeof window !== 'undefined') {
-      const proxyRaw = localStorage.getItem('kisama_proxy_config');
-      if (proxyRaw && JSON.parse(proxyRaw).enabled) {
+      if (readProxyConfig()?.enabled) {
         return UPLOAD_CHUNK_PROXY;
       }
     }
@@ -56,4 +58,147 @@ export async function withRawChunkRetry<T>(attempt: () => Promise<T>): Promise<T
     }
   }
   throw lastErr;
+}
+
+/**
+ * 智能相对路径解构提取算法
+ * 将形如 "./dist/core/index.js" 精准切分为 { path: "./dist/core/", filename: "index.js" }
+ */
+export function parsePathAndFilename(fullPath: string): { path: string; filename: string } {
+  let normalized = fullPath.replace(/\\/g, '/');
+  const lastSlash = normalized.lastIndexOf('/');
+  if (lastSlash === -1) {
+    return { path: './', filename: fullPath };
+  }
+  let path = normalized.substring(0, lastSlash + 1);
+  let filename = normalized.substring(lastSlash + 1);
+  if (!path.startsWith('./') && !path.startsWith('/')) {
+    path = './' + path;
+  }
+  return { path, filename };
+}
+
+/**
+ * 原生安全级 Blob 转义 Base64 助手
+ * 利用 FileReader 的 C++ 级底层多线程加速，100% 免疫 TypedArray 带来的共享内存指针偏移 Bug
+ */
+export function readBlobAsBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = reader.result as string;
+      resolve(result.substring(result.indexOf(',') + 1));
+    };
+    reader.onerror = () => reject(new Error('资产分块读取 Base64 编码失败'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export interface UploadProgressPayload {
+  filename: string;
+  currentChunk: number;
+  totalChunks: number;
+  progress: number;
+  /** 本分块字节数（速度统计用） */
+  chunkBytes?: number;
+  /** 本分块耗时毫秒（速度统计用） */
+  chunkMs?: number;
+}
+
+/** 响应体带 status 字段时刚性校验（老版本 agent 可能不返回该字段，跳过校验保持兼容） */
+const assertUploadOk = (res: unknown, fallback: string) => {
+  if (res && typeof res === 'object' && 'status' in res && (res as any).status !== 'ok') {
+    throw new Error((res as any)?.message || fallback);
+  }
+};
+
+/**
+ * 🚀 高可用自适应高性能双通道分块流式上传引擎
+ * 内部自适应分流：useRaw 为 true 时流式投递纯净裸二进制字节，为 false 时平滑回落 Base64 文本编码。
+ * 小文件走闪传单包，大文件按 getUploadChunkSize() 切片串行投递。
+ */
+export async function uploadFileInChunks(
+  client: AgentClient,
+  targetFullPath: string,
+  fileBlob: Blob,
+  useRaw: boolean, // 🚀 裸字节流直传控制标签
+  onProgress?: (payload: UploadProgressPayload) => void
+): Promise<void> {
+  const totalSize = fileBlob.size;
+  const { path, filename } = parsePathAndFilename(targetFullPath);
+  const currentChunkSize = getUploadChunkSize();
+
+  if (totalSize <= currentChunkSize) {
+    // 【小文件闪传模式】
+    const startTime = performance.now();
+    if (useRaw) {
+      // 🚀 裸字节一次性直传
+      const res = await client.uploadFileRaw({ path, filename, content: fileBlob });
+      assertUploadOk(res, '裸流直传异常');
+    } else {
+      // 兼容老版本：Base64 传统单包发送
+      const base64Content = await readBlobAsBase64(fileBlob);
+      const res = await client.uploadFile({ path, filename, content: base64Content });
+      assertUploadOk(res, '服务器返回异常');
+    }
+    onProgress?.({
+      filename,
+      currentChunk: 1,
+      totalChunks: 1,
+      progress: 100,
+      chunkBytes: totalSize,
+      chunkMs: performance.now() - startTime
+    });
+  } else {
+    // 【大文件分块级联模式】
+    const totalChunks = Math.ceil(totalSize / currentChunkSize);
+    let uploadedBytes = 0;
+
+    for (let i = 0; i < totalChunks; i++) {
+      const start = i * currentChunkSize;
+      const end = Math.min(start + currentChunkSize, totalSize);
+
+      const chunkBlob = fileBlob.slice(start, end); // 毫秒级内核快速切片
+      const segmentSize = end - start;
+      const startTime = performance.now();
+
+      if (useRaw) {
+        // 🚀 裸字节切片直接倾倒至 /api/fileraw（agent 端幂等落盘，失败可安全重试）
+        const res = await withRawChunkRetry(() =>
+          client.uploadFileRaw({
+            path,
+            filename,
+            content: chunkBlob, // 1:1 纯净投递原始 Blob
+            chunk_id: i,
+            total_chunks: totalChunks
+          })
+        );
+        assertUploadOk(res, `第 ${i + 1} 块裸流分片传输失败`);
+      } else {
+        // 兼容老版本：切片转化为 Base64 字符串发送
+        const base64Content = await readBlobAsBase64(chunkBlob);
+        const res = await client.uploadFile({
+          path,
+          filename,
+          content: base64Content,
+          chunk_id: i,
+          total_chunks: totalChunks
+        });
+        assertUploadOk(res, `第 ${i + 1} 块分片传输合并失败`);
+      }
+
+      uploadedBytes += segmentSize;
+      if (onProgress) {
+        const progress = Math.round((uploadedBytes / totalSize) * 100);
+        onProgress({
+          filename,
+          currentChunk: i + 1,
+          totalChunks,
+          progress,
+          chunkBytes: segmentSize,
+          chunkMs: performance.now() - startTime
+        });
+      }
+    }
+  }
 }

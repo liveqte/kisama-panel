@@ -1,170 +1,25 @@
 // src/lib/update.ts
 import { AgentClient } from './agent-client';
-import { getUploadChunkSize, withRawChunkRetry } from './upload-chunk';
+import {
+  uploadFileInChunks,
+  parsePathAndFilename,
+  type UploadProgressPayload
+} from './upload-chunk';
+import { isVersionAtLeast } from './version';
+import {
+  AGENT_REPO,
+  fetchLatestReleaseTag,
+  PY_PLACEHOLDER_REGEX,
+  JS_PLACEHOLDER_REGEX,
+  toPythonUnicodeEscape
+} from './agent-source';
 
 // ==================== 配置与常量定义 ====================
-const REPO = 'liveqte/Kisama_agent';
-
-// 像素级对齐 AgentDownload.vue 正确的 Python 端 Unicode 替换正则特征
-const PY_PLACEHOLDER_REGEX = {
-  ECDSA: /or codecs\.decode\('\\\\u0045\\\\u0043\\\\u0044\\\\u0053\\\\u0041\\\\u516c\\\\u94a5\\\\u5185\\\\u5bb9', 'unicode_escape'\)/g,
-  ECIES: /or codecs\.decode\('\\\\u0045\\\\u0043\\\\u0049\\\\u0045\\\\u0053\\\\u516c\\\\u94a5\\\\u5185\\\\u5bb9', 'unicode_escape'\)/g,
-} as const;
-
-const JS_PLACEHOLDER_REGEX = {
-  ECDSA: /["']ECDSA公钥内容["']/g,
-  ECIES: /["']ECIES公钥内容["']/g,
-} as const; //
 
 export type AgentType = 'nodejs' | 'python' | 'go' | 'java' | 'unknown';
 
-export interface UpdateProgressPayload {
-  filename: string;
-  currentChunk: number;
-  totalChunks: number;
-  progress: number;
-}
-/**
- * 安全的 SemVer 版本号校验助手
- * 能够精准剪切和识别形如 "0.3.0-python"、"v0.3.1-js" 或 "0.2.4" 的版本特征
- */
-function isVersionGte30(versionStr: string): boolean {
-  if (!versionStr) return false;
-  // 提取前面的纯数字位
-  const match = versionStr.replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)/);
-  if (!match) return false;
-  
-  const major = parseInt(match[1], 10);
-  const minor = parseInt(match[2], 10);
-  
-  if (major > 0) return true;
-  if (major === 0 && minor >= 3) return true;
-  return false;
-}
-// ==================== 🛠️ 核心内部助手工具集 ====================
-
-/**
- * 智能相对路径解构提取算法
- * 将形如 "./dist/core/index.js" 精准切分为 { path: "./dist/core/", filename: "index.js" }
- */
-function parsePathAndFilename(fullPath: string): { path: string; filename: string } {
-  let normalized = fullPath.replace(/\\/g, '/');
-  const lastSlash = normalized.lastIndexOf('/');
-  if (lastSlash === -1) {
-    return { path: './', filename: fullPath };
-  }
-  let path = normalized.substring(0, lastSlash + 1);
-  let filename = normalized.substring(lastSlash + 1);
-  if (!path.startsWith('./') && !path.startsWith('/')) {
-    path = './' + path;
-  }
-  return { path, filename };
-}
-
-async function getLatestReleaseTag(): Promise<string> {
-  try {
-    const res = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`);
-    if (!res.ok) throw new Error(`GitHub API Error: ${res.status}`);
-    const data = await res.json();
-    return data.tag_name || 'main';
-  } catch (e) {
-    console.error('[Update Engine] 无法拉取远程最新版本号:', e);
-    throw new Error('获取远程最新版本号失败，请检查网络连接');
-  }
-}
-
-function toPythonUnicodeEscape(str: string): string {
-  return str.split('').map(char => {
-    const code = char.charCodeAt(0);
-    return '\\\\u' + code.toString(16).padStart(4, '0');
-  }).join('');
-}
-
-/**
- * 原生安全级 Blob 转义 Base64 助手
- * 利用 FileReader 的 C++ 级底层多线程加速，100% 免疫 TypedArray 带来的共享内存指针偏移 Bug
- */
-function readBlobAsBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = reader.result as string;
-      resolve(result.substring(result.indexOf(',') + 1));
-    };
-    reader.onerror = () => reject(new Error('资产分块读取 Base64 编码失败'));
-    reader.readAsDataURL(blob);
-  });
-}
-
-/**
- * 🚀 升级版：高可用自适应高性能双通道分块流式上传引擎
- * 内部自适应分流：useRaw 为 true 时流式投递纯净裸二进制字节，为 false 时平滑回落 Base64 文本编码
- */
-async function uploadFileInChunks(
-  client: AgentClient,
-  targetFullPath: string, 
-  fileBlob: Blob,         
-  useRaw: boolean,         // 🚀 新增：裸字节流直传控制标签
-  onProgress?: (payload: UpdateProgressPayload) => void
-): Promise<void> {
-  const totalSize = fileBlob.size;
-  const { path, filename } = parsePathAndFilename(targetFullPath);
-  const currentChunkSize = getUploadChunkSize();
-
-  if (totalSize <= currentChunkSize) {
-    // 【小文件闪传模式】
-    if (useRaw) {
-      // 🚀 裸字节一次性直传
-      await client.uploadFileRaw({ path, filename, content: fileBlob });
-    } else {
-      // 兼容老版本：Base64 传统单包发送
-      const base64Content = await readBlobAsBase64(fileBlob);
-      await client.uploadFile({ path, filename, content: base64Content });
-    }
-    onProgress?.({ filename, currentChunk: 1, totalChunks: 1, progress: 100 });
-  } else {
-    // 【大文件分块级联模式】
-    const totalChunks = Math.ceil(totalSize / currentChunkSize);
-    let uploadedBytes = 0;
-
-    for (let i = 0; i < totalChunks; i++) {
-      const start = i * currentChunkSize;
-      const end = Math.min(start + currentChunkSize, totalSize);
-      
-      const chunkBlob = fileBlob.slice(start, end); // 毫秒级内核快速切片
-      const segmentSize = end - start;
-      
-      if (useRaw) {
-        // 🚀 裸字节切片直接倾倒至 /api/fileraw（agent 端幂等落盘，失败可安全重试）
-        await withRawChunkRetry(() =>
-          client.uploadFileRaw({
-            path,
-            filename,
-            content: chunkBlob, // 1:1 纯净投递原始 Blob
-            chunk_id: i,
-            total_chunks: totalChunks
-          })
-        );
-      } else {
-        // 兼容老版本：切片转化为 Base64 字符串发送
-        const base64Content = await readBlobAsBase64(chunkBlob);
-        await client.uploadFile({
-          path,
-          filename,
-          content: base64Content,
-          chunk_id: i,
-          total_chunks: totalChunks
-        });
-      }
-
-      uploadedBytes += segmentSize; 
-      if (onProgress) {
-        const progress = Math.round((uploadedBytes / totalSize) * 100); 
-        onProgress({ filename, currentChunk: i + 1, totalChunks, progress });
-      }
-    }
-  }
-}
+/** 兼容别名：上传进度负载统一由 upload-chunk 引擎定义 */
+export type UpdateProgressPayload = UploadProgressPayload;
 
 // ==================== 🚀 外部可直接调用公共业务核心接口 ====================
 
@@ -191,7 +46,7 @@ export async function executeAgentUpdate(
   try {
     const baseInfo = await client.getBaseInfo();
     const currentVersion = baseInfo.version || '0.0.0';
-    useRaw = isVersionGte30(currentVersion);
+    useRaw = isVersionAtLeast(currentVersion, '0.3.0');
     if (useRaw) {
       onStatusChange?.(`查核通过：当前探针版本为 ${currentVersion}，全自动激活 /api/fileraw 高性能裸流直传通道 ⚡`);
     } else {
@@ -202,10 +57,10 @@ export async function executeAgentUpdate(
   }
 
   onStatusChange?.('正在获取云端最新源码轨道...');
-  const latestTag = await getLatestReleaseTag();
+  const latestTag = await fetchLatestReleaseTag();
   
   const agentType = options.agentType;
-  const rawBase = `https://raw.githubusercontent.com/${REPO}/${latestTag}`;
+  const rawBase = `https://raw.githubusercontent.com/${AGENT_REPO}/${latestTag}`;
 
   switch (agentType) {
     case 'nodejs': {

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { ref, computed, watch, type Ref } from 'vue'
+import { ref, shallowRef, computed, watch, type Ref } from 'vue'
 import { AgentClient } from '../lib/agent-client'
-import { getUploadChunkSize, withRawChunkRetry } from '../lib/upload-chunk'
+import { getUploadChunkSize, uploadFileInChunks } from '../lib/upload-chunk'
+import { isVersionAtLeast } from '../lib/version'
 import type { AgentNode } from '../types'
 import DialogModal from './DialogModal.vue'
 import FileViewer from './FileViewer.vue'
@@ -27,7 +28,9 @@ const currentChunk = ref(0)
 const totalChunksCount = ref(0)
 const uploadSpeed = ref('')
 
-const client = ref<AgentClient | null>(null)
+// 💡 shallowRef：AgentClient 是含私有字段的类实例，ref 的深解包会破坏其类型；
+//    客户端对象也无需深层响应式
+const client = shallowRef<AgentClient | null>(null)
 const lastNodeDomain = ref<string>('')
 const loading = ref(false)
 const currentPath = ref('./')
@@ -35,17 +38,6 @@ const pathHistory = ref<string[]>([])
 const files = ref<any[]>([])
 const selectedFiles = ref<Set<string>>(new Set())
 const agentVersion = ref<string>('')
-
-function isVersionGte30(versionStr: string): boolean {
-  if (!versionStr) return false
-  const match = versionStr.match(/^(\d+)\.(\d+)\.(\d+)/)
-  if (!match) return false
-  const major = parseInt(match[1], 10)
-  const minor = parseInt(match[2], 10)
-  if (major > 0) return true
-  if (major === 0 && minor >= 3) return true
-  return false
-}
 
 const isQueryingAuth = ref(false)
 const authDetails = ref<{ readable?: boolean; writable?: boolean; executable?: boolean }>({})
@@ -177,7 +169,7 @@ async function saveNewFile() {
   showNewFileEditor.value = false;
 
   try {
-    const useRaw = isVersionGte30(agentVersion.value);
+    const useRaw = isVersionAtLeast(agentVersion.value, '0.3.0');
     if (useRaw) {
       const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
       const res = await client.value!.uploadFileRaw({
@@ -501,18 +493,8 @@ function triggerUpload() {
   fileInputRef.value?.click()
 }
 
-function readBlobAsBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => {
-      const result = reader.result as string
-      resolve(result.substring(result.indexOf(',') + 1))
-    }
-    reader.onerror = () => reject(new Error('文件读取失败'))
-    reader.readAsDataURL(blob)
-  })
-}
-
+// 💡 上传走共享引擎 uploadFileInChunks（upload-chunk.ts）：双通道分流、分片重试、
+//    响应校验全部内聚；此处仅负责 UI 态（进度百分比、速度统计、toast）
 async function handleUpload(e: Event) {
   const input = e.target as HTMLInputElement
   const file = input.files?.[0]
@@ -521,95 +503,39 @@ async function handleUpload(e: Event) {
   const CHUNK_SIZE = getUploadChunkSize();
 
   try {
-    loading.value = true 
+    loading.value = true
     isUploading.value = true
     uploadProgress.value = 0
     uploadSpeed.value = '0 B/s'
     currentChunk.value = 0
     totalChunksCount.value = 0
 
-    const totalSize = file.size
-    let uploadedBytes = 0
+    const useRaw = isVersionAtLeast(agentVersion.value, '0.3.0');
+    if (file.size > CHUNK_SIZE) {
+      totalChunksCount.value = Math.ceil(file.size / CHUNK_SIZE)
+      showToast('info', useRaw ? `大文件自动建立裸字节切片(共 ${totalChunksCount.value} 块)...` : `文件较大，正在分块编码上传 (共 ${totalChunksCount.value} 块)...`, 3000)
+    }
 
-    const uploadTargetPath = currentPath.value
-
-    const useRaw = isVersionGte30(agentVersion.value);
-    
-    if (file.size <= CHUNK_SIZE) {
-      const startTime = performance.now()
-      if (useRaw) {
-        const res = await client.value!.uploadFileRaw({
-          path: uploadTargetPath,
-          filename: file.name,
-          content: file 
-        });
-        if (!res || res.status !== 'ok') throw new Error(res?.message || '裸流直传异常');
-      } else {
-        const base64Content = await readBlobAsBase64(file)
-        const res = await client.value!.uploadFile({
-          path: uploadTargetPath,
-          filename: file.name,
-          content: base64Content
-        });
-        if (!res || res.status !== 'ok') throw new Error(res?.message || '服务器返回异常');
+    await uploadFileInChunks(client.value!, currentPath.value, file, useRaw, (p) => {
+      currentChunk.value = p.currentChunk
+      uploadProgress.value = p.progress
+      if (p.chunkBytes && p.chunkMs) {
+        uploadSpeed.value = formatBytes(p.chunkBytes / (p.chunkMs / 1000)) + '/s'
       }
-      const endTime = performance.now()
-      const duration = (endTime - startTime) / 1000 || 0.001
-      uploadSpeed.value = formatBytes(file.size / duration) + '/s'
-      uploadProgress.value = 100
+      console.log(`[Upload Channel] ${p.filename} - 进度: ${p.currentChunk}/${p.totalChunks}`)
+    })
+
+    if (file.size <= CHUNK_SIZE) {
       showToast('success', `文件 “${file.name}” 上传成功`)
     } else {
-      const totalChunks = Math.ceil(file.size / CHUNK_SIZE)
-      totalChunksCount.value = totalChunks
-      showToast('info', useRaw ? `大文件自动建立裸字节切片(共 ${totalChunks} 块)...` : `文件较大，正在分块编码上传 (共 ${totalChunks} 块)...`, 3000)
-
-      for (let i = 0; i < totalChunks; i++) {
-        currentChunk.value = i + 1
-        const start = i * CHUNK_SIZE
-        const end = Math.min(start + CHUNK_SIZE, file.size)
-        const chunkBlob = file.slice(start, end)
-        const currentChunkSize = end - start
-        const startTime = performance.now()
-        
-        if (useRaw) {
-          // /api/fileraw 分块在 agent 端为幂等落盘（暂存覆盖写 + 按索引合并），失败可安全重试
-          await withRawChunkRetry(async () => {
-            const res = await client.value!.uploadFileRaw({
-              path: uploadTargetPath,
-              filename: file.name,
-              content: chunkBlob,
-              chunk_id: i,
-              total_chunks: totalChunks
-            });
-            if (!res || res.status !== 'ok') throw new Error(res?.message || `第 ${i+1} 块裸流分片传输失败`);
-          });
-        } else {
-          const base64Content = await readBlobAsBase64(chunkBlob)
-          const res = await client.value!.uploadFile({
-            path: uploadTargetPath,
-            filename: file.name,
-            content: base64Content,
-            chunk_id: i,             
-            total_chunks: totalChunks 
-          });
-          if (!res || res.status !== 'ok') throw new Error(res?.message || `第 ${i+1} 块分片传输合并失败`);
-        }
-        const endTime = performance.now()
-
-        uploadedBytes += currentChunkSize
-        uploadProgress.value = Math.round((uploadedBytes / totalSize) * 100)
-        const duration = (endTime - startTime) / 1000 || 0.001
-        uploadSpeed.value = formatBytes(currentChunkSize / duration) + '/s'
-        console.log(`[Upload Channel] ${file.name} - 进度: ${i + 1}/${totalChunks}`)
-      }
       showToast('success', `大文件 “${file.name}” 上传并最终安全合并！`)
     }
-    refresh() 
+    refresh()
   } catch (err: any) {
     showToast('error', `上传失败: ${err.message || '网络或接口故障'}`)
     console.error('Upload Error:', err)
   } finally {
-    input.value = '' 
+    input.value = ''
     loading.value = false
     setTimeout(() => { isUploading.value = false }, 1500)
   }
@@ -640,7 +566,7 @@ async function saveAndClosePreview() {
   const filename = fileContentPath.value.split('/').pop() || 'untitled'
   const targetDir = getParentPath(fileContentPath.value)   
   try {
-    const useRaw = isVersionGte30(agentVersion.value);
+    const useRaw = isVersionAtLeast(agentVersion.value, '0.3.0');
     if (useRaw) {
       const blob = new Blob([editableContent.value], { type: 'text/plain;charset=utf-8' });
       const res = await client.value!.uploadFileRaw({
