@@ -1,12 +1,15 @@
 <!-- src/components/NodeList.vue -->
 <script setup lang="ts">
 import { ref, computed } from 'vue';
-import { useNodes } from '../composables/useNodes';
+import { useNodes, useFlagStatuses } from '../composables/useNodes';
 import NodeCard from './NodeCard.vue';
 import NodeTable from './NodeTable.vue';
 import DialogModal from './DialogModal.vue';
 
 const { nodes, filteredSortedNodes, viewMode, syncNodeBaseInfo, deleteNode, loading, searchQuery } = useNodes();
+
+// 🚩 国旗状态在列表层统一探测一次，Card/Table 两种视图以 prop 只读消费
+const { flagStatuses } = useFlagStatuses(filteredSortedNodes);
 
 const handleRefresh = async (id: string) => {
   await syncNodeBaseInfo(id);
@@ -49,6 +52,7 @@ const handleConfirmDelete = () => {
           v-for="node in filteredSortedNodes"
           :key="node.id"
           :node="node"
+          :flag-statuses="flagStatuses"
           @refresh="handleRefresh"
           @edit="$emit('edit-node', $event)"
           @delete="handleDelete"
@@ -65,6 +69,7 @@ const handleConfirmDelete = () => {
       <NodeTable
         v-else-if="viewMode === 'table'"
         :nodes="filteredSortedNodes"
+        :flag-statuses="flagStatuses"
         @refresh="handleRefresh"
         @edit="$emit('edit-node', $event)"
         @delete="handleDelete"

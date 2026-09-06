@@ -4,6 +4,7 @@
 // 两条上传链路共用，勿在调用方各自硬编码）
 import type { AgentClient } from './agent-client';
 import { readProxyConfig } from './proxy-health';
+import { withRetry } from './retry';
 
 /**
  * 串行逐块上传的主要开销是每块一次完整 HTTP 往返（中转链路还要过 PHP 反代两跳），
@@ -37,8 +38,6 @@ const RAW_CHUNK_MAX_RETRIES = 2;
 /** 每次重试前的等待间隔（毫秒），给中转线路喘息时间 */
 const RAW_CHUNK_RETRY_DELAY_MS = 1000;
 
-const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
-
 /**
  * /api/fileraw 裸流分块重试执行器：失败自动重试至多 RAW_CHUNK_MAX_RETRIES 次，仍失败则原样抛出。
  * 🔥 安全前提（已核实 Kisama_agent 四条轨道 go/py/js/java）：agent 将每块写入
@@ -47,17 +46,8 @@ const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, m
  * 每次重试会重新经过 pickProxyTunnel 随机盲选，天然更换中转线路。
  * ⚠️ 仅限 /api/fileraw；过期接口 /api/file 未按此核实，不得套用。
  */
-export async function withRawChunkRetry<T>(attempt: () => Promise<T>): Promise<T> {
-  let lastErr: unknown;
-  for (let i = 0; i <= RAW_CHUNK_MAX_RETRIES; i++) {
-    try {
-      return await attempt();
-    } catch (e) {
-      lastErr = e;
-      if (i < RAW_CHUNK_MAX_RETRIES) await sleep(RAW_CHUNK_RETRY_DELAY_MS);
-    }
-  }
-  throw lastErr;
+export function withRawChunkRetry<T>(attempt: () => Promise<T>): Promise<T> {
+  return withRetry(attempt, { retries: RAW_CHUNK_MAX_RETRIES, delayMs: RAW_CHUNK_RETRY_DELAY_MS });
 }
 
 /**

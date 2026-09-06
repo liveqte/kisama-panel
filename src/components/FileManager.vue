@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { ref, shallowRef, computed, watch, type Ref } from 'vue'
-import { AgentClient } from '../lib/agent-client'
+import { AgentClient, createClientForNode } from '../lib/agent-client'
 import { getUploadChunkSize, uploadFileInChunks } from '../lib/upload-chunk'
 import { isVersionAtLeast } from '../lib/version'
+import { textToBase64 } from '../lib/b64'
 import type { AgentNode } from '../types'
 import DialogModal from './DialogModal.vue'
 import FileViewer from './FileViewer.vue'
@@ -184,7 +185,7 @@ async function saveNewFile() {
       await client.value!.uploadFile({
         path: targetDir,
         filename: filename,
-        content: btoa(unescape(encodeURIComponent(content))) 
+        content: textToBase64(content)
       });
     }
     showToast('success', `文件 “${filename}” 创建成功`);
@@ -251,15 +252,7 @@ const encryptionStatus = computed(() => {
 })
 
 async function initClient() {
-  const ecdsaKey = props.node.ecdsaPrivateKey || props.globalConfig?.ecdsaPrivateKey || ''
-  const eciesKey = props.node.eciesPrivateKey || props.globalConfig?.eciesPrivateKey || ''
-  client.value = new AgentClient({
-    domain: props.node.domain,
-    eciesPrivateKey: eciesKey,
-    ecdsaPrivateKey: ecdsaKey,
-    timeout: 600000,
-    Encryption: true 
-  })
+  client.value = createClientForNode(props.node, props.globalConfig, { timeout: 600000 })
   try {
     const baseInfo = await client.value.getBaseInfo()
     if (baseInfo && baseInfo.version) {
@@ -576,7 +569,7 @@ async function saveAndClosePreview() {
       });
       if (!res || res.status !== 'ok') throw new Error(res?.message || '保存裸数据异常');
     } else {
-      const base64Content = btoa(unescape(encodeURIComponent(editableContent.value)))
+      const base64Content = textToBase64(editableContent.value)
       const res = await client.value!.uploadFile({
         path: targetDir,
         filename: filename,

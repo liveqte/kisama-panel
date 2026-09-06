@@ -2,9 +2,11 @@
 import { computed, inject, type Ref } from 'vue';
 import type { AgentNode } from '../types';
 import { hoveredNode, showPreview, isPersistent } from '../composables/usePreview';
-import { useNodeFlagStatus } from '../composables/useNodes';
-import { isVersionAtLeast, isGoVersion } from '../lib/version';
-import { isLegacyAgentVersion, LEGACY_AGENT_EOL } from '../lib/proto-detect';
+import {
+  isPhpNode, isLegacyAgent, hasAiAutomation, hasArgoTunnel,
+  formatRelativeTime, getOsIcon, formatArch
+} from '../lib/node-meta';
+import { LEGACY_AGENT_EOL } from '../lib/proto-detect';
 
 const handleMouseEnter = () => {
   if (showPreview.value) {
@@ -20,37 +22,16 @@ const handleMouseLeave = () => {
 
 const props = defineProps<{
   node: AgentNode;
+  /** 🚩 国旗状态映射（NodeList 层统一探测后下发，本组件只读不请求） */
+  flagStatuses?: Record<string, string>;
 }>();
-
-// 💡 ✨【核心新增】：通过版本特征刚性判定当前是否为 PHP 探针节点
-const isPhpNode = computed(() => {
-  return !!props.node.baseinfo?.version?.toLowerCase().includes('php');
-});
-
-// ⚠️ LEGACY_AGENT_SUPPORT（0.6.0 移除）：旧版 agent（<0.4.8）提示角标。
-// 不排除 PHP 探针节点 —— 其同样走旧 2 段签名协议，纯按版本号判定。
-const isLegacyAgent = computed(() => {
-  return isLegacyAgentVersion(props.node.baseinfo?.version);
-});
-
-// 💡 🤖【核心修改】：AI 自动化按钮需要代理版本 >= 0.4.3 才支持（临时密钥模块），PHP 版本同样开放
-const hasAiAutomation = computed(() => {
-  return isVersionAtLeast(props.node.baseinfo?.version, '0.4.3');
-});
-
-// 💡 🌐【核心新增】：内网映射（Argo 临时隧道）按钮 —— 仅版本 >= 0.4.5 且非 GO 版本可用（/api/argo 仅 Python 版实现）
-const hasArgoTunnel = computed(() => {
-  if (isPhpNode.value) return false;
-  if (isGoVersion(props.node.baseinfo?.version)) return false;
-  return isVersionAtLeast(props.node.baseinfo?.version, '0.4.5');
-});
 
 // 💡 ✨【优雅闭环】：直接跨级 Inject 拿到响应式状态锁，100% 免疫中转层污染
 const updatingNodeIds = inject<Ref<Set<string>>>('updatingNodeIds');
 
 const emit = defineEmits<{
   (e: 'refresh', id: string): void;
-  (e: 'edit', id: string): void; 
+  (e: 'edit', id: string): void;
   (e: 'delete', id: string): void;
   (e: 'terminal', id: string): void;
   (e: 'files', id: string): void;
@@ -61,47 +42,8 @@ const emit = defineEmits<{
   (e: 'update-agent', id: string): void;
 }>();
 
-const formatRelativeTime = (ts?: number): string => {
-  if (!ts) return '从未连接';
-  const diff = Date.now() - ts;
-  const mins = Math.floor(diff / 60000);
-  if (mins < 1) return '刚刚';
-  if (mins < 60) return `${mins}m前`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours}h前`;
-  return `${Math.floor(hours / 24)}d前`;
-};
-
-const { flagStatus } = useNodeFlagStatus(
-  computed(() => props.node.baseinfo?.ipv4 || ''),
-  computed(() => props.node.flag),
-  computed(() => props.node.ipType)
-);
-
-// 核心系统信息提取
-const getOsIcon = (osText?: string): string => {
-  if (!osText) return '💻';
-  const os = osText.toLowerCase();
-  if (os.includes('debian')) return '🍥';
-  if (os.includes('ubuntu')) return '🟠';
-  if (os.includes('centos') || os.includes('redhat') || os.includes('rhel')) return '⛑️';
-  if (os.includes('fedora')) return '🧢';
-  if (os.includes('alpine')) return '🗻';
-  if (os.includes('arch')) return '⛺';
-  if (os.includes('linux')) return '🐧';
-  if (os.includes('windows')) return '🪟';
-  if (os.includes('macos') || os.includes('darwin')) return '🍎';
-  if (os.includes('freebsd')) return '😈';
-  return '💻';
-};
-
-const formattedArch = computed(() => {
-  if (!props.node.baseinfo?.arch) return '未知';
-  const arch = props.node.baseinfo.arch.toLowerCase();
-  if (arch.includes('x86_64') || arch.includes('amd64')) return 'X86_64';
-  if (arch.includes('aarch64') || arch.includes('arm64')) return 'ARM64';
-  return props.node.baseinfo.arch.toUpperCase();
-});
+// 🚩 国旗状态：读 NodeList 统一下发的映射，缺省 UNKNOWN（与原单卡探测初值一致）
+const flagStatus = computed(() => props.flagStatuses?.[props.node.id] || 'UNKNOWN');
 
 const displayIpv6 = computed(() => {
   const ipv6 = props.node.baseinfo?.ipv6;
@@ -132,7 +74,7 @@ const displayIpv6 = computed(() => {
         <h3 :title="node.name">{{ node.name }}</h3>
         <!-- ⚠️ LEGACY_AGENT_SUPPORT（0.6.0 移除）：旧版 agent 提示角标 -->
         <span
-          v-if="isLegacyAgent"
+          v-if="isLegacyAgent(node)"
           class="legacy-agent-chip"
           :title="`该节点运行旧版 agent（<0.4.8），面板 ${LEGACY_AGENT_EOL} 起将不再支持，请升级 agent`"
         >旧版</span>
@@ -151,7 +93,7 @@ const displayIpv6 = computed(() => {
         </span>
         <span class="divider">|</span>
         <span class="info-item" title="CPU架构">
-          ⚙️ {{ formattedArch }}
+          ⚙️ {{ formatArch(node.baseinfo?.arch) }}
         </span>
         <span class="divider">|</span>
         <span class="info-item meta-time" title="最后连接时间">
@@ -184,7 +126,7 @@ const displayIpv6 = computed(() => {
         
         <!-- 💡 ✨【核心修改点 1】：全功能终端按钮，若为 PHP 探针节点则直接隐藏 -->
         <button 
-          v-if="!isPhpNode" 
+          v-if="!isPhpNode(node)" 
           class="feature-btn" 
           title="全功能终端" 
           @click="$emit('full-terminal', node.id)"
@@ -196,7 +138,7 @@ const displayIpv6 = computed(() => {
         
         <!-- 💡 ✨【核心修改点 2】：计划任务管理按钮，若为 PHP 探针节点则直接隐藏 -->
         <button 
-          v-if="!isPhpNode" 
+          v-if="!isPhpNode(node)" 
           class="feature-btn" 
           title="任务" 
           @click="$emit('tasks', node.id)"
@@ -206,7 +148,7 @@ const displayIpv6 = computed(() => {
         
         <!-- 💡 ✨【核心新增】：AI 自动化授权按钮，仅当代理版本 >= 0.4.3 时显示 -->
         <button 
-          v-if="hasAiAutomation" 
+          v-if="hasAiAutomation(node)" 
           class="feature-btn ai-prompt-btn" 
           title="AI 自动化" 
           @click="$emit('ai-prompt', node.id)"
@@ -216,7 +158,7 @@ const displayIpv6 = computed(() => {
         
         <!-- 💡 🌐【核心新增】：内网映射（Argo 临时隧道）按钮，仅当版本 >= 0.4.5 且非 GO 版本时显示 -->
         <button 
-          v-if="hasArgoTunnel" 
+          v-if="hasArgoTunnel(node)" 
           class="feature-btn argo-tunnel-btn" 
           title="内网映射" 
           @click="$emit('argo-tunnel', node.id)"

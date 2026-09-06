@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, watch, computed, onMounted } from 'vue';
 import DialogModal from './DialogModal.vue';
-import { AgentClient } from '../lib/agent-client';
+import { createClientForNode } from '../lib/agent-client';
 import { getVersionSuffix } from '../lib/version';
 import type { AgentNode } from '../types';
 
@@ -84,15 +84,7 @@ const probeRemoteEnvironment = async () => {
   }
 
   try {
-    const ecdsaKey = props.node.ecdsaPrivateKey || props.globalConfig.ecdsaPrivateKey || '';
-    const eciesKey = props.node.eciesPrivateKey || props.globalConfig.eciesPrivateKey || '';
-    
-    const client = new AgentClient({
-      domain: props.node.domain,
-      eciesPrivateKey: eciesKey,
-      ecdsaPrivateKey: ecdsaKey,
-      Encryption: true
-    });
+    const client = createClientForNode(props.node, props.globalConfig);
 
     try {
       await client.getBaseInfo();
@@ -153,16 +145,8 @@ const loadPickerFiles = async () => {
   isPickerLoading.value = true;
   pickerFiles.value = [];
   try {
-    const ecdsaKey = props.node.ecdsaPrivateKey || props.globalConfig.ecdsaPrivateKey || '';
-    const eciesKey = props.node.eciesPrivateKey || props.globalConfig.eciesPrivateKey || '';
-    
-    const client = new AgentClient({
-      domain: props.node.domain,
-      eciesPrivateKey: eciesKey,
-      ecdsaPrivateKey: ecdsaKey,
-      Encryption: true
-    });
-    
+    const client = createClientForNode(props.node, props.globalConfig);
+
     await client.getBaseInfo();
     const res = await client.listFiles(pickerPath.value, false);
     pickerFiles.value = res.files || [];

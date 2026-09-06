@@ -4,7 +4,7 @@
 -->
 <script setup lang="ts">
 import { ref, watch, computed } from 'vue';
-import { AgentClient, type TempKeyResponse } from '../lib/agent-client';
+import { createClientForNode, type TempKeyResponse } from '../lib/agent-client';
 import { AGENT_REPO, fetchLatestReleaseTagOrMain } from '../lib/agent-source';
 import { sanitizeKeyInput } from '../lib/key-normalize';
 import type { AgentNode } from '../types';
@@ -116,17 +116,10 @@ const load = async () => {
   error.value = null;
   copied.value = false;
   try {
-    const ecdsaKey = props.node.ecdsaPrivateKey || props.globalConfig?.ecdsaPrivateKey || '';
-    const eciesKey = props.node.eciesPrivateKey || props.globalConfig?.eciesPrivateKey || '';
-    if (!ecdsaKey || !eciesKey) {
+    if (!props.node.ecdsaPrivateKey && !props.globalConfig?.ecdsaPrivateKey) {
       throw new Error('该节点缺少 ECDSA/ECIES 控制端密钥配置，无法通过认证获取临时密钥');
     }
-    const client = new AgentClient({
-      domain: props.node.domain,
-      eciesPrivateKey: eciesKey,
-      ecdsaPrivateKey: ecdsaKey,
-      timeout: 15000,
-    });
+    const client = createClientForNode(props.node, props.globalConfig);
     // 🌐 必须先建立会话握手：调用 /api/baseinfo 获取 session_key 并完成会话认证，
     // 否则后续 /api/tempkey 会因服务器尚未建立会话而失败（表现为窗口轮询不到临时密钥）
     await client.getBaseInfo();

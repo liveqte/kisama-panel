@@ -15,7 +15,7 @@ import NodeFilterSort from './components/NodeFilterSort.vue';
 //---------------------更新相关----------------------------------------
 // 💡 ✨ 1. 引入刚才编写好的全自动热升级高可用核心库
 import { executeAgentUpdate } from './lib/update';
-import { AgentClient, pickProxyTunnelFor } from './lib/agent-client';
+import { pickProxyTunnelFor, createClientForNode } from './lib/agent-client';
 import { sanitizeKeyInput } from './lib/key-normalize';
 import UpdateModal from './components/UpdateModal.vue'; // 💡 引入新组件
 import { loadWebDavConfig } from './lib/webdav'; // ☁️ WebDAV 登录态读取
@@ -67,15 +67,7 @@ const handleExecuteUpdatePayload = async (payload: { agentType: string; primaryF
   showToast(`🔄 开始建立与 [${node.name}] 的专属分发管道...`, 'info');
 
   try {
-    const ecdsaKey = node.ecdsaPrivateKey || globalConfig.value.ecdsaPrivateKey || '';
-    const eciesKey = node.eciesPrivateKey || globalConfig.value.eciesPrivateKey || '';
-    const client = new AgentClient({
-      domain: node.domain,
-      eciesPrivateKey: eciesKey,
-      ecdsaPrivateKey: ecdsaKey,
-      timeout: 60000,
-      Encryption: true
-    });
+    const client = createClientForNode(node, globalConfig.value, { timeout: 60000 });
 
     // 💡 ✨【同步对齐修改点】：把 payload（含用户精选的子目录路径）原封不动投送给执行器
     await executeAgentUpdate(client, globalConfig.value, payload, (status, progressPayload) => {

@@ -2,6 +2,8 @@
 import { ref, onMounted, computed, watch } from 'vue';
 import { zipSync, strToU8 } from 'fflate';
 import { inject } from 'vue';
+import { p256 } from '@noble/curves/nist.js';
+import { b64ToBytes, bytesToB64, bytesToHex } from '../lib/b64';
 import {
   AGENT_REPO,
   fetchLatestReleaseTagOrMain,
@@ -167,28 +169,13 @@ const compressedEcdsaB64 = computed(() => {
       .replace(/-----\s*BEGIN[^-]*-----,?/g, '')
       .replace(/-----\s*END[^-]*-----,?/g, '')
       .replace(/\s+/g, '');
-    
-    const binaryStr = atob(cleanedB64);
-    const bytes = new Uint8Array(binaryStr.length);
-    for (let i = 0; i < binaryStr.length; i++) {
-      bytes[i] = binaryStr.charCodeAt(i);
-    }
-    
+
+    const bytes = b64ToBytes(cleanedB64);
+
     if (bytes.length >= 65 && bytes[bytes.length - 65] === 0x04) {
-      const xBytes = bytes.slice(bytes.length - 64, bytes.length - 32);
-      const lastByteOfY = bytes[bytes.length - 1]; 
-      
-      const prefix = (lastByteOfY % 2 === 0) ? 0x02 : 0x03;
-      
-      const compressed = new Uint8Array(33);
-      compressed[0] = prefix;
-      compressed.set(xBytes, 1);
-      
-      let binary = '';
-      for (let i = 0; i < compressed.length; i++) {
-        binary += String.fromCharCode(compressed[i]);
-      }
-      return btoa(binary);
+      // 💡 点压缩统一交给 @noble/curves（原先为手工取 x + y 奇偶前缀）
+      const point = p256.ProjectivePoint.fromHex(bytesToHex(bytes.subarray(bytes.length - 65)));
+      return bytesToB64(point.toRawBytes(true));
     }
     return cleanedB64;
   } catch (e) {

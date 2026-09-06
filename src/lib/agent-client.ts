@@ -12,6 +12,8 @@ import { gcm } from '@noble/ciphers/aes';
 import type { AgentProtoScheme } from './proto-detect';
 import { getProtoScheme, saveProtoScheme, clearProtoScheme } from './proto-detect';
 import { readProxyConfig } from './proxy-health';
+import { b64ToBytes, bytesToB64, bytesToHex } from './b64';
+import type { AgentNode } from '../types';
 
 // ==================== 中转选路共享调度 ====================
 
@@ -210,27 +212,11 @@ export class AgentAPIError extends Error {
 }
 
 // ==================== 核心助手函数保持不变 (getBytes, b64ToBytes, bytesToB64, generateAuthHeaders, aesGcmEncrypt, eciesDecryptResponse) ====================
-const b64ToBytes = (b64: string): Uint8Array => {
-  const cleaned = b64.replace(/\s/g, '');
-  if (!/^[A-Za-z0-9+/=]+$/.test(cleaned)) {
-    throw new Error(`私钥包含非法字符。前20字符: ${cleaned.slice(0, 20)}`);
-  }
-  return new Uint8Array(atob(cleaned).split('').map(c => c.charCodeAt(0)));
-};
-function bytesToB64(bytes: Uint8Array): string {
-  let binary = '';
-  const chunkSize = 8192;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return window.btoa(binary);
-}
 const generateNonce = (): string => bytesToB64(crypto.getRandomValues(new Uint8Array(16)));
 const getTimestamp = (): string => String(Math.floor(Date.now() / 1000));
 
 /** sha256 小写 hex（v2 签名的 body 摘要段） */
-const sha256Hex = (bytes: Uint8Array): string =>
-  Array.from(sha256(bytes)).map((b) => b.toString(16).padStart(2, '0')).join('');
+const sha256Hex = (bytes: Uint8Array): string => bytesToHex(sha256(bytes));
 
 /** 空请求体的 SHA256（GET/DELETE 等无体请求，以及 /api/fileraw 裸流上传固定使用） */
 export const EMPTY_BODY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
@@ -272,7 +258,7 @@ function extractP256PrivBytes(ecdsaSkPem: string): Uint8Array {
   const pemContent = ecdsaSkPem.includes(pemHeader) ? ecdsaSkPem : `${pemHeader}\n${ecdsaSkPem}\n${pemFooter}`;
   const derBase64 = pemContent.replace(pemHeader, "").replace(pemFooter, "").replace(/\s/g, "");
   if (!derBase64) throw new Error("ECDSA 私钥为空");
-  const derBytes = new Uint8Array(atob(derBase64).split("").map((c) => c.charCodeAt(0)));
+  const derBytes = b64ToBytes(derBase64);
   for (let i = 0; i < derBytes.length - 34; i++) {
     if (derBytes[i] === 0x04 && derBytes[i + 1] === 0x20 && i > 20 && derBytes[i - 2] === 0x04) {
       const privKeyBytes = derBytes.subarray(i + 2, i + 34);
@@ -869,4 +855,23 @@ export class AgentClient {
   async deleteArgoTunnel(data: ArgoDeleteRequest): Promise<ArgoDeleteResponse> {
     return this.request<ArgoDeleteResponse>("DELETE", "/api/argo", data);
   }
+}
+// ==================== 节点客户端工厂 ====================
+
+/**
+ * 节点客户端工厂：收敛「节点级密钥优先、全局配置兜底 + new AgentClient」的重复样板
+ * （原先在 useNodes / task-daemon / App / FileManager / Terminal / Terminal2 / UpdateModal / AiPrompt 八处各写一份）
+ */
+export function createClientForNode(
+  node: Pick<AgentNode, 'domain' | 'ecdsaPrivateKey' | 'eciesPrivateKey'>,
+  globalConfig?: { ecdsaPrivateKey?: string; eciesPrivateKey?: string },
+  opts: { timeout?: number; Encryption?: boolean } = {}
+): AgentClient {
+  return new AgentClient({
+    domain: node.domain,
+    eciesPrivateKey: node.eciesPrivateKey || globalConfig?.eciesPrivateKey || '',
+    ecdsaPrivateKey: node.ecdsaPrivateKey || globalConfig?.ecdsaPrivateKey || '',
+    timeout: opts.timeout ?? 15_000,
+    Encryption: opts.Encryption ?? true,
+  });
 }

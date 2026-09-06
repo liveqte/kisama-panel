@@ -2,17 +2,12 @@
 
 import createNoise from 'noise-c.wasm';
 import wasmUrl from '../assets/noise-c.wasm?inline-b64';
+import { b64ToBytes } from './b64';
 
 // ============ 工具函数 ============
 const loadWasmBytes = async (): Promise<Uint8Array> => {
   if (wasmUrl.startsWith('data:')) {
-    const base64 = wasmUrl.slice(wasmUrl.indexOf(',') + 1);
-    const binaryString = window.atob(base64);
-    const bytes = new Uint8Array(binaryString.length);
-    for (let i = 0; i < binaryString.length; i++) {
-      bytes[i] = binaryString.charCodeAt(i);
-    }
-    return bytes;
+    return b64ToBytes(wasmUrl.slice(wasmUrl.indexOf(',') + 1));
   }
   const res = await fetch(wasmUrl);
   if (!res.ok) throw new Error(`[Noise] WASM 资源请求失败: HTTP ${res.status} ${wasmUrl}`);
@@ -20,14 +15,7 @@ const loadWasmBytes = async (): Promise<Uint8Array> => {
 };
 const base64ToUint8Array = (base64: string): Uint8Array => {
   try {
-    const cleanBase64 = base64.replace(/\s+/g, '');
-    const binaryString = window.atob(cleanBase64);
-    const len = binaryString.length;
-    const bytes = new Uint8Array(len);
-    for (let i = 0; i < len; i++) {
-      bytes[i] = binaryString.charCodeAt(i);
-    }
-    return bytes;
+    return b64ToBytes(base64);
   } catch (err) {
     throw new Error(`Base64 解码失败，请检查密钥格式: ${err}`);
   }

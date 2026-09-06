@@ -37,51 +37,6 @@ export interface WebDavResourceInfo {
   contentType?: string;
 }
 
-/** 本地文件快照：参与新旧对比的本地侧信息；传 null 表示本地不存在该文件 */
-export interface LocalFileSnapshot {
-  content: string | Uint8Array;
-  /** 本地最后修改时间（epoch ms） */
-  modifiedAt: number;
-}
-
-export type SyncDirection =
-  | 'upload-local'    // 本地较新：应把本地配置上传覆盖远端
-  | 'download-remote' // 远端较新：应把远程配置下载下来覆盖本地
-  | 'in-sync'         // 内容一致，无需任何操作
-  | 'conflict';       // 双方内容不同且时间接近（疑似两端都被改过），需人工裁决
-
-export interface SyncComparison {
-  direction: SyncDirection;
-  /** 判定原因（中文，可直接展示到 UI） */
-  reason: string;
-  localExists: boolean;
-  remoteExists: boolean;
-  contentIdentical: boolean;
-  localMtime?: number;
-  remoteMtime?: number;
-  remoteEtag?: string;
-  localHash?: string;
-  remoteHash?: string;
-}
-
-export type ConflictStrategy = 'manual' | 'prefer-local' | 'prefer-remote';
-
-export interface SyncRunOptions {
-  /** 冲突处理策略，默认 manual（不执行动作，交由上层裁决） */
-  conflictStrategy?: ConflictStrategy;
-  /** 仅做决策不实际传输，默认 false */
-  dryRun?: boolean;
-  /** 双方修改时间差小于该值（毫秒）且内容不同时视为冲突，默认 2000 */
-  timeSkewToleranceMs?: number;
-}
-
-export interface SyncRunResult {
-  comparison: SyncComparison;
-  action: 'uploaded' | 'downloaded' | 'skipped' | 'conflict';
-  /** action 为 downloaded 时返回远端内容；本地快照是字符串则返回解码后的文本，否则返回原始字节 */
-  content?: string | Uint8Array;
-}
-
 export class WebDavError extends Error {
   readonly statusCode: number;
   readonly method: string;
@@ -101,28 +56,6 @@ const PROPFIND_BODY = `<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:">
   <d:prop><d:displayname/><d:resourcetype/><d:getcontentlength/><d:getlastmodified/><d:getetag/><d:getcontenttype/></d:prop>
 </d:propfind>`;
-
-function toBytes(content: string | Uint8Array): Uint8Array {
-  return typeof content === 'string' ? new TextEncoder().encode(content) : content;
-}
-
-/**
- * 内容哈希：优先 SHA-256（需安全上下文 https/localhost），
- * 非安全上下文自动退化为 FNV-1a 32 位（仅用于相等性比对，配置文本场景足够）
- */
-async function hashContent(content: string | Uint8Array): Promise<string> {
-  const bytes = toBytes(content);
-  if (globalThis.crypto?.subtle) {
-    const digest = await crypto.subtle.digest('SHA-256', bytes as unknown as BufferSource);
-    return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
-  }
-  let h = 0x811c9dc5;
-  for (let i = 0; i < bytes.length; i++) {
-    h ^= bytes[i];
-    h = Math.imul(h, 0x01000193);
-  }
-  return `fnv1a-${(h >>> 0).toString(16).padStart(8, '0')}`;
-}
 
 function findByLocalName(root: Element | Document, name: string): Element[] {
   return Array.from(root.getElementsByTagName('*')).filter(el => el.localName === name);
@@ -165,8 +98,6 @@ export class WebDavClient {
   private readonly proxyDomain: string;
   private readonly headers: Record<string, string>;
   private readonly timeout: number;
-  /** 服务器与本机的时钟偏移（server - local，毫秒），懒测量并缓存，用于消除跨机器时钟不一致的误判 */
-  private clockOffsetMs: number | null = null;
 
   constructor(options: WebDavOptions) {
     const rawUrl = options.serverUrl.trim();
@@ -285,24 +216,6 @@ export class WebDavClient {
     return parseMultistatus(String(res.data))[0] ?? null;
   }
 
-  async exists(remotePath: string): Promise<boolean> {
-    return (await this.stat(remotePath)) !== null;
-  }
-
-  /** 列出目录下的一级子项；目录不存在返回 []（自动剔除目录自身的自引用条目） */
-  async list(remotePath = ''): Promise<WebDavResourceInfo[]> {
-    const target = remotePath.replace(/\/+$/g, '');
-    const res = await this.request('PROPFIND', target, {
-      headers: { Depth: '1', 'Content-Type': 'application/xml;charset=utf-8' },
-      body: PROPFIND_BODY,
-    });
-    if (res.status === 404) return [];
-    this.assertOk(res, 'PROPFIND', target, [207]);
-    const all = parseMultistatus(String(res.data));
-    const selfPath = all[0]?.path;
-    return all.filter(item => item.path !== selfPath);
-  }
-
   // -------------------- 目录管理 --------------------
 
   /** 创建单级目录；已存在（HTTP 405）视为成功 */
@@ -330,14 +243,6 @@ export class WebDavClient {
     return String(res.data);
   }
 
-  /** 下载二进制内容；404 返回 null */
-  async downloadBinary(remotePath: string): Promise<Uint8Array | null> {
-    const res = await this.request('GET', remotePath, { responseType: 'arraybuffer' });
-    if (res.status === 404) return null;
-    this.assertOk(res, 'GET', remotePath);
-    return new Uint8Array(res.data as ArrayBuffer);
-  }
-
   /** 上传文本内容，默认自动创建父级目录 */
   async uploadText(remotePath: string, content: string, options: { ensureParents?: boolean } = {}): Promise<void> {
     await this.uploadBinary(remotePath, new TextEncoder().encode(content), options);
@@ -362,150 +267,6 @@ export class WebDavClient {
   async delete(remotePath: string): Promise<void> {
     const res = await this.request('DELETE', remotePath);
     this.assertOk(res, 'DELETE', remotePath, [200, 204, 404]);
-  }
-
-  /** 移动 / 重命名（Overwrite: T，目标存在时直接覆盖） */
-  async move(fromPath: string, toPath: string): Promise<void> {
-    const res = await this.request('MOVE', fromPath, {
-      headers: { Destination: this.buildUrl(toPath), Overwrite: 'T' },
-    });
-    this.assertOk(res, 'MOVE', fromPath, [200, 201, 204]);
-  }
-
-  /** 复制（Overwrite: T，目标存在时直接覆盖） */
-  async copy(fromPath: string, toPath: string): Promise<void> {
-    const res = await this.request('COPY', fromPath, {
-      headers: { Destination: this.buildUrl(toPath), Overwrite: 'T' },
-    });
-    this.assertOk(res, 'COPY', fromPath, [200, 201, 204]);
-  }
-
-  // -------------------- 同步决策核心 --------------------
-
-  /**
-   * 测量服务器与本机的时钟偏移（毫秒），结果缓存复用。
-   * 跨机器比较"谁更新"之前先校准时间基准，避免双方系统时间不一致导致误判。
-   */
-  async measureClockOffset(): Promise<number> {
-    const res = await this.request('OPTIONS', '');
-    const serverNow = new Date(res.headers['date'] || '').getTime();
-    this.clockOffsetMs = Number.isNaN(serverNow) ? 0 : serverNow - Date.now();
-    return this.clockOffsetMs;
-  }
-
-  private async getClockOffset(): Promise<number> {
-    return this.clockOffsetMs !== null ? this.clockOffsetMs : await this.measureClockOffset();
-  }
-
-  /**
-   * 新旧对比核心：判定同步方向
-   * 规则：
-   *  1. 一侧缺失 → 存在的一侧为源（upload-local / download-remote）
-   *  2. 内容哈希一致 → in-sync
-   *  3. 内容不同 → 校准时钟后比较修改时间：相差在容差内视为 conflict，
-   *     否则新的一方获胜；无法获取远端修改时间时保守判为 conflict
-   */
-  async compareWithRemote(
-    local: LocalFileSnapshot | null,
-    remotePath: string,
-    options: { timeSkewToleranceMs?: number } = {}
-  ): Promise<SyncComparison> {
-    const tolerance = options.timeSkewToleranceMs ?? 2_000;
-    const remoteInfo = await this.stat(remotePath);
-
-    if (!local || !remoteInfo) {
-      if (!local && !remoteInfo) {
-        return { direction: 'in-sync', reason: '本地与远端均不存在该文件', localExists: false, remoteExists: false, contentIdentical: true };
-      }
-      if (local) {
-        return {
-          direction: 'upload-local',
-          reason: '远端不存在该配置，将上传本地版本',
-          localExists: true, remoteExists: false, contentIdentical: false,
-          localMtime: local.modifiedAt, localHash: await hashContent(local.content),
-        };
-      }
-      return {
-        direction: 'download-remote',
-        reason: '本地不存在该配置，将从远端下载',
-        localExists: false, remoteExists: true, contentIdentical: false,
-        remoteMtime: remoteInfo!.lastModified, remoteEtag: remoteInfo!.etag,
-      };
-    }
-
-    const localHash = await hashContent(local!.content);
-    const remoteData = await this.downloadBinary(remotePath);
-    const base: SyncComparison = {
-      direction: 'in-sync',
-      reason: '',
-      localExists: true,
-      remoteExists: true,
-      contentIdentical: false,
-      localMtime: local!.modifiedAt,
-      remoteMtime: remoteInfo.lastModified,
-      remoteEtag: remoteInfo.etag,
-      localHash,
-    };
-
-    if (!remoteData) {
-      return { ...base, direction: 'conflict', reason: '远端内容读取失败（可能已被并发删除），请重试或人工处理' };
-    }
-    const remoteHash = await hashContent(remoteData);
-    base.remoteHash = remoteHash;
-
-    if (localHash === remoteHash) {
-      return { ...base, direction: 'in-sync', contentIdentical: true, reason: '本地与远端内容完全一致，无需同步' };
-    }
-
-    const offset = await this.getClockOffset();
-    const localEffective = local!.modifiedAt + offset;
-    const remoteMtime = remoteInfo.lastModified;
-
-    if (remoteMtime <= 0) {
-      return { ...base, direction: 'conflict', reason: '双方内容不同且远端未提供修改时间，无法自动裁决' };
-    }
-    if (Math.abs(remoteMtime - localEffective) <= tolerance) {
-      return { ...base, direction: 'conflict', reason: '双方内容均被修改且时间几乎相同，需要人工选择保留哪一方' };
-    }
-    if (localEffective > remoteMtime) {
-      return { ...base, direction: 'upload-local', reason: `本地版本较新（本地 ${new Date(localEffective).toLocaleString()} > 远端 ${new Date(remoteMtime).toLocaleString()}），将上传覆盖远端` };
-    }
-    return { ...base, direction: 'download-remote', reason: `远端版本较新（远端 ${new Date(remoteMtime).toLocaleString()} > 本地 ${new Date(localEffective).toLocaleString()}），将下载覆盖本地` };
-  }
-
-  /**
-   * 一站式同步：对比 → 按方向执行传输
-   * - upload-local：把本地内容 PUT 到远端
-   * - download-remote：下载远端内容返回给调用方（由调用方写回本地文件）
-   * - in-sync：不动作
-   * - conflict：按 conflictStrategy 处理，manual 时仅返回对比结果不动数据
-   */
-  async syncFile(local: LocalFileSnapshot | null, remotePath: string, options: SyncRunOptions = {}): Promise<SyncRunResult> {
-    const comparison = await this.compareWithRemote(local, remotePath, options);
-    let direction = comparison.direction;
-
-    const strategy = options.conflictStrategy ?? 'manual';
-    if (direction === 'conflict') {
-      if (strategy === 'prefer-local') direction = 'upload-local';
-      else if (strategy === 'prefer-remote') direction = 'download-remote';
-    }
-
-    if (direction === 'upload-local' && !options.dryRun) {
-      await this.uploadBinary(remotePath, toBytes(local!.content));
-      return { comparison, action: 'uploaded' };
-    }
-    if (direction === 'download-remote') {
-      const bytes = await this.downloadBinary(remotePath);
-      const content = bytes === null
-        ? undefined
-        : typeof local?.content === 'string' ? new TextDecoder().decode(bytes) : bytes;
-      return { comparison, action: options.dryRun ? 'skipped' : 'downloaded', content };
-    }
-
-    return {
-      comparison,
-      action: comparison.direction === 'conflict' && strategy === 'manual' ? 'conflict' : 'skipped',
-    };
   }
 }
 

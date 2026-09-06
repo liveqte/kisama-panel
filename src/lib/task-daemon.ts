@@ -4,7 +4,8 @@
 // 触发这里的脚本任务维护、基础信息同步或任务恢复逻辑。
 import { useNodes } from '../composables/useNodes';
 import { probeProxyPoolHealth } from './proxy-health';
-import { AgentClient } from './agent-client';
+import { AgentClient, createClientForNode } from './agent-client';
+import { withRetry } from './retry';
 import { runConfigSync } from './configsync';
 import type { AgentNode } from '../types';
 
@@ -124,15 +125,7 @@ class TaskDaemon {
     if (cached && Date.now() - cached.cachedAt < this.CLIENT_TTL_MS) {
       return cached.client;
     }
-    const ecdsaKey = node.ecdsaPrivateKey || globalConfig?.ecdsaPrivateKey || '';
-    const eciesKey = node.eciesPrivateKey || globalConfig?.eciesPrivateKey || '';
-    const client = new AgentClient({
-      domain: node.domain,
-      eciesPrivateKey: eciesKey,
-      ecdsaPrivateKey: ecdsaKey,
-      timeout: 15000,
-      Encryption: true
-    });
+    const client = createClientForNode(node, globalConfig, { timeout: 15000 });
     await client.getBaseInfo();
     this.clientCache.set(node.id, { client, cachedAt: Date.now() });
     return client;
@@ -200,28 +193,23 @@ class TaskDaemon {
 
         eligibleCount++;
         try {
-          await syncNodeBaseInfo(node.id);
+          await withRetry(() => syncNodeBaseInfo(node.id), {
+            retries: 1,
+            onRetry: () => console.warn(`[TaskDaemon] 节点 [${node.name}] 首次同步失败，正在尝试立刻重试...`),
+          });
           // 同步成功 → 清除退却记录
           this.nodeBackoffs.delete(node.id);
           successCount++;
         } catch {
-          // 首次失败 → 立刻重试一次（容忍瞬时网络抖动）
-          try {
-            console.warn(`[TaskDaemon] 节点 [${node.name}] 首次同步失败，正在尝试立刻重试...`);
-            await syncNodeBaseInfo(node.id);
-            this.nodeBackoffs.delete(node.id);
-            successCount++;
-          } catch {
-            // 二次重试依旧失败 → 指数退却 (1min, 2min, 4min, 8min ... 封顶12h)
-            const existing = this.nodeBackoffs.get(node.id);
-            const failures = (existing?.failures || 0) + 1;
-            const delay = Math.min(Math.pow(2, failures - 1) * 60 * 1000, this.BACKOFF_MAX_MS);
-            this.nodeBackoffs.set(node.id, { failures, nextRetryAt: Date.now() + delay });
-            console.warn(
-              `[TaskDaemon] 节点 [${node.name}] 同步失败，第${failures}次，` +
-              `${delay / 60000}分钟后重试`
-            );
-          }
+          // 二次重试依旧失败 → 指数退却 (1min, 2min, 4min, 8min ... 封顶12h)
+          const existing = this.nodeBackoffs.get(node.id);
+          const failures = (existing?.failures || 0) + 1;
+          const delay = Math.min(Math.pow(2, failures - 1) * 60 * 1000, this.BACKOFF_MAX_MS);
+          this.nodeBackoffs.set(node.id, { failures, nextRetryAt: Date.now() + delay });
+          console.warn(
+            `[TaskDaemon] 节点 [${node.name}] 同步失败，第${failures}次，` +
+            `${delay / 60000}分钟后重试`
+          );
         }
       });
 

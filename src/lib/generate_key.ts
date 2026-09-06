@@ -1,6 +1,7 @@
 // src/lib/generate_key.ts
 import { secp256k1 } from '@noble/curves/secp256k1';
 import { p256 } from '@noble/curves/nist.js';
+import { b64ToBytes, bytesToB64, bytesToHex } from './b64';
 
 export interface ProxyKeys {
   controlEcdsaPrivate: string;
@@ -11,7 +12,7 @@ export interface ProxyKeys {
 
 // 辅助函数：字节数组 → PEM 字符串（与原 exportToPem 输出格式完全一致）
 function bytesToPem(bytes: Uint8Array, label: string): string {
-  const b64 = btoa(String.fromCharCode(...bytes));
+  const b64 = bytesToB64(bytes);
   const pem = b64.match(/.{1,64}/g)?.join('\n') || b64;
   return `-----BEGIN ${label}-----\n${pem}\n-----END ${label}-----`;
 }
@@ -69,10 +70,8 @@ export async function generateProxyKeys(): Promise<ProxyKeys> {
   return {
     controlEcdsaPrivate: ecdsaPrivatePem,
     agentEcdsaPublic: ecdsaPublicPem,
-    controlEciesPrivate: Array.from(eciesPrivBytes)
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join(''),
-    agentEciesPublic: btoa(String.fromCharCode(...eciesPubBytes)),
+    controlEciesPrivate: bytesToHex(eciesPrivBytes),
+    agentEciesPublic: bytesToB64(eciesPubBytes),
   };
 }
 
@@ -90,11 +89,7 @@ export async function deriveEcdsaPublicKey(privateKeyPem: string): Promise<strin
     .replace(/-----\s*END[^-]*-----\s*/, '')
     .replace(/\s/g, '');
   
-  const binaryStr = atob(b64);
-  const derBytes = new Uint8Array(binaryStr.length);
-  for (let i = 0; i < binaryStr.length; i++) {
-    derBytes[i] = binaryStr.charCodeAt(i);
-  }
+  const derBytes = b64ToBytes(b64);
 
   // 2. 扫描标准 ASN.1 特征锚点序列：Version=1 (0x02 0x01 0x01) 紧跟 PrivateKey OctetString 头 (0x04 0x20)
   // 这是标准标量椭圆曲线私钥在 PKCS#8 / SEC1 嵌套中的通用足迹
@@ -137,5 +132,5 @@ export async function deriveEciesPublicKey(privateKeyHex: string): Promise<strin
 
   // 2. 计算压缩格式公钥字节（33字节）并转换为前端识别的 Base64 编码
   const eciesPubBytes = secp256k1.getPublicKey(privBytes, true);
-  return btoa(String.fromCharCode(...eciesPubBytes));
+  return bytesToB64(eciesPubBytes);
 }

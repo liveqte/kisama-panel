@@ -1,7 +1,7 @@
 <!-- src/components/Terminal.vue -->
 <script setup lang="ts">
 import { ref, nextTick, onMounted, watch, onUnmounted } from 'vue'
-import { AgentClient } from '../lib/agent-client'
+import { AgentClient, createClientForNode } from '../lib/agent-client'
 import type { AgentNode } from '../types'
 
 interface OutputLine {
@@ -83,21 +83,12 @@ async function initTerminalClient(targetNode: AgentNode) {
     }
   }
   
-  const ecdsaKey = targetNode.ecdsaPrivateKey || props.globalConfig?.ecdsaPrivateKey || '';
-  const eciesKey = targetNode.eciesPrivateKey || props.globalConfig?.eciesPrivateKey || '';
-
-  if (!ecdsaKey) {
+  if (!targetNode.ecdsaPrivateKey && !props.globalConfig?.ecdsaPrivateKey) {
     addNodeLine(targetNodeId, 'error', '[初始化失败] 未配置 ECDSA 私钥，请在全局设置或节点高级设置中填写');
     return;
   }
 
-  const newClient = new AgentClient({
-    domain: targetNode.domain,
-    eciesPrivateKey: eciesKey,
-    ecdsaPrivateKey: ecdsaKey,
-    timeout: 30000,
-    Encryption: true
-  });
+  const newClient = createClientForNode(targetNode, props.globalConfig, { timeout: 30000 });
 
   try {
     const baseInfo = await newClient.getBaseInfo();

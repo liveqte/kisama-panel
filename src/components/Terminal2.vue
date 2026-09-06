@@ -1,12 +1,12 @@
 <!-- src/components/Terminal2.vue -->
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, nextTick, watch , reactive } from 'vue';
+import { ref, shallowRef, computed, onMounted, onUnmounted, nextTick, watch , reactive } from 'vue';
 import { Terminal } from 'xterm';
 import { FitAddon } from 'xterm-addon-fit';
 import { WebLinksAddon } from 'xterm-addon-web-links';
 import 'xterm/css/xterm.css';
 import { Noise } from '../lib/noise';
-import { AgentClient, computeWsDowngradeToken } from '../lib/agent-client'
+import { AgentClient, createClientForNode, computeWsDowngradeToken } from '../lib/agent-client'
 import type { AgentProtoScheme } from '../lib/proto-detect'
 import { getProtoScheme, isLegacyAgentVersion } from '../lib/proto-detect'
 import type { AgentNode } from '../types'
@@ -200,30 +200,21 @@ const fontSizeOptions = computed(() => {
   return [10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24];
 });
 
-const client = ref<AgentClient | null>(null)
+const client = shallowRef<AgentClient | null>(null)
 // 核心：初始化或切换节点时，同步 Client 状态
 async function initTerminalClient2(tab: TerminalTab) {
   client.value?.destroy?.()
-  // 优先节点配置，否则使用传入的全局配置
-  const ecdsaKey = tab.nodeData.ecdsaPrivateKey || props.globalConfig?.ecdsaPrivateKey || '';
-  const eciesKey = tab.nodeData.eciesPrivateKey || props.globalConfig?.eciesPrivateKey || '';
-
-  // 检查是否为空
-  if (!ecdsaKey) {
-    throw new Error('未配置 ECDSA 私钥，请在全局设置或节点高级设置中填写');
-    return;
-  }
 
   // 密钥格式说明：ECDSA 私钥为 PKCS#8 PEM（validatePemKey 的 'ecdsa' 通道校验）；
   // ECIES 私钥为 64 位 hex（validatePemKey 的 'ecies' 通道校验），两者均原样透传给 AgentClient，无需转换
 
-  const newClient = new AgentClient({
-    domain: tab.nodeData.domain,
-    eciesPrivateKey: eciesKey,
-    ecdsaPrivateKey: ecdsaKey,
-    timeout: 30000,
-    Encryption: true // 是否加密
-  });
+  // 检查是否为空（优先节点配置，否则使用传入的全局配置）
+  if (!tab.nodeData.ecdsaPrivateKey && !props.globalConfig?.ecdsaPrivateKey) {
+    throw new Error('未配置 ECDSA 私钥，请在全局设置或节点高级设置中填写');
+    return;
+  }
+
+  const newClient = createClientForNode(tab.nodeData, props.globalConfig, { timeout: 30000 });
   let baseinfo;
   try {
     baseinfo = await newClient.getBaseInfo();

@@ -1,36 +1,24 @@
 <script setup lang="ts">
-import { computed, inject, type Ref } from 'vue'; // 💡 ✨ 引入 inject 接口
+import { inject, type Ref } from 'vue'; // 💡 ✨ 引入 inject 接口
 import type { AgentNode } from '../types';
 import { hoveredNode, showPreview, isPersistent } from '../composables/usePreview';
-import { useBatchFlagStatus } from '../composables/useNodes';
-import { isVersionAtLeast, isGoVersion } from '../lib/version';
-import { isLegacyAgentVersion, LEGACY_AGENT_EOL } from '../lib/proto-detect';
+import {
+  isPhpNode, isLegacyAgent, hasAiAutomation, hasArgoTunnel,
+  formatRelativeTime, getOsIcon, formatArch
+} from '../lib/node-meta';
+import { LEGACY_AGENT_EOL } from '../lib/proto-detect';
 
 const props = defineProps<{
   nodes: AgentNode[]; // 🎯 完美恢复原厂设置，不需要在 Props 里杂糅任何中转变量
+  /** 🚩 国旗状态映射（NodeList 层统一探测后下发，本组件只读不请求） */
+  flagStatuses?: Record<string, string>;
 }>();
 
 // 💡 ✨【优雅闭环】：直接从底座 Inject 拿到响应式状态锁，NodeList 的脚本区成功做到零污染
 const updatingNodeIds = inject<Ref<Set<string>>>('updatingNodeIds');
-// 💡 ✨【核心新增】：自适应单节点检测，通过版本后缀特征刚性判定当前循环行是否为 PHP 探针
-const isPhpNode = (node: AgentNode): boolean => {
-  return !!node.baseinfo?.version?.toLowerCase().includes('php');
-};
-// ⚠️ LEGACY_AGENT_SUPPORT（0.6.0 移除）：旧版 agent（<0.4.8）提示角标。
-// 不排除 PHP 探针节点 —— 其同样走旧 2 段签名协议，纯按版本号判定。
-const isLegacyAgent = (node: AgentNode): boolean => {
-  return isLegacyAgentVersion(node.baseinfo?.version);
-};
-// 🤖【核心修改】：AI 自动化按钮需要代理版本 >= 0.4.3 才支持（临时密钥模块），PHP 版本同样开放
-const hasAiAutomation = (node: AgentNode): boolean => {
-  return isVersionAtLeast(node.baseinfo?.version, '0.4.3');
-};
-// 🌐【核心新增】：内网映射（Argo 临时隧道）按钮 —— 仅版本 >= 0.4.5 且非 GO 版本可用（/api/argo 仅 Python 版实现）
-const hasArgoTunnel = (node: AgentNode): boolean => {
-  if (isPhpNode(node)) return false;
-  if (isGoVersion(node.baseinfo?.version)) return false;
-  return isVersionAtLeast(node.baseinfo?.version, '0.4.5');
-};
+// 保留模板原有的函数命名
+const getFormattedArch = formatArch;
+
 defineEmits<{
   (e: 'refresh', id: string): void;
   (e: 'edit', id: string): void;
@@ -51,17 +39,6 @@ const handleMouseLeave = () => {
   if (!isPersistent.value) hoveredNode.value = null;
 };
 
-const formatRelativeTime = (ts?: number): string => {
-  if (!ts) return '从未连接';
-  const diff = Date.now() - ts;
-  const mins = Math.floor(diff / 60000);
-  if (mins < 1) return '刚刚';
-  if (mins < 60) return `${mins}m前`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours}h前`;
-  return `${Math.floor(hours / 24)}d前`;
-};
-
 const getShortStatus = (status?: string): string => {
   if (!status) return 'OFF';
   const s = status.toLowerCase();
@@ -70,32 +47,6 @@ const getShortStatus = (status?: string): string => {
   if (s === 'syncing') return 'SYNC';
   if (s === 'error') return 'ERR';
   return 'OFF';
-};
-
-const { flagStatuses } = useBatchFlagStatus(computed(() => props.nodes) as Ref<AgentNode[]>);
-
-const getOsIcon = (osText?: string): string => {
-  if (!osText) return '💻';
-  const os = osText.toLowerCase();
-  if (os.includes('debian')) return '🍥';
-  if (os.includes('ubuntu')) return '🟠';
-  if (os.includes('centos') || os.includes('redhat') || os.includes('rhel')) return '⛑️';
-  if (os.includes('fedora')) return '🧢';
-  if (os.includes('alpine')) return '🗻';
-  if (os.includes('arch')) return '⛺';
-  if (os.includes('linux')) return '🐧';
-  if (os.includes('windows')) return '🪟';
-  if (os.includes('macos') || os.includes('darwin')) return '🍎';
-  if (os.includes('freebsd')) return '😈';
-  return '💻';
-};
-
-const getFormattedArch = (archText?: string): string => {
-  if (!archText) return '未知';
-  const arch = archText.toLowerCase();
-  if (arch.includes('x86_64') || arch.includes('amd64')) return 'X86_64';
-  if (arch.includes('aarch64') || arch.includes('arm64')) return 'ARM64';
-  return archText.toUpperCase();
 };
 </script>
 
@@ -141,10 +92,10 @@ const getFormattedArch = (archText?: string): string => {
           <td class="font-semibold text-dark truncate-cell">
             <div class="name-cell">
               <span class="ip-flag">
-                <span v-if="flagStatuses[node.id] === 'LOCAL'">🏠</span>
-                <span v-else-if="flagStatuses[node.id] === 'ERROR'">🚫</span>
-                <span v-else-if="flagStatuses[node.id] === 'UNKNOWN'">🌍</span>
-                <img v-else-if="flagStatuses[node.id]" :src="`https://flagcdn.com/w20/${flagStatuses[node.id].toLowerCase()}.png`" :alt="flagStatuses[node.id]" />
+                <span v-if="flagStatuses?.[node.id] === 'LOCAL'">🏠</span>
+                <span v-else-if="flagStatuses?.[node.id] === 'ERROR'">🚫</span>
+                <span v-else-if="flagStatuses?.[node.id] === 'UNKNOWN'">🌍</span>
+                <img v-else-if="flagStatuses?.[node.id]" :src="`https://flagcdn.com/w20/${flagStatuses?.[node.id].toLowerCase()}.png`" :alt="flagStatuses?.[node.id]" />
                 <span v-else>🌍</span>
               </span>
               <span class="node-name-text" :title="node.name">{{ node.name }}</span>

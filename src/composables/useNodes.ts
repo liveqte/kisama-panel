@@ -1,6 +1,7 @@
 // src/composables/useNodes.ts
 import { ref, computed, watch, type Ref } from 'vue'; // ✨ 引入 watch 监听器
-import { AgentClient, type BaseInfo } from '../lib/agent-client';
+import { AgentClient, createClientForNode, type BaseInfo } from '../lib/agent-client';
+import { withRetry } from '../lib/retry';
 import { probeProxyPoolHealth } from '../lib/proxy-health';
 import { fetchIpMeta, fetchFlag, type IpType } from '../lib/check_iptype';
 import type { AgentNode } from '../types';
@@ -8,36 +9,12 @@ import { nodeStableSignature } from '../lib/node-stable';
 import { useRecycleBin } from './useRecycleBin';
 
 /**
- * 单节点模式：传入 ipv4 与已持久化的 flag（node.flag），返回一个响应式 flag 状态
- * 💡 勾选「保留IP信息」且国家(flag) 与 ipType 均已持久化时，直接复用、不再请求；
- *    任一缺失（从未请求成功过）或未勾选 → 才发起探测
+ * 🚩 国旗状态统一入口：传入节点列表 ref，返回 Record<nodeId, flag> 响应式映射。
+ * 💡 勾选「保留IP信息」且 flag 与 ipType 均已持久化时直接复用，刷新后不再重复请求；
+ *    探测结果经由模块级缓存（check_iptype）在 Card/Table 两种视图间共享，
+ *    由 NodeList 层调用一次后以 prop 下发，组件自身不再各自探测
  */
-export function useNodeFlagStatus(
-  ip: Ref<string | undefined>,
-  storedFlag?: Ref<string | undefined>,
-  storedIpType?: Ref<string | undefined>
-) {
-  const flagStatus = ref<string>('UNKNOWN');
-
-  const update = async () => {
-    const stored = storedFlag?.value || '';
-    if (keepIpInfo.value && stored && storedIpType?.value) {
-      flagStatus.value = stored;
-      return;
-    }
-    flagStatus.value = await fetchFlag(ip.value || '');
-  };
-
-  watch([ip, storedFlag as any, storedIpType as any], update, { immediate: true });
-
-  return { flagStatus };
-}
-
-/**
- * 批量模式：传入节点列表的 ref，返回一个 Record<id, flag> 响应式映射
- * 💡 勾选「保留IP信息」且 flag 与 ipType 均已持久化时直接复用，刷新后不再重复请求
- */
-export function useBatchFlagStatus(nodes: Ref<AgentNode[]>) {
+export function useFlagStatuses(nodes: Ref<AgentNode[]>) {
   const flagStatuses = ref<Record<string, string>>({});
 
   const updateAll = () => {
@@ -298,15 +275,7 @@ export function useNodes() {
 
     try {
       const currentNode = nodes.value.find(n => n.id === id)!;
-      const ecdsaKey = currentNode.ecdsaPrivateKey || globalConfig.value.ecdsaPrivateKey || '';
-      const eciesKey = currentNode.eciesPrivateKey || globalConfig.value.eciesPrivateKey || '';
-
-      const client = new AgentClient({
-        domain: currentNode.domain,
-        eciesPrivateKey: eciesKey,
-        ecdsaPrivateKey: ecdsaKey,
-        timeout: 15000
-      });
+      const client = createClientForNode(currentNode, globalConfig.value);
 
       const baseinfo = await client.getBaseInfo();
       console.log(`[Debug] 节点 ${currentNode.name} 获取到的 BaseInfo:`, baseinfo);
@@ -504,19 +473,15 @@ export function useNodes() {
     // syncNodeBaseInfo 内部的探测因冷却期/single-flight 复用本轮结果，不会逐节点重复请求
     await probeProxyPoolHealth();
 
-    const syncWithRetry = async (id: string) => {
-      try {
-        return await syncNodeBaseInfo(id);
-      } catch (firstErr) {
-        const node = nodes.value.find(n => n.id === id);
-        console.warn(`[Sync Retry] 节点“${node?.name || id}”首次同步失败，正在尝试立刻重试...`);
-        try {
-          return await syncNodeBaseInfo(id);
-        } catch (secondErr) {
-          console.error(`[Sync Failed] 节点“${node?.name || id}”二次重试依旧失败，已彻底放弃。`);
-          throw secondErr;
-        }
-      }
+    const syncWithRetry = (id: string) => {
+      const node = nodes.value.find(n => n.id === id);
+      return withRetry(() => syncNodeBaseInfo(id), {
+        retries: 1,
+        onRetry: () => console.warn(`[Sync Retry] 节点“${node?.name || id}”首次同步失败，正在尝试立刻重试...`),
+      }).catch((secondErr) => {
+        console.error(`[Sync Failed] 节点“${node?.name || id}”二次重试依旧失败，已彻底放弃。`);
+        throw secondErr;
+      });
     };
 
     const results = await Promise.allSettled(
