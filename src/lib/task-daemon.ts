@@ -31,6 +31,9 @@ class TaskDaemon {
   private nodeSyncRunning = false;
   private configSyncRunning = false;
 
+  // 💡 上次节点同步发起时间：可见性补跑的欠账判据
+  private lastNodeSyncAt = 0;
+
   private visibilityHandler: (() => void) | null = null;
 
   private readonly TASK_INTERVAL_MS = 5 * 60 * 1000;
@@ -74,12 +77,15 @@ class TaskDaemon {
       }, this.CONFIG_SYNC_INTERVAL_MS);
     }
 
-    // 💡 页面可见性门禁：切到后台标签页时跳过本轮轮询，回到前台立即补跑一轮节点同步
+    // 💡 页面可见性门禁：后台标签页期间周期 tick 全部跳过（省请求）；
+    //    回到前台仅在「欠账」时补跑一次——即距上次同步已超过一个完整周期
+    //    （后台期间 tick 确实被跳过了）。普通的快速 alt-tab / 窗口遮挡切换零请求，
+    //    杜绝「每次切回页面就全量同步」；任何场景下请求总量都严格 ≤ 固定轮询版本
     if (typeof document !== 'undefined' && !this.visibilityHandler) {
       this.visibilityHandler = () => {
-        if (document.visibilityState === 'visible') {
-          this.runNodeSync();
-        }
+        if (document.visibilityState !== 'visible') return;
+        if (Date.now() - this.lastNodeSyncAt < this.SYNC_INTERVAL_MS) return;
+        this.runNodeSync();
       };
       document.addEventListener('visibilitychange', this.visibilityHandler);
     }
@@ -168,6 +174,7 @@ class TaskDaemon {
   private async runNodeSync() {
     if (this.nodeSyncRunning || this.isPageHidden()) return;
     this.nodeSyncRunning = true;
+    this.lastNodeSyncAt = Date.now();
     try {
       // 💡 执行前，先过一遍中传站健康洗牌
       await this.refreshProxyPoolHealth();
