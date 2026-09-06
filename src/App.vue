@@ -85,8 +85,9 @@ const handleExecuteUpdatePayload = async (payload: { agentType: string; primaryF
       }
     });
 
-    showToast(`🎉 成功：[${node.name}] 代理端架构热更新对齐全线成功！`, 'success');
-    if (typeof syncAllNodes === 'function') syncAllNodes();
+    showToast(`🎉 成功：[${node.name}] 代理端架构热更新对齐成功！`, 'success');
+    // 💡 热更新只涉及一个节点：仅刷新该节点，避免为一个版本号全量同步所有节点
+    syncNodeBaseInfo(nodeId).catch(() => {});
 
   } catch (err: any) {
     showToast(`❌ [${node.name}] 在线热升级失败: ${err.message || err}`, 'error');
@@ -109,7 +110,7 @@ const terminalWsUrl = ref('');
 
 const {
   nodes, loading, onlineCount,
-  addNode, updateNode, syncAllNodes,
+  addNode, updateNode, syncAllNodes, syncNodeBaseInfo,
   importConfig,
   globalConfig, saveGlobalConfig
 } = useNodes();

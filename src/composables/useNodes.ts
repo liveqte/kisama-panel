@@ -50,7 +50,15 @@ export function useBatchFlagStatus(nodes: Ref<AgentNode[]>) {
     });
   };
 
-  watch(nodes, updateAll, { immediate: true, deep: true });
+  // 💡 浅监听签名串：仅当节点集合/IP/已持久化 flag 真正变化时才全量刷新；
+  //    deep:true 会让搜索框每敲一个字符、任一节点任何字段更新都触发全表调度
+  watch(
+    () => nodes.value
+      .map(n => `${n.id}|${n.baseinfo?.ipv4 || ''}|${n.flag || ''}|${n.ipType || ''}`)
+      .join('§'),
+    updateAll,
+    { immediate: true }
+  );
 
   return { flagStatuses };
 }
@@ -151,83 +159,130 @@ function saveGlobalConfig(config: GlobalConfig) {
   localStorage.setItem(GLOBAL_CONFIG_KEY, JSON.stringify(config));
 }
 
+// ========================================================
+// 模块级持久化与状态页推送：useNodes() 会被组件、task-daemon、
+// configsync 多处反复调用，这些逻辑只依赖模块级状态，统一收敛在此
+// ========================================================
+
+// 加载节点配置
+const loadFromStorage = () => {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    const list: AgentNode[] = raw ? JSON.parse(raw) : [];
+    // 🏠 未勾选「保留IP信息」时：刷新后清空所有节点的 ipType 与国旗 flag，
+    // 下次同步/渲染时重新走一体化探测接口获取
+    if (!keepIpInfo.value) {
+      list.forEach((n) => {
+        delete n.ipType;
+        delete n.flag;
+      });
+    }
+    nodes.value = list;
+  } catch (e) {
+    console.error('Load config failed:', e);
+    nodes.value = [];
+  }
+};
+
+// 上次推送到状态页的节点快照（序列化后的 id+name+domain，用于判断是否真正有变更）
+let _lastPushedSnapshot: string | null = null;
+
+const autoPushToStatusPage = async () => {
+  try {
+    // 1. 检查状态页面配置是否开启
+    const statusRaw = localStorage.getItem('kisama_status_page_config');
+    if (!statusRaw) return;
+
+    const parsed = JSON.parse(statusRaw);
+    if (!parsed.enabled || !parsed.url) return;
+
+    // 2. 提取当前资产快照（仅非敏感字段），与上次推送的快照比对
+    const currentClean = nodes.value.map(n => ({
+      id: n.id,
+      name: n.name,
+      domain: n.domain
+    }));
+    const currentSnapshot = JSON.stringify(currentClean);
+    // 名称/域名/ID 均无变化 → 无需重新发布
+    if (currentSnapshot === _lastPushedSnapshot) return;
+
+    // 3. 发送请求
+    _lastPushedSnapshot = currentSnapshot;
+    const targetUrl = new URL(parsed.url);
+    targetUrl.searchParams.set('token', parsed.token || '');
+
+    fetch(targetUrl.toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      body: currentSnapshot
+    }).then(res => {
+      if (res.ok) console.log('[Status Page] 资产名单发生变更，已全自动无感同步至监控站。');
+    }).catch(e => {
+      console.error('[Status Page] 自动发布由于网络原因在后台失败:', e);
+    });
+
+  } catch (e) {
+    console.error('[Status Page] 自动发布解析异常:', e);
+  }
+};
+// 批量同步时抑制自动推送的标志
+let _suppressStatusPage = false;
+
+// 💡 落盘防抖：一轮「全部同步」会产生 2N+1 次 updateNode，每次整表
+//    JSON.stringify 同步阻塞主线程；尾沿防抖把高频写合并为一次落盘
+let _persistTimer: ReturnType<typeof setTimeout> | null = null;
+
+const persistNodes = () => {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(nodes.value));
+  } catch (e) {
+    console.error('Persist nodes failed:', e);
+  }
+};
+
+const schedulePersist = () => {
+  if (_persistTimer) clearTimeout(_persistTimer);
+  _persistTimer = setTimeout(() => {
+    _persistTimer = null;
+    persistNodes();
+  }, 300);
+};
+
+// 防抖窗口内强制立即落盘（页面隐藏/关闭、批量导入完成等关键节点调用）
+const flushPersist = () => {
+  if (_persistTimer) {
+    clearTimeout(_persistTimer);
+    _persistTimer = null;
+    persistNodes();
+  }
+};
+
+// 页面隐藏/关闭前强制落盘，防止防抖窗口内的变更丢失
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushPersist();
+  });
+  window.addEventListener('beforeunload', flushPersist);
+}
+
+// 核心落盘保存函数（防抖合并写；状态页推送仍即时做快照去重判断）
+const saveToStorage = () => {
+  schedulePersist();
+  // 批量同步期间不触发，由 syncAllNodes 统一在结束后推送
+  if (!_suppressStatusPage) {
+    autoPushToStatusPage();
+  }
+};
+
+// 模块级一次性初始化（原先放在 useNodes() 函数体内，每次调用都会
+// 整体替换 nodes.value，导致守护进程每 5-10 分钟触发一次全页面无意义重渲染）
+loadFromStorage();
+loadGlobalConfig();
+
 export function useNodes() {
 
   // 🗄️ 回收站（模块级单例，直接解构其操作函数）
   const { moveToRecycleBin, removeFromRecycleBin } = useRecycleBin();
-
-  // 加载节点配置
-  const loadFromStorage = () => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      const list: AgentNode[] = raw ? JSON.parse(raw) : [];
-      // 🏠 未勾选「保留IP信息」时：刷新后清空所有节点的 ipType 与国旗 flag，
-      // 下次同步/渲染时重新走一体化探测接口获取
-      if (!keepIpInfo.value) {
-        list.forEach((n) => {
-          delete n.ipType;
-          delete n.flag;
-        });
-      }
-      nodes.value = list;
-    } catch (e) {
-      console.error('Load config failed:', e);
-      nodes.value = [];
-    }
-  };
-  // 上次推送到状态页的节点快照（序列化后的 id+name+domain，用于判断是否真正有变更）
-  let _lastPushedSnapshot: string | null = null;
-
-  const autoPushToStatusPage = async () => {
-    try {
-      // 1. 检查状态页面配置是否开启
-      const statusRaw = localStorage.getItem('kisama_status_page_config');
-      if (!statusRaw) return;
-      
-      const parsed = JSON.parse(statusRaw);
-      if (!parsed.enabled || !parsed.url) return;
-
-      // 2. 提取当前资产快照（仅非敏感字段），与上次推送的快照比对
-      const currentClean = nodes.value.map(n => ({
-        id: n.id,
-        name: n.name,
-        domain: n.domain
-      }));
-      const currentSnapshot = JSON.stringify(currentClean);
-      // 名称/域名/ID 均无变化 → 无需重新发布
-      if (currentSnapshot === _lastPushedSnapshot) return;
-
-      // 3. 发送请求
-      _lastPushedSnapshot = currentSnapshot;
-      const targetUrl = new URL(parsed.url);
-      targetUrl.searchParams.set('token', parsed.token || '');
-
-      fetch(targetUrl.toString(), {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-        body: currentSnapshot
-      }).then(res => {
-        if (res.ok) console.log('[Status Page] 资产名单发生变更，已全自动无感同步至监控站。');
-      }).catch(e => {
-        console.error('[Status Page] 自动发布由于网络原因在后台失败:', e);
-      });
-
-    } catch (e) {
-      console.error('[Status Page] 自动发布解析异常:', e);
-    }
-  };
-  // 批量同步时抑制自动推送的标志
-  let _suppressStatusPage = false;
-
-  // 核心落盘保存函数
-  const saveToStorage = () => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(nodes.value));
-    
-    // 批量同步期间不触发，由 syncAllNodes 统一在结束后推送
-    if (!_suppressStatusPage) {
-      autoPushToStatusPage();
-    }
-  };
 
   // 统一的同步函数（使用全局回退）
   // src/composables/useNodes.ts
@@ -446,10 +501,9 @@ export function useNodes() {
     // 批量同步期间抑制 saveToStorage 中的自动推送，统一在最后推送一次
     _suppressStatusPage = true;
 
-    // 💡 点击后第一时间把所有节点标记为 syncing（先反馈 UI，再等中转探测）
-    const now = Date.now();
-    nodes.value = nodes.value.map(n => ({ ...n, status: 'syncing', updatedAt: now }));
-    saveToStorage();
+    // 💡 各节点在 syncNodeBaseInfo 内部自行置 syncing（逐个反馈 UI），
+    //    不再做全量 map 替换——那会生成全新数组引用触发全列表 diff，
+    //    且与 syncNodeBaseInfo 内部的置态重复
 
     // 💡 全部同步前只做一轮中转探测，刷新绿灯池后再批量分发；
     // syncNodeBaseInfo 内部的探测因冷却期/single-flight 复用本轮结果，不会逐节点重复请求
@@ -540,6 +594,8 @@ export function useNodes() {
       removeFromRecycleBin(importedNodes.filter(n => n.id && n.name && n.domain).map(n => n.id));
 
       saveToStorage();
+      // 批量导入是大变更，绕过防抖立即落盘
+      flushPersist();
       return { success, skipped };
     } catch (e: any) {
       throw new Error(e.message || '导入失败，文件内容格式错误');
@@ -549,10 +605,6 @@ export function useNodes() {
   const onlineCount = computed(() =>
     nodes.value.filter(n => n.status === 'online').length
   );
-
-  // 初始化
-  loadFromStorage();
-  loadGlobalConfig();
 
   return {
     nodes,

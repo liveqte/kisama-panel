@@ -14,7 +14,12 @@
 import { countryNameToCode } from './country';
 
 const flagCache = new Map<string, string>();
-const metaCache = new Map<string, IpMeta | null>();
+// 💡 负结果（本轮未拿到 country 或 ipType）只做短 TTL 缓存：
+//    到期后允许下一轮同步重新走完整探测链，尽力获取真实情报；
+//    拿到齐全结果后才永久缓存，避免探测失败的 IP 整个会话期被放弃
+const META_NEGATIVE_TTL_MS = 5 * 60 * 1000;
+interface MetaCacheEntry { meta: IpMeta | null; at: number; negative: boolean }
+const metaCache = new Map<string, MetaCacheEntry>();
 
 const isPrivateIP = (ip: string) =>
   /^(10\.|192\.168\.|127\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)/.test(ip)
@@ -47,7 +52,11 @@ function classifyByAsnType(type: unknown): IpType | null {
 export async function fetchIpMeta(ip: string): Promise<IpMeta | null> {
   if (!ip) return null;
   if (isPrivateIP(ip)) return null;
-  if (metaCache.has(ip)) return metaCache.get(ip)!;
+  const cached = metaCache.get(ip);
+  // 负结果超过短 TTL 即视为未缓存，允许重新探测
+  if (cached && !(cached.negative && Date.now() - cached.at > META_NEGATIVE_TTL_MS)) {
+    return cached.meta;
+  }
 
   // 主链路：gbjs.sld.tw —— 国家全名 + countryCode + company_type 显式分类(hosting/isp/business)
   let meta: IpMeta | null = null;
@@ -134,7 +143,8 @@ export async function fetchIpMeta(ip: string): Promise<IpMeta | null> {
     }
   }
 
-  metaCache.set(ip, meta);
+  const negative = !meta?.country || !meta?.ipType;
+  metaCache.set(ip, { meta, at: Date.now(), negative });
   return meta;
 }
 
