@@ -18,12 +18,6 @@ const JS_PLACEHOLDER_REGEX = {
 
 export type AgentType = 'nodejs' | 'python' | 'go' | 'java' | 'unknown';
 
-export interface VersionCheckResult {
-  needUpdate: boolean;
-  currentVersion: string;
-  latestVersion: string;
-}
-
 export interface UpdateProgressPayload {
   filename: string;
   currentChunk: number;
@@ -173,20 +167,6 @@ async function uploadFileInChunks(
 }
 
 // ==================== 🚀 外部可直接调用公共业务核心接口 ====================
-
-/**
- * 检查指定代理端节点是否需要版本升级
- */
-export async function checkAgentVersion(client: AgentClient): Promise<VersionCheckResult> {
-  const latestVersion = await getLatestReleaseTag();
-  const baseInfo = await client.getBaseInfo();
-  const currentVersion = baseInfo.version || '0.0.0';
-
-  const cleanCurrent = currentVersion.replace(/^v/i, '').split('-')[0];
-  const cleanLatest = latestVersion.replace(/^v/i, '').split('-')[0];
-
-  return { needUpdate: cleanCurrent !== cleanLatest, currentVersion, latestVersion };
-}
 
 /**
  * 分布式自适应参数注入型核心热升级执行器 (双通道智能分流版)

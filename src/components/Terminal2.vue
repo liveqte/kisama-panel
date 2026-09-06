@@ -214,9 +214,8 @@ async function initTerminalClient2(tab: TerminalTab) {
     return;
   }
 
-  // 注意：如果 eciesPrivateKey 是十六进制字符串，需要转换
-  // （前端已有验证，只接受 PKCS#8 PEM，所以这里应当是转换后的 PEM）
-  // 如果全局配置中存的是十六进制，需要在此处转换，但建议统一在前端保存时就转换为 PEM
+  // 密钥格式说明：ECDSA 私钥为 PKCS#8 PEM（validatePemKey 的 'ecdsa' 通道校验）；
+  // ECIES 私钥为 64 位 hex（validatePemKey 的 'ecies' 通道校验），两者均原样透传给 AgentClient，无需转换
 
   const newClient = new AgentClient({
     domain: tab.nodeData.domain,
@@ -229,7 +228,6 @@ async function initTerminalClient2(tab: TerminalTab) {
   try {
     baseinfo = await newClient.getBaseInfo();
     client.value = newClient;
-    //console(client.value.baseURL)
     console.log("newClient"+JSON.stringify((client.value as any).baseURL))
   } catch (err: any) {
     throw new Error(`[初始化失败] ${err.message}`);

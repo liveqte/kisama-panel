@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, reactive, computed, watch, onUnmounted } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { AgentClient } from '../lib/agent-client'
 import type { AgentNode, OnetimeTaskLog ,CronTaskLog } from '../types'
 import { useNodes } from '../composables/useNodes'
@@ -333,10 +333,6 @@ watch(() => props.visible, async (val) => {
     await loadAllData()
   }
 }, { immediate: true })
-
-onUnmounted(() => {
-  // 无需清理定时器
-})
 
 function refresh() {
   loadAllData()

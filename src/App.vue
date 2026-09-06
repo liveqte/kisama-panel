@@ -14,7 +14,7 @@ import Setting from './components/Setting.vue';
 import NodeFilterSort from './components/NodeFilterSort.vue';
 //---------------------更新相关----------------------------------------
 // 💡 ✨ 1. 引入刚才编写好的全自动热升级高可用核心库
-import { checkAgentVersion, executeAgentUpdate } from './lib/update';
+import { executeAgentUpdate } from './lib/update';
 import { AgentClient } from './lib/agent-client';
 import { sanitizeKeyInput } from './lib/key-normalize';
 import UpdateModal from './components/UpdateModal.vue'; // 💡 引入新组件
@@ -33,9 +33,6 @@ import NotificationCenter from './components/NotificationCenter.vue';
 import RecycleBin from './components/RecycleBin.vue';
 import { useNotificationCenter } from './composables/useNotificationCenter';
 const { addNotification } = useNotificationCenter();
-
-// 🔒 刚性对齐修改点：向下游依赖组件（如 Setting、FileManager）全面派发新版全局统一的 showToast 句柄
-provide('showToast', showToast);
 
 // 💡 ✨ 2. 新增：记录当前正在执行后台更新的节点 ID 集合（用于防止用户高频连击）
 const updatingNodeIds = ref<Set<string>>(new Set());
@@ -110,10 +107,10 @@ const WebDavLogin = defineAsyncComponent(() => import('./components/WebDavLogin.
 
 const terminalWsUrl = ref('');
 
-const { 
-  nodes, loading, error, onlineCount,
+const {
+  nodes, loading, onlineCount,
   addNode, updateNode, syncAllNodes,
-  exportConfig, importConfig ,
+  importConfig,
   globalConfig, saveGlobalConfig
 } = useNodes();
 
@@ -158,9 +155,6 @@ const initTheme = () => {
     applyTheme(window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false);
   }
 };
-
-// 用于页面底部显示的临时错误信息
-const toastMsg = ref('');
 
 // 🎨 自定义样式/脚本注入器已平移至 src/lib/runtime-inject.ts，供设置保存、导入恢复、云同步应用三处共用
 // 保存全局设置
@@ -630,13 +624,6 @@ const getTerminalWsUrl = (node: AgentNode) => {
     :global-config="globalConfig"
     @close="showArgoTunnel = false"
   />
-  <div class="app-container">
-    <Transition name="toast">
-      <div v-if="toastMsg" class="bottom-error-toast">
-        <span class="icon">⚠️</span> {{ toastMsg }}
-      </div>
-    </Transition>
-  </div>
   <Terminal2
     v-if="showTerminal2 && selectedTerminal2Node"
     v-model:visible="showTerminal2"
@@ -1169,25 +1156,6 @@ body {
 .toast.success { border-left: 6px solid var(--success); }
 .toast.error { border-left: 6px solid var(--danger); }
 .toast.info { border-left: 6px solid var(--primary); }
-
-/* ============ 底部报错专属大面包屑（ToastMsg） ============ */
-.bottom-error-toast {
-  position: fixed;
-  bottom: 24px;
-  left: 50%;
-  transform: translateX(-50%);
-  background-color: #ef4444; 
-  color: white;
-  padding: 12px 24px;
-  border-radius: 8px;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
-  z-index: 9999;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-weight: 500;
-  pointer-events: none; 
-}
 
 /* ============ ✨ 新增：高维全局统一胶囊样式的 Toast 展现 ============ */
 .global-toast {
