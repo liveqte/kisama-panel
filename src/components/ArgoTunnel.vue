@@ -5,7 +5,7 @@
 -->
 <script setup lang="ts">
 import { ref, watch, computed } from 'vue';
-import { AgentClient, type ArgoTunnel } from '../lib/agent-client';
+import { AgentClient, effectiveNodeDomain, type ArgoTunnel } from '../lib/agent-client';
 import { useConfirm } from '../composables/useConfirm';
 
 const { confirmDialog } = useConfirm();
@@ -51,7 +51,7 @@ const buildClient = (): AgentClient => {
     throw new Error('该节点缺少 ECDSA/ECIES 控制端密钥配置，无法通过认证访问 /api/argo');
   }
   return new AgentClient({
-    domain: props.node.domain,
+    domain: effectiveNodeDomain(props.node),
     eciesPrivateKey: eciesKey,
     ecdsaPrivateKey: ecdsaKey,
     timeout: 15000,
@@ -173,8 +173,8 @@ watch(() => props.visible, (v) => {
     <div v-if="visible" class="argo-overlay" @click.self="emit('close')">
       <div class="argo-modal">
         <div class="argo-header">
-          <h3>🌐 内网映射</h3>
-          <button class="btn icon" title="关闭" @click="emit('close')">×</button>
+          <h3 data-ai-id="ai-argo-title">🌐 内网映射</h3>
+          <button class="btn icon" data-ai-id="ai-argo-close" title="关闭" @click="emit('close')">×</button>
         </div>
         <div class="argo-subtitle">
           基于 Cloudflare 快速隧道（/api/argo），将节点内网端口暴露为临时公网域名，随进程退出自动失效

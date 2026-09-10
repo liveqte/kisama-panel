@@ -2,6 +2,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { validatePemKey } from '../lib/validatePemKey'
+import { isShzDomain } from '../lib/shz-resolver'
 import { useToast } from '../composables/useToast'
 
 const { showToast } = useToast()
@@ -96,16 +97,19 @@ const handleSubmit = () => {
     <div class="form-grid">
       <div class="form-group">
         <label>节点名称 <span class="required">*</span></label>
-        <input v-model="form.name" type="text" placeholder="例如: 生产环境-01" required />
+        <input v-model="form.name" type="text" data-ai-id="ai-nodeform-name" placeholder="例如: 生产环境-01" required />
       </div>
       <div class="form-group">
         <label>Domain / URL <span class="required">*</span></label>
-        <input v-model="form.domain" type="text" placeholder="agent.example.com" required />
+        <input v-model="form.domain" type="text" data-ai-id="ai-nodeform-domain" placeholder="agent.example.com 或 xxx.shz.al" required />
+        <span v-if="isShzDomain(form.domain)" class="shz-hint">
+          🔄 shz.al 动态域名节点：实际连接地址将在每次同步时自动从该页面解析
+        </span>
       </div>
     </div>
 
     <!-- 高级设置折叠按钮 (H5 风格) -->
-    <button type="button" class="advanced-toggle" @click="showAdvanced = !showAdvanced">
+    <button type="button" class="advanced-toggle" data-ai-id="ai-nodeform-advanced" @click="showAdvanced = !showAdvanced">
       <span class="toggle-label">
         <span class="toggle-icon">⚙️</span>
         高级设置 (密钥配置)
@@ -120,7 +124,7 @@ const handleSubmit = () => {
         <!-- [新增] 强制 Noise 加密开关 -->
         <div class="form-group checkbox-group">
           <label class="checkbox-label">
-            <input type="checkbox" v-model="form.forceNoiseWss" />
+            <input type="checkbox" v-model="form.forceNoiseWss" data-ai-id="ai-nodeform-force-noise" />
             <span class="checkbox-text">强制在 WSS 下使用 Noise 加密连接全能终端</span>
           </label>
         </div>
@@ -128,7 +132,7 @@ const handleSubmit = () => {
         <!-- [新增] 无痕模式开关 -->
         <div class="form-group checkbox-group">
           <label class="checkbox-label">
-            <input type="checkbox" v-model="form.incognitoMode" />
+            <input type="checkbox" v-model="form.incognitoMode" data-ai-id="ai-nodeform-incognito" />
             <span class="checkbox-text">无痕模式（开启后终端历史命令不写入磁盘，默认开启）</span>
           </label>
         </div>
@@ -137,6 +141,7 @@ const handleSubmit = () => {
           <label>ECDSA 私钥 <span class="optional">(签名认证，支持 PKCS#8)</span></label>
           <textarea
             v-model="form.ecdsaPrivateKey"
+            data-ai-id="ai-nodeform-ecdsa"
             placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"
             rows="4"
             :class="{ 'input-error': errors.ecdsa }"
@@ -148,6 +153,7 @@ const handleSubmit = () => {
           <label>ECIES 私钥 <span class="optional">(解密响应，支持 ECIES secp256k1，可选)</span></label>
           <textarea
             v-model="form.eciesPrivateKey"
+            data-ai-id="ai-nodeform-ecies"
             placeholder="请输入 64 位 Hex 字符串 (例如: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855)"
             rows="4"
             :class="{ 'input-error': errors.ecies }"
@@ -158,8 +164,8 @@ const handleSubmit = () => {
     </Transition>
 
     <div class="form-actions">
-      <button type="button" class="btn secondary" @click="$emit('cancel')">取消</button>
-      <button type="submit" class="btn primary">
+      <button type="button" class="btn secondary" data-ai-id="ai-nodeform-cancel" @click="$emit('cancel')">取消</button>
+      <button type="submit" class="btn primary" data-ai-id="ai-nodeform-submit">
         {{ isEdit ? '保存修改' : '添加节点' }}
       </button>
     </div>
@@ -201,6 +207,14 @@ const handleSubmit = () => {
   font-weight: 400;
   color: var(--muted);
   margin-left: 6px;
+}
+
+/* shz 动态域名识别提示 */
+.shz-hint {
+  display: block;
+  margin-top: 6px;
+  font-size: 0.8rem;
+  color: var(--muted);
 }
 
 /* 高级设置折叠按钮 - H5 风格 */

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue'
-import { AgentClient } from '../lib/agent-client'
+import { createClientForNode, type AgentClient } from '../lib/agent-client'
 import type { AgentNode, OnetimeTaskLog ,CronTaskLog } from '../types'
 import { useNodes } from '../composables/useNodes'
 import { useToast } from '../composables/useToast'
@@ -138,15 +138,8 @@ const logSummary = ref<any>(null)
 
 // -------------------- 初始化客户端 --------------------
 async function initClient() {
-  const ecdsaKey = props.node.ecdsaPrivateKey || props.globalConfig?.ecdsaPrivateKey || ''
-  const eciesKey = props.node.eciesPrivateKey || props.globalConfig?.eciesPrivateKey || ''
-  client.value = new AgentClient({
-    domain: props.node.domain,
-    eciesPrivateKey: eciesKey,
-    ecdsaPrivateKey: ecdsaKey,
-    timeout: 30000,
-    Encryption: true
-  })
+  // 🔁 统一走工厂（节点级密钥优先、全局配置兜底、resolvedUrl 优先于 domain），替代手写 new AgentClient
+  client.value = createClientForNode(props.node, props.globalConfig, { timeout: 30000 })
   try {
     await client.value.getBaseInfo()
   } catch (e) {
@@ -350,15 +343,15 @@ function refresh() {
       <div v-if="visible" class="taskmanager-overlay" @click.self="close">
         <div class="taskmanager-modal">
           <div class="tm-header">
-            <div class="tm-title">
+            <div class="tm-title" data-ai-id="ai-taskmanager-title">
               <span class="icon">📋</span>
               <span>{{ node.name }} - 任务管理</span>
             </div>
-            <div class="tm-status">
+            <div class="tm-status" data-ai-id="ai-taskmanager-status">
               <span v-if="taskStatus?.cron?.active" class="badge active">⚡ 定时器运行中</span>
               <span v-else class="badge inactive">⏸️ 定时器已停止</span>
             </div>
-            <button class="close-btn" @click="close">✕</button>
+            <button class="close-btn" data-ai-id="ai-taskmanager-close" @click="close">✕</button>
           </div>
 
           <div class="tm-tabs">

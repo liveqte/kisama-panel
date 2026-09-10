@@ -1,5 +1,5 @@
 <template>
-  <button class="btn secondary" title="通知中心" @click="open">🔔</button>
+  <button class="btn secondary" data-ai-id="ai-notify-toggle" title="通知中心" @click="open">🔔</button>
 
   <Teleport to="body">
     <Transition name="nc-fade">
@@ -11,8 +11,8 @@
         <div class="nc-header">
           <h3>🔔 通知中心</h3>
           <div class="nc-header-actions">
-            <button class="btn icon" title="清空全部" @click="handleClear">🗑️</button>
-            <button class="btn icon" title="关闭" @click="close">×</button>
+            <button class="btn icon" data-ai-id="ai-notify-clear" title="清空全部" @click="handleClear">🗑️</button>
+            <button class="btn icon" data-ai-id="ai-notify-close" title="关闭" @click="close">×</button>
           </div>
         </div>
 
@@ -24,10 +24,11 @@
             </div>
             <div v-if="!announcements.length" class="nc-empty">暂无公告</div>
             <ul v-else class="nc-list">
-              <li v-for="item in announcements" :key="item.id" class="nc-item announcement">
+              <li v-for="(item, i) in announcements" :key="item.id" class="nc-item announcement"
+                  :data-ai-item="String(i)" :data-ai-label="String(item.message).slice(0, 20)">
                 <span class="nc-item-icon">📢</span>
                 <span class="nc-item-message">{{ item.message }}</span>
-                <button class="nc-item-delete" title="删除" @click="removeNotification(item.id)">🗑</button>
+                <button class="nc-item-delete" data-ai-id="ai-notify-item-delete" title="删除" @click="removeNotification(item.id)">🗑</button>
               </li>
             </ul>
           </section>
@@ -36,7 +37,8 @@
             <div class="nc-section-title">🔔 操作消息</div>
             <div v-if="!toastHistory.length" class="nc-empty">暂无消息</div>
             <ul v-else class="nc-list">
-              <li v-for="item in toastHistory" :key="item.id" class="nc-item" :class="item.type">
+              <li v-for="(item, i) in toastHistory" :key="item.id" class="nc-item" :class="item.type"
+                  :data-ai-item="String(i)" :data-ai-label="String(item.message).slice(0, 20)">
                 <span class="nc-item-icon">
                   {{ item.type === 'success' ? '✅' : item.type === 'error' ? '❌' : 'ℹ️' }}
                 </span>
@@ -44,7 +46,7 @@
                   <span class="nc-item-message">{{ item.message }}</span>
                   <span class="nc-item-time">{{ formatTime(item.time) }}</span>
                 </span>
-                <button class="nc-item-delete" title="删除" @click="removeNotification(item.id)">🗑</button>
+                <button class="nc-item-delete" data-ai-id="ai-notify-item-delete" title="删除" @click="removeNotification(item.id)">🗑</button>
               </li>
             </ul>
           </section>

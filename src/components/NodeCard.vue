@@ -57,8 +57,9 @@ const displayIpv6 = computed(() => {
 </script>
 
 <template>
-  <div 
-    class="node-card" 
+  <div
+    class="node-card"
+    :data-ai-node="node.name"
     @mouseenter="handleMouseEnter"
     @mouseleave="handleMouseLeave"
   >
@@ -78,7 +79,7 @@ const displayIpv6 = computed(() => {
           class="legacy-agent-chip"
           :title="`该节点运行旧版 agent（<0.4.8），面板 ${LEGACY_AGENT_EOL} 起将不再支持，请升级 agent`"
         >旧版</span>
-        <span class="domain-badge" :title="node.domain">{{ node.domain }}</span>
+        <span class="domain-badge" :title="node.resolvedUrl ? `${node.domain} → ${node.resolvedUrl}` : node.domain">{{ node.domain }}</span>
       </div>
       <div class="status-chip" :class="node.status">
         <span class="pulse" :class="node.status"></span>
@@ -122,64 +123,69 @@ const displayIpv6 = computed(() => {
       <!-- 💡 功能操作组 -->
       <div class="feature-actions">
         <!-- 基础终端与文件管理，全语言通用保持保留 -->
-        <button class="feature-btn" title="终端" @click="$emit('terminal', node.id)">🖥️</button>
-        
+        <button class="feature-btn" data-ai-id="ai-nodecard-terminal" title="终端" @click="$emit('terminal', node.id)">🖥️</button>
+
         <!-- 💡 ✨【核心修改点 1】：全功能终端按钮，若为 PHP 探针节点则直接隐藏 -->
-        <button 
-          v-if="!isPhpNode(node)" 
-          class="feature-btn" 
-          title="全功能终端" 
+        <button
+          v-if="!isPhpNode(node)"
+          class="feature-btn"
+          data-ai-id="ai-nodecard-full-terminal"
+          title="全功能终端"
           @click="$emit('full-terminal', node.id)"
         >
           ✨
         </button>
-        
-        <button class="feature-btn" title="文件" @click="$emit('files', node.id)">📁</button>
-        
+
+        <button class="feature-btn" data-ai-id="ai-nodecard-files" title="文件" @click="$emit('files', node.id)">📁</button>
+
         <!-- 💡 ✨【核心修改点 2】：计划任务管理按钮，若为 PHP 探针节点则直接隐藏 -->
-        <button 
-          v-if="!isPhpNode(node)" 
-          class="feature-btn" 
-          title="任务" 
+        <button
+          v-if="!isPhpNode(node)"
+          class="feature-btn"
+          data-ai-id="ai-nodecard-tasks"
+          title="任务"
           @click="$emit('tasks', node.id)"
         >
           📋
         </button>
-        
+
         <!-- 💡 ✨【核心新增】：AI 自动化授权按钮，仅当代理版本 >= 0.4.3 时显示 -->
-        <button 
-          v-if="hasAiAutomation(node)" 
-          class="feature-btn ai-prompt-btn" 
-          title="AI 自动化" 
+        <button
+          v-if="hasAiAutomation(node)"
+          class="feature-btn ai-prompt-btn"
+          data-ai-id="ai-nodecard-ai"
+          title="AI 自动化"
           @click="$emit('ai-prompt', node.id)"
         >
           🤖
         </button>
-        
+
         <!-- 💡 🌐【核心新增】：内网映射（Argo 临时隧道）按钮，仅当版本 >= 0.4.5 且非 GO 版本时显示 -->
-        <button 
-          v-if="hasArgoTunnel(node)" 
-          class="feature-btn argo-tunnel-btn" 
-          title="内网映射" 
+        <button
+          v-if="hasArgoTunnel(node)"
+          class="feature-btn argo-tunnel-btn"
+          data-ai-id="ai-nodecard-argo"
+          title="内网映射"
           @click="$emit('argo-tunnel', node.id)"
         >
           🌐
         </button>
-        
-        <button 
-          class="feature-btn update-patch-btn" 
+
+        <button
+          class="feature-btn update-patch-btn"
+          data-ai-id="ai-nodecard-update"
           :disabled="updatingNodeIds?.has(node.id)"
-          @click.stop="$emit('update-agent', node.id)" 
+          @click.stop="$emit('update-agent', node.id)"
           title="在线全自动热更新代理端 (Agent)"
         >
           {{ updatingNodeIds?.has(node.id) ? '⏳' : '⬆️' }}
         </button>
       </div>
-      
+
       <div class="admin-actions">
-        <button class="action-btn" @click="$emit('refresh', node.id)" :disabled="node.status === 'syncing'" title="刷新">🔄</button>
-        <button class="action-btn" @click="$emit('edit', node.id)" title="编辑">✏️</button>
-        <button class="action-btn danger" @click="$emit('delete', node.id)" title="删除">🗑️</button>
+        <button class="action-btn" data-ai-id="ai-nodecard-refresh" @click="$emit('refresh', node.id)" :disabled="node.status === 'syncing'" title="刷新">🔄</button>
+        <button class="action-btn" data-ai-id="ai-nodecard-edit" @click="$emit('edit', node.id)" title="编辑">✏️</button>
+        <button class="action-btn danger" data-ai-id="ai-nodecard-delete" @click="$emit('delete', node.id)" title="删除">🗑️</button>
       </div>
     </div>
   </div>

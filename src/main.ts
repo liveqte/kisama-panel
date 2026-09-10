@@ -1,7 +1,7 @@
 // src/main.ts
 import { createApp } from 'vue';
+import './style.css';  // 脚手架全局样式先加载，确保 App.vue 的主题变量在层叠中胜出
 import App from './App.vue';
-import './style.css';  // 如果有全局样式
 
 const app = createApp(App);
 

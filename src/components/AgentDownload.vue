@@ -74,7 +74,16 @@ const knameKey = ref(''); // 模式2 管理密钥，留空 = agent 复用 KNAME
 // KNAME 规则：≥3 字符，限字母数字及 +_-[]*$=@,;/（agent 端不合法会静默退化为普通启动，必须前置拦截）
 const KNAME_PATTERN = /^[A-Za-z0-9+\-_\[\]*$=@,;/]{3,}$/;
 const knameValid = computed(() => kmode.value !== '2' || KNAME_PATTERN.test(kname.value.trim()));
-const kmodeInvalid = computed(() => !knameValid.value);
+
+// shz.al 平台密码校验：生效密钥 = KNAME_KEY，缺省复用 KNAME 本身；须 ≥8 字符，
+// 否则上报被平台以 `400 Password too short` 拒绝（见 Kisama_agent docs/API.MD「九、KMODE 启动模式」）
+const KNAME_KEY_MIN_LEN = 8;
+const effectiveKnameKey = computed(() => knameKey.value.trim() || kname.value.trim());
+const knameKeyValid = computed(() => kmode.value !== '2' || effectiveKnameKey.value.length >= KNAME_KEY_MIN_LEN);
+const knameKeyErrorText = computed(() => knameKey.value.trim()
+  ? 'KNAME_KEY 不合法：shz.al 平台要求管理密码 ≥8 字符'
+  : 'KNAME 不合法：缺省复用为管理密码时，shz.al 平台要求其 ≥8 字符');
+const kmodeInvalid = computed(() => !knameValid.value || !knameKeyValid.value);
 
 // 模式2：控制端按约定 KNAME 直接计算上报查询地址（响应体即隧道域名，未上报时 404）
 const shzUrl = computed(() => kname.value.trim() ? `https://shz.al/~${kname.value.trim()}` : '');
@@ -360,7 +369,8 @@ const handleDownloadPython = async () => {
       scriptContent = scriptContent.replace(PY_PLACEHOLDER_REGEX.ECIES, replacement);
     }
 
-    scriptContent = buildPyKmodePrefix(kmodeEnvEntries.value, scriptContent);
+    const pyKmodePrefix = buildPyKmodePrefix(kmodeEnvEntries.value, scriptContent);
+    if (pyKmodePrefix) scriptContent = pyKmodePrefix;
 
     const zipData = {
       'main.py': strToU8(scriptContent), 
@@ -465,12 +475,13 @@ const copyCommand = (cmd: string) => {
               | <a :href="`https://github.com/${GITHUB_CONFIG.repo}/releases`" target="_blank" class="link">查看更新</a>
             </p>
           </div>
-          <button class="btn icon" @click="emit('close')">×</button>
+          <button class="btn icon" data-ai-id="ai-download-close" @click="emit('close')">×</button>
         </div>
 
         <div class="tabs-nav">
           <button 
             class="tab-btn" 
+            data-ai-id="ai-download-tab-nodejs"
             :class="{ active: activeTab === 'nodejs' }" 
             @click="activeTab === 'nodejs' ? null : activeTab = 'nodejs'"
           >
@@ -478,6 +489,7 @@ const copyCommand = (cmd: string) => {
           </button>
           <button 
             class="tab-btn" 
+            data-ai-id="ai-download-tab-python"
             :class="{ active: activeTab === 'python' }" 
             @click="activeTab = 'python'"
           >
@@ -485,6 +497,7 @@ const copyCommand = (cmd: string) => {
           </button>
           <button 
             class="tab-btn" 
+            data-ai-id="ai-download-tab-go"
             :class="{ active: activeTab === 'go' }" 
             @click="activeTab = 'go'"
           >
@@ -492,6 +505,7 @@ const copyCommand = (cmd: string) => {
           </button>
           <button 
             class="tab-btn" 
+            data-ai-id="ai-download-tab-java"
             :class="{ active: activeTab === 'java' }" 
             @click="activeTab = 'java'"
           >
@@ -499,6 +513,7 @@ const copyCommand = (cmd: string) => {
           </button>
           <button 
             class="tab-btn" 
+            data-ai-id="ai-download-tab-docker"
             :class="{ active: activeTab === 'docker' }" 
             @click="activeTab = 'docker'"
           >
@@ -512,34 +527,35 @@ const copyCommand = (cmd: string) => {
             <p class="desc">目标机器无公网端口/域名（NAT 后、翼龙容器等）时，可让 agent 经 trycloudflare 临时隧道上线。配置将随方式一定制包自动写入。</p>
           </div>
           <div class="kmode-options">
-            <label class="kmode-option"><input type="radio" value="0" v-model="kmode" /> 关闭 (默认)</label>
-            <label class="kmode-option"><input type="radio" value="1" v-model="kmode" /> 模式1：域名文件 + stdin 指令</label>
-            <label class="kmode-option"><input type="radio" value="2" v-model="kmode" /> 模式2：shz.al 静默上报</label>
+            <label class="kmode-option"><input type="radio" data-ai-id="ai-download-kmode-0" value="0" v-model="kmode" /> 关闭 (默认)</label>
+            <label class="kmode-option"><input type="radio" data-ai-id="ai-download-kmode-1" value="1" v-model="kmode" /> 模式1：域名文件 + stdin 指令</label>
+            <label class="kmode-option"><input type="radio" data-ai-id="ai-download-kmode-2" value="2" v-model="kmode" /> 模式2：shz.al 静默上报</label>
           </div>
           <div v-if="kmode === '1'" class="kmode-fields">
             <label class="kmode-field">
               <span>KPATH 域名文件路径（选填，缺省 $HOME/domain.txt）:</span>
-              <input type="text" v-model="kpath" placeholder="$HOME/domain.txt" spellcheck="false" />
+              <input type="text" data-ai-id="ai-download-kpath" v-model="kpath" placeholder="$HOME/domain.txt" spellcheck="false" />
             </label>
           </div>
           <div v-if="kmode === '2'" class="kmode-fields">
             <label class="kmode-field">
               <span>KNAME shz.al 自定义名（必填，≥3 字符）:</span>
-              <input type="text" v-model="kname" placeholder="env01a" spellcheck="false" />
+              <input type="text" data-ai-id="ai-download-kname" v-model="kname" placeholder="env01host" spellcheck="false" />
             </label>
             <label class="kmode-field">
-              <span>KNAME_KEY 上报管理密钥（选填，缺省复用 KNAME）:</span>
-              <input type="text" v-model="knameKey" placeholder="留空则复用 KNAME" spellcheck="false" />
+              <span>KNAME_KEY 上报管理密钥（选填，缺省复用 KNAME；≥8 字符）:</span>
+              <input type="text" data-ai-id="ai-download-kname-key" v-model="knameKey" placeholder="留空则复用 KNAME" spellcheck="false" />
             </label>
             <div v-if="knameValid && shzUrl" class="kmode-url">
               <div class="kmode-url-row">
                 <span>上报域名查询地址:</span>
                 <a :href="shzUrl" target="_blank" rel="noopener" class="link">{{ shzUrl }}</a>
-                <button class="btn secondary btn-sm" @click="copyCommand(shzUrl)">复制</button>
+                <button class="btn secondary btn-sm" data-ai-id="ai-download-copy-shz" @click="copyCommand(shzUrl)">复制</button>
               </div>
-              <p class="kmode-url-hint">agent 部署并上报前访问返回 404，轮询至 200 后响应体即隧道域名；agent 每次重启自动覆盖更新，上报值 7 天后过期。</p>
+              <p class="kmode-url-hint">agent 部署并上报前访问返回 404，轮询至 200 后响应体即隧道域名；agent 每次重启自动覆盖更新，上报值 7 天后过期。⚠️ 管理密码（KNAME_KEY，缺省复用 KNAME）须 ≥8 字符，否则 shz.al 拒绝上报。</p>
             </div>
             <p v-if="!knameValid" class="kmode-error">❌ KNAME 不合法：需 ≥3 字符，仅限字母数字及 +_-[]*$=@,;/</p>
+            <p v-else-if="!knameKeyValid" class="kmode-error">❌ {{ knameKeyErrorText }}</p>
           </div>
         </div>
 
@@ -570,6 +586,7 @@ const copyCommand = (cmd: string) => {
               </div>
               <button 
                 class="btn primary full-width" 
+                data-ai-id="ai-download-generate-nodejs"
                 @click="handleDownloadNodejs"
                 :disabled="!props.globalConfig.ecdsaPublicKey || !props.globalConfig.eciesPublicKey || kmodeInvalid"
               >
@@ -586,7 +603,7 @@ const copyCommand = (cmd: string) => {
               </div>
               <div class="code-block">
                 <code class="command-text">{{ nodeNpxCmd }}</code>
-                <button class="btn secondary btn-sm copy-btn" @click="copyCommand(nodeNpxCopyCmd)">复制全部</button>
+                <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-npx" @click="copyCommand(nodeNpxCopyCmd)">复制全部</button>
               </div>
             </div>
 
@@ -601,7 +618,7 @@ const copyCommand = (cmd: string) => {
               </div>
               <div class="code-block">
                 <code class="command-text">{{ nodeEmbedCode }}</code>
-                <button class="btn secondary btn-sm copy-btn" @click="copyCommand(nodeEmbedCode)">复制脚本</button>
+                <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-embed" @click="copyCommand(nodeEmbedCode)">复制脚本</button>
               </div>
             </div>
 
@@ -614,7 +631,7 @@ const copyCommand = (cmd: string) => {
               </div>
               <div class="code-block">
                 <code class="command-text">{{ nodeDeployCmd }}</code>
-                <button class="btn secondary btn-sm copy-btn" @click="copyCommand(nodeCopyCmd)">复制全部</button>
+                <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-node-deploy" @click="copyCommand(nodeCopyCmd)">复制全部</button>
               </div>
             </div>
           </div>
@@ -646,6 +663,7 @@ const copyCommand = (cmd: string) => {
 
               <button 
                 class="btn primary full-width" 
+                data-ai-id="ai-download-generate-python"
                 @click="handleDownloadPython"
                 :disabled="!props.globalConfig.ecdsaPublicKey || !props.globalConfig.eciesPublicKey || kmodeInvalid"
               >
@@ -690,7 +708,7 @@ const copyCommand = (cmd: string) => {
               </div>
               <div class="code-block">
                 <code class="command-text">{{ pyDeployCmd }}</code>
-                <button class="btn secondary btn-sm copy-btn" @click="copyCommand(pyCopyCmd)">复制全部</button>
+                <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-py-deploy" @click="copyCommand(pyCopyCmd)">复制全部</button>
               </div>
             </div>
           </div>
@@ -728,6 +746,7 @@ const copyCommand = (cmd: string) => {
 
               <button 
                 class="btn primary full-width" 
+                data-ai-id="ai-download-generate-go"
                 @click="handleDownloadGo"
                 :disabled="!props.globalConfig.ecdsaPublicKey || !props.globalConfig.eciesPublicKey"
               >
@@ -744,15 +763,15 @@ const copyCommand = (cmd: string) => {
               </div>
               <div class="code-block">
                 <code class="command-text">{{ goDeployCmd }}</code>
-                <button class="btn secondary btn-sm copy-btn" @click="copyCommand(goCopyCmd)">复制全部</button>
+                <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-go-deploy" @click="copyCommand(goCopyCmd)">复制全部</button>
               </div>
             </div>
           </div>
 
           <div v-if="activeTab === 'java'" class="tab-pane">
             <div class="subtabs-nav">
-              <button class="subtab-btn" :class="{ active: javaSubTab === '17' }" @click="javaSubTab = '17'">Java 17</button>
-              <button class="subtab-btn" :class="{ active: javaSubTab === '11' }" @click="javaSubTab = '11'">Java 11</button>
+              <button class="subtab-btn" data-ai-id="ai-download-subtab-java17" :class="{ active: javaSubTab === '17' }" @click="javaSubTab = '17'">Java 17</button>
+              <button class="subtab-btn" data-ai-id="ai-download-subtab-java11" :class="{ active: javaSubTab === '11' }" @click="javaSubTab = '11'">Java 11</button>
             </div>
             <div class="download-section">
               <div class="section-header">
@@ -785,6 +804,7 @@ const copyCommand = (cmd: string) => {
 
               <button 
                 class="btn primary full-width" 
+                data-ai-id="ai-download-generate-java"
                 @click="handleDownloadJava"
                 :disabled="!props.globalConfig.ecdsaPublicKey || !props.globalConfig.eciesPublicKey || kmodeInvalid"
               >
@@ -802,7 +822,7 @@ const copyCommand = (cmd: string) => {
               
               <div class="code-block">
                 <code class="command-text">{{ javaDeployCmd }}</code>
-                <button class="btn secondary btn-sm copy-btn" @click="copyCommand(javaCopyCmd)">复制全部</button>
+                <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-java-deploy" @click="copyCommand(javaCopyCmd)">复制全部</button>
               </div>
             </div>
           </div>
@@ -824,7 +844,7 @@ const copyCommand = (cmd: string) => {
               </div>
               <div class="code-block">
                 <code class="command-text">{{ dockerDeployCmd }}</code>
-                <button class="btn secondary btn-sm copy-btn" @click="copyCommand(dockerCopyCmd)">复制全部</button>
+                <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-docker" @click="copyCommand(dockerCopyCmd)">复制全部</button>
               </div>
             </div>
           </div>
@@ -859,15 +879,15 @@ const copyCommand = (cmd: string) => {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  background: var(--code-bg);
-  color: #e2e8f0;
+  background: var(--surface-2);
+  color: var(--text);
   padding: 12px;
   border-radius: 6px;
   gap: 12px;
   border: 1px solid var(--border);
 }
 .code-block code { user-select: text; }
-.code-block code.command-text { color: #f8fafc; } /* 🚀 核心修复：移除 user-select: all，支持正常拖拽选取，不再一触全选 */
+.code-block code.command-text { color: var(--text-strong); } /* 🚀 核心修复：移除 user-select: all，支持正常拖拽选取，不再一触全选 */
 .btn-sm { padding: 4px 10px; font-size: 0.8rem; }
 .divider { border: 0; border-top: 1px dashed var(--border); margin: 20px 0; }
 .command-text {
@@ -986,15 +1006,15 @@ const copyCommand = (cmd: string) => {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  background: var(--code-bg);
-  color: #e2e8f0;
+  background: var(--surface-2);
+  color: var(--text);
   padding: 12px;
   border-radius: 6px;
   gap: 12px;
   border: 1px solid var(--border);
 }
 .code-block code { user-select: text; }
-.code-block code.command-text { color: #f8fafc; }
+.code-block code.command-text { color: var(--text-strong); }
 .btn-sm { padding: 4px 10px; font-size: 0.8rem; }
 .divider { border: 0; border-top: 1px dashed var(--border); margin: 20px 0; }
 .command-text {

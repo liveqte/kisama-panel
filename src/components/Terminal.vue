@@ -315,14 +315,14 @@ onUnmounted(() => {
           <div class="terminal-header">
             <div class="header-left">
               <span class="terminal-icon">🖥️</span>
-              <span class="terminal-title">{{ node.name }} - 终端</span>
+              <span class="terminal-title" data-ai-id="ai-terminal-title">{{ node.name }} - 终端</span>
             </div>
             <div class="header-right">
               <button class="clear-btn" @click="clearScreen" title="清屏">🗑️</button>
-              <button class="close-btn" @click="close" title="关闭">✕</button>
+              <button class="close-btn" data-ai-id="ai-terminal-close" @click="close" title="关闭">✕</button>
             </div>
           </div>
-          <div class="terminal-output" ref="outputContainer">
+          <div class="terminal-output" data-ai-id="ai-terminal-output" ref="outputContainer">
             <div v-for="(line, idx) in outputLines" :key="idx" class="output-line">
               <span v-if="line.type === 'command'" class="command-line">{{ line.content }}</span>
               <pre v-else-if="line.type === 'result'" class="result-line">{{ line.content }}</pre>

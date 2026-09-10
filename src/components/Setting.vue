@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { ref, computed, watch } from 'vue';
 import { generateProxyKeys, deriveEcdsaPublicKey, deriveEciesPublicKey } from '../lib/generate_key';
 import { strToU8, zip } from 'fflate';
 import { validatePemKey } from "../lib/validatePemKey";
 import { sanitizeKeyInput } from '../lib/key-normalize';
 // 💡 ✨ 引入刚才升级好的安保网络层单例
-import { AgentClient } from '../lib/agent-client'; //
+import { AgentClient, effectiveNodeDomain } from '../lib/agent-client'; //
 import { readProxyConfig, probeDomains } from '../lib/proxy-health'; //
 import { useConfirm } from '../composables/useConfirm';
 // ☁️ 状态页推送节点名单统一取自 useNodes（单一数据源）
@@ -36,6 +36,20 @@ const isGenerating = ref(false); //
 const globalForm = ref({ ecdsaPrivateKey: '', ecdsaPublicKey: '', eciesPrivateKey: '', eciesPublicKey: '' }); //
 const customStyle = ref(''); //
 const customScript = ref(''); //
+
+// ---- 样式/脚本编辑区行号栏（与 FileManager 编辑器同款：行号随滚动同步，编辑区不换行保证逐行对齐） ----
+const styleGutter = ref<HTMLElement | null>(null);
+const scriptGutter = ref<HTMLElement | null>(null);
+const styleLines = computed(() => (customStyle.value ? customStyle.value.split('\n').length : 0));
+const scriptLines = computed(() => (customScript.value ? customScript.value.split('\n').length : 0));
+function gutterText(lines: number): string {
+  const nums: number[] = [];
+  for (let i = 1; i <= lines; i++) nums.push(i);
+  return nums.join('\n');
+}
+function onEditorScroll(e: Event, gutter: HTMLElement | null) {
+  if (gutter) gutter.scrollTop = (e.target as HTMLElement).scrollTop;
+}
 
 // ---- 中转代理隧道路由状态保持原有不变 ----
 const proxyEnabled = ref(false); 
@@ -87,10 +101,11 @@ const triggerStatusPageUpload = async (url: string, token: string) => {
     const { nodes } = useNodes();
 
     // 🔒【安保核心】：严格过滤，仅隔离提取三项非敏感字段，彻底熔断密钥泄漏
+    // 🔄 domain 发布实际连接地址（与 useNodes.autoPushToStatusPage 一致）：shz 节点发解析出的隧道地址
     const cleanNodes = nodes.value.map((n) => ({
       id: n.id,
       name: n.name,
-      domain: n.domain
+      domain: effectiveNodeDomain(n)
     })); //
 
     // 💡 ✨【核心优化】：彻底移除多余的 local 变量和对全局状态产生副作用的 localStorage 覆写块。
@@ -327,10 +342,10 @@ watch(() => globalForm.value.eciesPrivateKey, async (newVal) => {
       <div class="modal-content" style="max-width: 720px;">
         
         <div class="tabs-nav">
-            <button class="tab-btn" :class="{ active: activeTab === 'keys' }" @click="activeTab = 'keys'">🔐 密钥设置</button>
-            <button class="tab-btn" :class="{ active: activeTab === 'general' }" @click="activeTab = 'general'">⚙️ 通用设置</button>
-            <button class="tab-btn" :class="{ active: activeTab === 'styles' }" @click="activeTab = 'styles'">🎨 样式美化</button>
-            <button class="tab-btn" :class="{ active: activeTab === 'scripts' }" @click="activeTab = 'scripts'">⚡ 脚本注入</button>
+            <button class="tab-btn" data-ai-id="ai-setting-tab-keys" :class="{ active: activeTab === 'keys' }" @click="activeTab = 'keys'">🔐 密钥设置</button>
+            <button class="tab-btn" data-ai-id="ai-setting-tab-general" :class="{ active: activeTab === 'general' }" @click="activeTab = 'general'">⚙️ 通用设置</button>
+            <button class="tab-btn" data-ai-id="ai-setting-tab-styles" :class="{ active: activeTab === 'styles' }" @click="activeTab = 'styles'">🎨 样式美化</button>
+            <button class="tab-btn" data-ai-id="ai-setting-tab-scripts" :class="{ active: activeTab === 'scripts' }" @click="activeTab = 'scripts'">⚡ 脚本注入</button>
         </div>
 
         <div class="modal-body" style="min-height: 320px;">
@@ -348,7 +363,7 @@ watch(() => globalForm.value.eciesPrivateKey, async (newVal) => {
                 <h4>🔐 签名认证 (ECDSA P-256)</h4>
                 <div class="form-group">
                   <label>控制端私钥</label>
-                  <textarea v-model="globalForm.ecdsaPrivateKey" :class="{'input-error': globalErrors.ecdsa}" rows="3" placeholder="-----BEGIN PRIVATE KEY-----"></textarea>
+                  <textarea v-model="globalForm.ecdsaPrivateKey" data-ai-id="ai-setting-ecdsa-priv" :class="{'input-error': globalErrors.ecdsa}" rows="3" placeholder="-----BEGIN PRIVATE KEY-----"></textarea>
                   <p v-if="globalErrors.ecdsa" class="error-message">{{ globalErrors.ecdsa }}</p>
                 </div>
                 <div class="toggle-link" v-if="globalForm.ecdsaPublicKey" @click="showEcdsaPub = !showEcdsaPub">{{ showEcdsaPub ? '▼ 收起代理端公钥' : '▶ 显示代理端公钥' }}</div>
@@ -365,7 +380,7 @@ watch(() => globalForm.value.eciesPrivateKey, async (newVal) => {
                 <h4>📦 数据加密 (ECIES secp256k1)</h4>
                 <div class="form-group">
                   <label>控制端私钥</label>
-                  <textarea v-model="globalForm.eciesPrivateKey" :class="{'input-error': globalErrors.ecies}" rows="2" placeholder="32字节 Hex 字符串"></textarea>
+                  <textarea v-model="globalForm.eciesPrivateKey" data-ai-id="ai-setting-ecies-priv" :class="{'input-error': globalErrors.ecies}" rows="2" placeholder="32字节 Hex 字符串"></textarea>
                   <p v-if="globalErrors.ecies" class="error-message">{{ globalErrors.ecies }}</p>
                 </div>
                 <div class="toggle-link" v-if="globalForm.eciesPublicKey" @click="showEciesPub = !showEciesPub">{{ showEciesPub ? '▼ 收起代理端公钥' : '▶ 显示代理端公钥' }}</div>
@@ -402,8 +417,8 @@ watch(() => globalForm.value.eciesPrivateKey, async (newVal) => {
                 <div class="form-group" style="margin-bottom:16px;">
                   <label style="font-weight:600; font-size:0.85rem; color:var(--text-soft); margin-bottom:6px;">新增中转站点 (必须以 https:// 开头)</label>
                   <div style="display:flex; gap:10px;">
-                    <input v-model="newDomainInput" type="text" placeholder="https://proxy.example.com" style="flex:1; padding:8px 12px; border:1px solid var(--border); border-radius:8px; background:var(--btn-bg); color:var(--text);" @keydown.enter.prevent="addProxyDomain" />
-                    <button type="button" class="btn primary btn-sm" style="border-radius:8px;" @click="addProxyDomain">➕ 添加</button>
+                    <input v-model="newDomainInput" type="text" data-ai-id="ai-setting-proxy-input" placeholder="https://proxy.example.com" style="flex:1; padding:8px 12px; border:1px solid var(--border); border-radius:8px; background:var(--btn-bg); color:var(--text);" @keydown.enter.prevent="addProxyDomain" />
+                    <button type="button" class="btn primary btn-sm" data-ai-id="ai-setting-proxy-add" style="border-radius:8px;" @click="addProxyDomain">➕ 添加</button>
                   </div>
                 </div>
                 <div class="proxy-list-wrapper">
@@ -460,7 +475,12 @@ watch(() => globalForm.value.eciesPrivateKey, async (newVal) => {
             <div class="form-section">
               <h4>🎨 自定义注入 Style 代码</h4>
               <p class="hint" style="margin-bottom: 12px;">在下方编写 CSS 代码。保存后，样式会通过运行时 &lt;style&gt; 标签动态插入到页面中。</p>
-              <div class="form-group"><textarea v-model="customStyle" rows="12" class="css-code-editor" placeholder="body { background: #f0f2f5 !important; }" spellcheck="false"></textarea></div>
+              <div class="form-group">
+                <div class="code-editor">
+                  <div v-if="styleLines > 0" ref="styleGutter" class="line-gutter">{{ gutterText(styleLines) }}</div>
+                  <textarea v-model="customStyle" rows="12" class="css-code-editor" data-ai-id="ai-setting-style-editor" placeholder="body { background: #f0f2f5 !important; }" spellcheck="false" wrap="off" @scroll="onEditorScroll($event, styleGutter)"></textarea>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -468,14 +488,19 @@ watch(() => globalForm.value.eciesPrivateKey, async (newVal) => {
             <div class="form-section">
               <h4>⚡ 自定义注入 HTML / JavaScript 脚本</h4>
               <p class="hint" style="margin-bottom: 12px;">在下方编写 HTML 挂件或原生 JS 脚本。保存后系统会自动动态挂载并在后台静默运行。</p>
-              <div class="form-group"><textarea v-model="customScript" rows="12" class="script-code-editor" placeholder="<script>console.log('Loaded');</script>" spellcheck="false"></textarea></div>
+              <div class="form-group">
+                <div class="code-editor">
+                  <div v-if="scriptLines > 0" ref="scriptGutter" class="line-gutter">{{ gutterText(scriptLines) }}</div>
+                  <textarea v-model="customScript" rows="12" class="script-code-editor" data-ai-id="ai-setting-script-editor" placeholder="<script>console.log('Loaded');</script>" spellcheck="false" wrap="off" @scroll="onEditorScroll($event, scriptGutter)"></textarea>
+                </div>
+              </div>
             </div>
           </div>
         </div>
        
         <div class="modal-footer">
-          <button class="btn secondary" @click="emit('update:visible', false)">取消</button>
-          <button class="btn primary" @click="handleSaveSettings">保存生效</button>
+          <button class="btn secondary" data-ai-id="ai-setting-cancel" @click="emit('update:visible', false)">取消</button>
+          <button class="btn primary" data-ai-id="ai-setting-save" @click="handleSaveSettings">保存生效</button>
         </div>
       </div>
     </div>
@@ -491,8 +516,12 @@ watch(() => globalForm.value.eciesPrivateKey, async (newVal) => {
 .tab-btn.active::after { content: ''; position: absolute; bottom: -5px; left: 0; width: 100%; height: 3px; background: var(--primary); border-radius: 2px; }
 .close-tab-btn { font-size: 1.4rem; padding: 4px 8px; }
 .quick-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px; }
-.css-code-editor, .script-code-editor { width: 100%; font-family: 'SF Mono', 'Consolas', 'Menlo', monospace !important; background-color: #0f172a !important; color: #38bdf8 !important; padding: 16px !important; border-radius: var(--radius-sm) !important; border: 2px solid #1e293b !important; line-height: 1.6 !important; font-size: 0.9rem !important; resize: vertical; }
-.css-code-editor:focus, .script-code-editor:focus { border-color: var(--primary) !important; box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.2) !important; }
+.code-editor { display: flex; align-items: stretch; overflow: hidden; }
+.line-gutter { flex: none; box-sizing: border-box; padding: 16px 10px 16px 14px; text-align: right; color: var(--muted); background: var(--surface-3); border: 2px solid var(--border); border-right: none; border-radius: var(--radius-sm) 0 0 var(--radius-sm); font-family: 'SF Mono', 'Consolas', 'Menlo', monospace; font-size: 0.9rem; line-height: 1.6; white-space: pre; user-select: none; overflow: hidden; }
+.css-code-editor, .script-code-editor { flex: 1; min-width: 0; font-family: 'SF Mono', 'Consolas', 'Menlo', monospace !important; background-color: var(--surface-2) !important; color: var(--text) !important; padding: 16px !important; border-radius: 0 var(--radius-sm) var(--radius-sm) 0 !important; border: 2px solid var(--border) !important; line-height: 1.6 !important; font-size: 0.9rem !important; resize: vertical; }
+.css-code-editor::-webkit-scrollbar, .script-code-editor::-webkit-scrollbar { width: 8px; height: 8px; }
+.css-code-editor::-webkit-scrollbar-thumb, .script-code-editor::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 10px; }
+.css-code-editor::-webkit-scrollbar-track, .script-code-editor::-webkit-scrollbar-track { background: transparent; }
 .animate-fade { animation: fadeIn 0.25s ease-in-out; }
 @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
 </style>

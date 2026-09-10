@@ -300,7 +300,7 @@ const handleCancel = () => {
                 class="custom-input-grouped" 
                 placeholder="例如: main.py / server.jar"
               />
-              <button type="button" class="file-browse-btn" @click="openRemoteFilePicker">
+              <button type="button" class="file-browse-btn" data-ai-id="ai-update-browse" @click="openRemoteFilePicker">
                 📁 浏览服务器
               </button>
             </div>
@@ -346,12 +346,12 @@ const handleCancel = () => {
       <div class="picker-container">
         <div class="picker-header">
           <h5>📁 远程核心资产文件浏览器</h5>
-          <button class="picker-close" @click="showFilePicker = false">✕</button>
+          <button class="picker-close" data-ai-id="ai-update-picker-close" @click="showFilePicker = false">✕</button>
         </div>
         
         <div class="picker-path-bar">
           <button 
-            class="picker-back-btn" 
+            class="picker-back-btn" data-ai-id="ai-update-picker-back" 
             :disabled="pickerPathHistory.length === 0" 
             @click="handlePickerBack"
           >

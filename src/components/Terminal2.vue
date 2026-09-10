@@ -6,7 +6,7 @@ import { FitAddon } from 'xterm-addon-fit';
 import { WebLinksAddon } from 'xterm-addon-web-links';
 import 'xterm/css/xterm.css';
 import { Noise } from '../lib/noise';
-import { AgentClient, createClientForNode, computeWsDowngradeToken } from '../lib/agent-client'
+import { AgentClient, createClientForNode, computeWsDowngradeToken, effectiveNodeDomain } from '../lib/agent-client'
 import type { AgentProtoScheme } from '../lib/proto-detect'
 import { getProtoScheme, isLegacyAgentVersion } from '../lib/proto-detect'
 import type { AgentNode } from '../types'
@@ -518,8 +518,9 @@ const connectWebSocket = async (tab: TerminalTab) => {
       let tokenScheme: AgentProtoScheme;
       if (tab.wsTokenOverride) {
         tokenScheme = tab.wsTokenOverride;
-      } else if (getProtoScheme(tab.nodeData.domain)) {
-        tokenScheme = getProtoScheme(tab.nodeData.domain)!;
+      } else if (getProtoScheme(effectiveNodeDomain(tab.nodeData))) {
+        // 🔄 key 必须与 AgentClient 内部存取探测结果的实际连接域名一致（shz 节点为 resolvedUrl）
+        tokenScheme = getProtoScheme(effectiveNodeDomain(tab.nodeData))!;
       } else if (baseinfo.version) {
         tokenScheme = isLegacyAgentVersion(baseinfo.version) ? 'v1-legacy' : 'v2';
       } else {
@@ -955,7 +956,7 @@ onUnmounted(() => {
               <!-- 连接状态 -->
               <div class="status-badge" :class="currentConnectionStatus">
                 <span class="status-dot"></span>
-                <span class="status-text" :class="latencyClass">
+                <span class="status-text" data-ai-id="ai-terminal2-status" :class="latencyClass">
                   {{ currentConnectionStatus === 'connected' ? 
                      (currentLatency === null ? '已连接' : `${currentLatency}ms`) : 
                      currentConnectionStatus === 'connecting' ? '连接中...' : 
@@ -1064,7 +1065,7 @@ onUnmounted(() => {
               </button>
               
               <!-- 关闭 -->
-              <button class="tool-btn close-btn" @click="handleClose" title="关闭">
+              <button class="tool-btn close-btn" data-ai-id="ai-terminal2-close" @click="handleClose" title="关闭">
                 <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
                   <path d="M1 1L15 15M15 1L1 15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
                 </svg>

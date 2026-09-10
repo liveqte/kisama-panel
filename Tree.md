@@ -11,17 +11,18 @@ src/
 ├── style.css                        # 🧩 全局基础样式（Vite 模板遗留，code 强制配色规则已移除）
 │
 ├── assets/
-│   ├── hero.png                     # 🖼️ 页面主视觉图
 │   ├── noise-c.wasm                 # 🖼️ Noise 协议 WASM 二进制（构建时被插件内联为 base64，运行时零网络请求）
-│   ├── vite.svg / vue.svg           # 🖼️ 模板图标（遗留）
 │
 ├── components/
 │   ├── AgentDownload.vue            # 🧩 探针下载中心：按语言轨道生成含公钥的部署配置包
+│   ├── AiAssistant.vue              # 🧩 AI 助手悬浮面板：右上角气泡 ⇄ 可拖动聊天面板（pointer-events 穿透不阻挡主页交互，
+│   │                                #    z-index 走 --z-ai），会话切换/新建/删除(确认弹窗+执行中禁用)、执行计划 trace 卡(实时打勾+停止)、AI 接口配置弹窗
 │   ├── AiPrompt.vue                 # 🧩 AI 助手弹窗：面向单个节点的智能命令生成与执行
 │   ├── ArgoTunnel.vue               # 🧩 Argo 临时隧道管理：节点内网端口映射为 trycloudflare 公网域名
-│   ├── DialogModal.vue              # 🧩 通用对话框：modal(居中)/drawer(右抽屉) 双形态、showFooter/danger 选项、
-│   │                                #    标题/内容插槽/确认取消按钮的标准弹窗外壳（z-index 走全局变量）
-│   ├── FileManager.vue              # 🧩 节点文件管理器：浏览/上传(共享分块引擎)/下载/删除/剪切复制(共用目录选择器)/新建
+│   ├── DialogModal.vue              # 🧩 通用对话框：modal(居中)/drawer(右抽屉)/fullscreen 三形态、showFooter/danger 选项、
+│   │                                #    header-actions 插槽（标题栏右侧按钮位）、标题/内容插槽/确认取消按钮的标准弹窗外壳（z-index 走全局变量）
+│   ├── FileManager.vue              # 🧩 节点文件管理器：浏览/上传(共享分块引擎)/下载/删除/剪切复制(共用目录选择器)/新建，
+│   │                                #    新建文件与内容编辑弹窗支持全屏切换、代码编辑器式行号栏(滚动同步)及行数/字符数统计
 │   ├── FileViewer.vue               # 🧩 多媒体全屏预览：图片缩放、视频音频播放（按扩展名自动分流）
 │   ├── NodeCard.vue                 # 🧩 节点卡片视图：单节点状态/操作入口（终端/文件/任务/AI/隧道/升级），
 │   │                                #    元信息函数由 lib/node-meta 提供，国旗状态由 prop 只读下发
@@ -41,6 +42,7 @@ src/
 ├── composables/
 │   ├── useConfirm.ts                # 🏪 Promise 化确认弹窗：confirmDialog() 替代原生 confirm()，
 │   │                                #    单例状态 + App.vue 挂载的全局 ConfirmHost（基于 DialogModal）
+│   ├── useAiSessions.ts             # 🏪 AI 助手会话持久化：多会话单例仓库、防抖落盘+flush、消息上限裁剪、删除会话(删空自动补新)、空会话不落盘(新建未发消息不保留)
 │   ├── useDirPicker.ts              # 🏪 目录/文件选择器内核：路径状态、列目录/进入/上级/历史回退，
 │   │                                #    client 由调用方复用（FileManager 剪切复制与 UpdateModal 远程浏览共用）
 │   ├── useEscClose.ts               # 🏪 Esc 关闭监听：显隐源 + 关闭回调（FileViewer/RecycleBin/NotificationCenter 共用）
@@ -55,7 +57,21 @@ src/
 ├── lib/
 │   ├── agent-client.ts              # 🔧 Agent 客户端 SDK：ECDSA P-256 签名认证 + AES-GCM 请求加密 + ECIES 响应解密、
 │   │                                #    明文模式自动嗅探、`#` 反代语法(x-target-host)、共享中转调度 pickProxyTunnelFor、
-│   │                                #    createClientForNode 客户端工厂、临时密钥授权、Argo 隧道接口、看板静态上报
+│   │                                #    forceProxy 指定中转(AI 助手专用)、createClientForNode 客户端工厂(resolvedUrl 优先于 domain)、
+│   │                                #    effectiveNodeDomain 连接域名收口、临时密钥授权、Argo 隧道接口、看板静态上报
+│   ├── ai/                          # 🚀 AI 助手智能体三件套（眼/手/脑，悬浮面板的引擎层）
+│   │   ├── bridge.ts                #    开窗窄桥：App.vue 注册 openPanel/openSettings/setTheme 能力，executor 间接调用避免循环依赖
+│   │   ├── executor.ts              #    手：动作执行器 —— click/input/clear/navigate/read/theme/wait 真实事件派发、
+│   │   │                            #    元素高亮反馈、遇错即停、单动作超时、可随时 abort；
+│   │   │                            #    api 白名单快捷通道(getNodeList/listProxies/syncNode/addNodes/clearNotifications/
+│   │   │                            #    setCustomStyle/setCustomScript 等)直达响应式链路，UI 没有的控制粒度(如指定中转)唯此处可行
+│   │   ├── llm.ts                   #    脑：OpenAI 兼容 /chat/completions 客户端 —— 直连/自动/强制中转三模式(复用 kisamaproxy 链路)、
+│   │   │                            #    🔒出站脱敏(本地密钥精确替换 + PEM/64Hex 模式替换)、计划 JSON 容错解析
+│   │   ├── registry.ts              #    眼(静态)：应用地图+动作词表+快捷 API 目录+双主题 CSS 变量知识
+│   │   │                            #    +外链脚本注入时序陷阱与实测可用播放器模板 → system prompt
+│   │   ├── snapshot.ts              #    眼(动态)：当前状态(主题/弹层/节点/通知/中转池)+可见控件序列化(弹层内优先，上限100)，
+│   │   │                            #    🔒敏感字段只报"已填写"不采集值
+│   │   └── types.ts                 #    共享类型与 AI 配置存取(kisama_ai_config)
 │   ├── agent-source.ts              # 🔧 Agent 源码分发：AGENT_REPO 常量、GitHub 最新 release tag 拉取、
 │   │                                #    公钥占位符正则(PY/JS)、Python Unicode 转义（唯一实现）
 │   ├── b64.ts                       # 🔧 编解码工具：base64↔bytes、bytes→hex、text→base64（全项目唯一实现）
@@ -78,7 +94,9 @@ src/
 │   │                                #    UI 探测 probeDomains(支持未保存域名/结果回调/不回写) 双入口共享同一探活原语
 │   ├── retry.ts                     # 🔧 通用重试执行器 withRetry：次数/间隔/指数退避/重试回调可配置
 │   ├── runtime-inject.ts            # 🔧 运行时注入器：自定义 CSS / HTML+JS 挂件注入与重挂载清理
-│   ├── task-daemon.ts               # 🚀 后台守护进程三任务（单飞锁防重叠、页面不可见暂停、并发上限、会话客户端 TTL 复用）：
+│   ├── shz-resolver.ts              # 🔄 shz.al 动态域名解析：isShzDomain 节点识别(*.shz.al) +
+│   │                                #    resolveShzTarget 抓取发布页内容提取 trycloudflare 隧道地址(8s 超时/两步正则/https 规范化)
+│   ├── task-daemon.ts               # 🚀 后台守护进程三任务（单飞锁防重叠、页面不可见暂停、并发上限、会话客户端 TTL 复用+域名快照失效）：
 │   │                                #    ① 节点脚本任务维护(5min, 失败指数退却)
 │   │                                #    ② 节点基础信息同步(10min)
 │   │                                #    ③ 配置云同步(10min, 错峰启动, 静默幂等)
@@ -94,7 +112,7 @@ src/
 │                                    #    登录配置存取(kisama_webdav_config)、CORS 中转包裹(/kisamaproxy/)
 │
 └── types/
-    ├── index.ts                     # 📐 业务类型：AgentNode、NodeFormData、任务日志(Onetime/Cron) 等
+    ├── index.ts                     # 📐 业务类型：AgentNode(含 resolvedUrl 动态解析地址)、NodeFormData、任务日志(Onetime/Cron) 等
     ├── noise-c.wasm.d.ts            # 📐 noise-c.wasm 模块类型声明
     └── wasm-inline.d.ts             # 📐 `?inline-b64` 内联导入声明（vite 自定义插件配套）
 ```
@@ -112,5 +130,8 @@ src/
 | `kisama_status_page_config` | Setting | 看板发布地址与令牌 |
 | `kisama_custom_style` / `kisama_custom_script` | Setting | 注入的美化样式与脚本 |
 | `kisama_webdav_config` | WebDavLogin | WebDAV 连接参数（不随云同步上云） |
+| `kisama_ai_config` | lib/ai/types | AI 助手接口配置（baseURL / apiKey / model / 请求模式） |
+| `kisama_ai_sessions` | useAiSessions | AI 助手会话历史（上限 30 会话 × 200 消息） |
+| `kisama_ai_panel_pos` | AiAssistant | AI 面板拖动位置 |
 | `kisama_sync_state_hash` / `_at` | configsync | 本地同步账本（设备私有，不入备份包） |
 | `node_preview_visible` / `node_preview_persistent` | usePreview | 悬浮预览偏好 |

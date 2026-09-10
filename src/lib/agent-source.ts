@@ -7,16 +7,16 @@
 export const AGENT_REPO = 'liveqte/Kisama_agent';
 
 /**
- * 拉取仓库最新 release 的 tag 名称；无正式 Release 时返回 'main'。
- * 网络失败不抛错，由调用方决定兜底策略（多数场景直接用 'main' 分支兜底）
+ * 拉取仓库最新 release 的 tag 名称；无正式 Release 时返回 '0.5.0'。
+ * 网络失败不抛错，由调用方决定兜底策略（多数场景直接用 '0.5.0' 分支兜底）
  */
 export async function fetchLatestReleaseTagOrMain(repo: string = AGENT_REPO): Promise<string> {
   try {
     const response = await fetch(`https://api.github.com/repos/${repo}/releases/latest`);
     const data = await response.json();
-    return data.tag_name || 'main';
+    return data.tag_name || '0.5.0';
   } catch {
-    return 'main'; // 兜底策略
+    return '0.5.0'; // 兜底策略
   }
 }
 
@@ -25,7 +25,7 @@ export async function fetchLatestReleaseTag(repo: string = AGENT_REPO): Promise<
   const res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`);
   if (!res.ok) throw new Error(`GitHub API Error: ${res.status}`);
   const data = await res.json();
-  return data.tag_name || 'main';
+  return data.tag_name || '0.5.0';
 }
 
 // ============ 占位符正则定义（像素级对齐 Agent 源码的占位符特征） ============

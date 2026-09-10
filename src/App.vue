@@ -15,7 +15,7 @@ import NodeFilterSort from './components/NodeFilterSort.vue';
 //---------------------更新相关----------------------------------------
 // 💡 ✨ 1. 引入刚才编写好的全自动热升级高可用核心库
 import { executeAgentUpdate } from './lib/update';
-import { pickProxyTunnelFor, createClientForNode } from './lib/agent-client';
+import { pickProxyTunnelFor, createClientForNode, effectiveNodeDomain } from './lib/agent-client';
 import { sanitizeKeyInput } from './lib/key-normalize';
 import UpdateModal from './components/UpdateModal.vue'; // 💡 引入新组件
 import { loadWebDavConfig } from './lib/webdav'; // ☁️ WebDAV 登录态读取
@@ -27,6 +27,10 @@ import DialogModal from './components/DialogModal.vue';
 import { useConfirm, resolveConfirm } from './composables/useConfirm';
 const { confirmState, confirmDialog } = useConfirm();
 import { version as panelVersion } from '../package.json'; // 🏷️ 面板版本号（与 package.json 保持同步）
+
+// 🤖 AI 助手（悬浮智能体：眼=registry/snapshot，手=executor，脑=llm）
+import AiAssistant from './components/AiAssistant.vue';
+import { registerAiBridge } from './lib/ai/bridge';
 
 // 💡 ✨【接入全新全局组合式通知中心】
 import { useToast } from './composables/useToast';
@@ -218,9 +222,10 @@ updateNode(editNode.value.id, {
       // 允许空字符串，仅当为 null/undefined 时才回退；并净化多余的换行符，防止破坏密钥格式
       eciesPrivateKey: sanitizeKeyInput(data.eciesPrivateKey ?? '', 'ecies'),
       ecdsaPrivateKey: sanitizeKeyInput(data.ecdsaPrivateKey ?? '', 'ecdsa'),
-      
-      // 🎯 核心变更：若域名发生改变则刚性重置创建时间为当前时刻，使其视作新节点排序或管理
-      ...(isDomainChanged ? { createdAt: Date.now() } : {})
+
+      // 🎯 核心变更：若域名发生改变则刚性重置创建时间为当前时刻，使其视作新节点排序或管理；
+      //    同时作废 shz 动态解析地址（换域名后旧隧道地址必然失效，下轮同步重新解析）
+      ...(isDomainChanged ? { createdAt: Date.now(), resolvedUrl: undefined } : {})
     });
     
     showToast('节点已更新', 'success');
@@ -328,6 +333,30 @@ const openTaskManager = (nodeId: string) => openPanel('taskManager', nodeId);
 const openAiPrompt = (nodeId: string) => openPanel('aiPrompt', nodeId);
 const openArgoTunnel = (nodeId: string) => openPanel('argoTunnel', nodeId);
 const closePanel = (name: PanelName) => { panels[name].visible = false; panels[name].node = null; };
+
+// 🤖 AI 助手开窗桥：executor 通过 bridge 打开各弹窗（tab 切换由执行器点击对应 data-ai-id 锚点完成）
+const AI_PANEL_OPENERS: Record<string, (nodeId: string) => void> = {
+  terminal: openTerminal,
+  terminal2: openTerminal2,
+  fileManager: openFileManager,
+  taskManager: openTaskManager,
+  aiPrompt: openAiPrompt,
+  argoTunnel: openArgoTunnel,
+};
+registerAiBridge({
+  openNodeForm: () => { editNode.value = null; showForm.value = true; },
+  openSettings: () => { showGlobalSettings.value = true; },
+  openNodePanel: (panel, nodeNameOrId) => {
+    const node = nodes.value.find(n => n.name === nodeNameOrId || n.id === nodeNameOrId);
+    if (!node) return false;
+    const opener = AI_PANEL_OPENERS[panel];
+    if (!opener) return false;
+    opener(node.id);
+    return true;
+  },
+  openAgentDownload: () => { showAgentDownload.value = true; },
+  setTheme: (mode) => applyTheme(mode === 'dark'),
+});
 //任务守护
 onMounted(() => {
   initTheme();
@@ -352,9 +381,11 @@ const generateRandomPath = () => Math.random().toString(36).substring(2, 10);
 
 // 获取最终的 WebSocket URL
 const getTerminalWsUrl = (node: AgentNode) => {
-  const nodeProtocol = node.domain.startsWith('https') ? 'https' : 'http';
-  const wsProtocol = node.domain.startsWith('https') ? 'wss' : 'ws';
-  const host = node.domain.replace(/^https?:\/\//, '').replace(/\/+$/, '');
+  // 🔄 shz 动态域名节点：实际连接走解析出的隧道地址（resolvedUrl），协议判定随之
+  const effectiveDomain = effectiveNodeDomain(node);
+  const nodeProtocol = effectiveDomain.startsWith('https') ? 'https' : 'http';
+  const wsProtocol = effectiveDomain.startsWith('https') ? 'wss' : 'ws';
+  const host = effectiveDomain.replace(/^https?:\/\//, '').replace(/\/+$/, '');
 
   const version = node.baseinfo?.version || '0.0.0';
   const useRandomPath = isVersionAtLeast(version, '0.0.9');
@@ -379,10 +410,10 @@ const getTerminalWsUrl = (node: AgentNode) => {
 
 <template>
   <div class="app">
-    <header class="header">
-      <h1>
-        <img src="/favicon.svg" alt="Kisama Logo" width="32" height="32" />
-        Kisama
+    <header class="header" data-ai-id="ai-header-bar">
+      <h1 aria-label="Kisama">
+        <img src="/favicon.svg" alt="" width="30" height="30" class="header-logo" />
+        isama
         <span class="version-chip" :title="`面板版本 ${panelVersion}`">{{ panelVersion }}</span>
       </h1>
       <div class="header-actions">
@@ -394,12 +425,12 @@ const getTerminalWsUrl = (node: AgentNode) => {
 
         <div class="action-group">
           <NotificationCenter />
-          <RecycleBin />
-          <button class="btn secondary" :title="isDarkTheme ? '切换到浅色模式' : '切换到暗色模式'" @click="toggleTheme">
+          <button class="btn secondary" data-ai-id="ai-header-theme" :title="isDarkTheme ? '切换到浅色模式' : '切换到暗色模式'" @click="toggleTheme">
             {{ isDarkTheme ? '☀️' : '🌙' }}
           </button>
           <button
             class="btn secondary"
+            data-ai-id="ai-header-webdav"
             :class="webDavLoggedIn ? (webdavLinkStatus === 'error' ? 'webdav-link-error' : 'webdav-logged-in') : ''"
             :title="!webDavLoggedIn
               ? '登录 WebDAV 以启用配置云同步'
@@ -412,17 +443,17 @@ const getTerminalWsUrl = (node: AgentNode) => {
           >
             {{ !webDavLoggedIn ? '🔑 登录' : webdavLinkStatus === 'error' ? '⚠️ 已登录·失联' : '☁️ 已登录' }}
           </button>
-          <button class="btn secondary" @click="showGlobalSettings = true">⚙️ 设置</button>
-          <button class="btn secondary" @click="showAgentDownload = true">⬇️ 探针下载</button>
-          <button class="btn secondary" @click="handleExport">📤 导出</button>
-          <label class="btn secondary" style="cursor: pointer;">
+          <button class="btn secondary" data-ai-id="ai-header-settings" @click="showGlobalSettings = true">⚙️ 设置</button>
+          <button class="btn secondary" data-ai-id="ai-header-download" @click="showAgentDownload = true">⬇️ 探针下载</button>
+          <button class="btn secondary" data-ai-id="ai-header-export" @click="handleExport">📤 导出</button>
+          <label class="btn secondary" data-ai-id="ai-header-import" style="cursor: pointer;">
             📥 导入
             <input type="file" accept=".json" @change="handleImport" style="display: none" />
           </label>
         </div>
 
         <div class="action-group">
-          <button class="btn primary" @click="showForm = true">➕ 添加</button>
+          <button class="btn primary" data-ai-id="ai-header-add" @click="showForm = true">➕ 添加</button>
         </div>
       </div>
     </header>
@@ -552,6 +583,8 @@ const getTerminalWsUrl = (node: AgentNode) => {
     @confirm="handleExecuteUpdatePayload"
   />
   <NodePreview :node="hoveredNode" />
+  <RecycleBin />
+  <AiAssistant />
 
 </template>
   
@@ -567,6 +600,7 @@ const getTerminalWsUrl = (node: AgentNode) => {
   --z-fab: 1500;          /* 悬浮按钮（回收站/通知中心入口） */
   --z-drawer: 2100;       /* 右侧抽屉（回收站/通知中心） */
   --z-dialog: 2200;       /* 确认对话框（永远盖过抽屉与普通弹窗） */
+  --z-ai: 2300;           /* AI 助手悬浮层（盖过确认框：AI 操作模态内表单时面板仍可见可点，且不阻挡主页交互） */
   --z-toast: 9999;        /* 全局 toast / 全屏预览 */
 
   --bg: #f5f7fa;
@@ -723,8 +757,13 @@ body {
   background-clip: text;
   color: transparent;
   display: flex;
-  align-items: center;
-  gap: 10px;
+  align-items: baseline; /* 图标底边=字形底，直接对齐文字基线 */
+  gap: 1px; /* viewBox 已紧贴字形，无透明留白，1px 即可衔接 */
+}
+
+/* 🖼️ 标题首字母图标：viewBox 紧贴字形，底边即 K 底，基线对齐即可 */
+.header-logo {
+  align-self: baseline;
 }
 
 /* 🏷️ 标题旁的面板版本号（无角标样式，作为标题文字的一部分贴合显示） */
@@ -738,7 +777,7 @@ body {
   cursor: default;
   white-space: nowrap;
   vertical-align: baseline;
-  margin-left: -6px; /* 抵消 h1 flex 的 10px gap，让版本号紧贴标题文字 */
+  margin-left: 4px; /* 贴合显示，留一点空隙避免与标题末字母相碰 */
 }
 
 .header-actions {
@@ -1140,6 +1179,10 @@ body {
 :root[data-theme='dark'] .task-manager-footer {
   background: var(--header-bg);
   border-color: var(--border);
+}
+/* 文件管理编辑区：深色下保留较深的内阴影质感（浅色为基础样式已在组件内用主题变量定义） */
+:root[data-theme='dark'] .preview-content {
+  box-shadow: inset 0 4px 12px rgba(0, 0, 0, 0.3);
 }
 :root[data-theme='dark'] .fm-toolbar {
   background: var(--surface-2);

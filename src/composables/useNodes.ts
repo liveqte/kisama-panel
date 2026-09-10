@@ -1,6 +1,7 @@
 // src/composables/useNodes.ts
 import { ref, computed, watch, type Ref } from 'vue'; // ✨ 引入 watch 监听器
-import { AgentClient, createClientForNode, type BaseInfo } from '../lib/agent-client';
+import { AgentClient, createClientForNode, effectiveNodeDomain, type BaseInfo } from '../lib/agent-client';
+import { isShzDomain, resolveShzTarget } from '../lib/shz-resolver';
 import { withRetry } from '../lib/retry';
 import { probeProxyPoolHealth } from '../lib/proxy-health';
 import { fetchIpMeta, fetchFlag, type IpType } from '../lib/check_iptype';
@@ -174,10 +175,11 @@ const autoPushToStatusPage = async () => {
     if (!parsed.enabled || !parsed.url) return;
 
     // 2. 提取当前资产快照（仅非敏感字段），与上次推送的快照比对
+    // 🔄 domain 发布实际连接地址：shz 节点发解析出的隧道地址（未解析成功兜底发 shz.al 源域名）
     const currentClean = nodes.value.map(n => ({
       id: n.id,
       name: n.name,
-      domain: n.domain
+      domain: effectiveNodeDomain(n)
     }));
     const currentSnapshot = JSON.stringify(currentClean);
     // 名称/域名/ID 均无变化 → 无需重新发布
@@ -258,7 +260,8 @@ export function useNodes() {
 
   // 统一的同步函数（使用全局回退）
   // src/composables/useNodes.ts
-  const syncNodeBaseInfo = async (id: string) => {
+  // 💡 opts.forceProxy：AI 助手可指定某个中转站点执行本次同步（透传给 AgentClient，跳过随机调度）
+  const syncNodeBaseInfo = async (id: string, opts?: { forceProxy?: string }) => {
     const nodeExists = nodes.value.some(n => n.id === id);
     if (!nodeExists) throw new Error('Node not found');
 
@@ -275,7 +278,27 @@ export function useNodes() {
 
     try {
       const currentNode = nodes.value.find(n => n.id === id)!;
-      const client = createClientForNode(currentNode, globalConfig.value);
+
+      // 🔄 shz.al 动态域名节点：每次同步先从发布页解析最新 trycloudflare 隧道地址。
+      //    解析成功且值有变化才回写（防 updatedAt 无谓刷新触发云同步比对）；
+      //    失败时若已有旧地址则保留退回试连（旧隧道可能还活着），从未解析成功则直接失败——
+      //    绝不回落到 shz 域名当 agent 建连（那只会得到误导性的解密/认证错误）
+      let syncTargetNode = currentNode;
+      if (isShzDomain(currentNode.domain)) {
+        try {
+          const resolvedUrl = await resolveShzTarget(currentNode.domain);
+          if (resolvedUrl !== currentNode.resolvedUrl) {
+            updateNode(id, { resolvedUrl });
+            // updateNode 会替换数组元素，currentNode 引用已陈旧，改用最新节点建连
+            syncTargetNode = nodes.value.find(n => n.id === id)!;
+          }
+        } catch (e: any) {
+          if (!currentNode.resolvedUrl) throw e;
+          console.warn(`[shz Resolver] 节点「${currentNode.name}」解析失败，保留旧隧道地址退回试连:`, e?.message || e);
+        }
+      }
+
+      const client = createClientForNode(syncTargetNode, globalConfig.value, { forceProxy: opts?.forceProxy });
 
       const baseinfo = await client.getBaseInfo();
       console.log(`[Debug] 节点 ${currentNode.name} 获取到的 BaseInfo:`, baseinfo);
@@ -566,6 +589,32 @@ export function useNodes() {
     nodes.value.filter(n => n.status === 'online').length
   );
 
+  /**
+   * 🚩 手动强制 IP 情报探测（国旗 + ISP 定性）——AI 助手 probeIpInfo 白名单动作的底座：
+   * 不走节点同步，直接对节点已知的公网 IPv4 跑完整探测链（gbjs.sld.tw → 备份组 → country.is，
+   * force 绕过缓存），更新 flag/ipType 并持久化。
+   * 探测无结果时保留原值不覆盖（与同步路径的"保底 unknown"区分开，手动指令不毁旧情报）。
+   */
+  const probeNodeIpInfo = async (nodeIdOrName: string): Promise<string> => {
+    const node = nodes.value.find(n => n.name === nodeIdOrName || n.id === nodeIdOrName);
+    if (!node) throw new Error(`找不到节点: ${nodeIdOrName}（可先调用 getNodeList 获取准确名称）`);
+    const ipv4 = node.baseinfo?.ipv4;
+    if (!ipv4) {
+      throw new Error(`节点「${node.name}」没有已知公网 IPv4（baseinfo.ipv4 为空，从未同步成功或已离线丢失情报），无法探测 IP 情报`);
+    }
+    const beforeFlag = node.flag || 'UNKNOWN';
+    const beforeType: IpType = (node.ipType as IpType) || 'unknown';
+    const meta = await fetchIpMeta(ipv4, true);
+    if (!meta) {
+      return `节点「${node.name}」(${ipv4}) 探测链路未返回情报，保留原值（flag=${beforeFlag}, ipType=${beforeType}）`;
+    }
+    const afterFlag = meta.country ? meta.country.toUpperCase() : beforeFlag;
+    const afterType = meta.ipType ?? beforeType;
+    updateNode(node.id, { flag: afterFlag, ipType: afterType });
+    saveToStorage();
+    return `节点「${node.name}」(${ipv4})：${beforeFlag}/${beforeType} → ${afterFlag}/${afterType}`;
+  };
+
   return {
     nodes,
     
@@ -585,6 +634,7 @@ export function useNodes() {
     deleteNode,
     restoreNode,
     syncNodeBaseInfo,
+    probeNodeIpInfo,
     syncAllNodes,
     exportConfig,
     importConfig,

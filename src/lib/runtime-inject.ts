@@ -41,4 +41,17 @@ export const injectCustomScript = (htmlOrJs: string) => {
     // 挂载到 head 触发执行
     document.head.appendChild(newScript).parentNode?.removeChild(newScript);
   });
+
+  // 5. 兼容"纯原生 JS"注入：innerHTML 会把未被 <script> 包裹的裸 JS 当纯文本静默忽略，
+  //    而 setCustomScript 的 API 语义承诺支持原生 JS —— 这里把容器顶层的散落文本提取执行
+  const orphanCode = Array.from(container.childNodes)
+    .filter((n) => n.nodeType === Node.TEXT_NODE)
+    .map((n) => n.textContent || '')
+    .join('\n')
+    .trim();
+  if (orphanCode) {
+    const orphan = document.createElement('script');
+    orphan.textContent = orphanCode;
+    document.head.appendChild(orphan).parentNode?.removeChild(orphan);
+  }
 };

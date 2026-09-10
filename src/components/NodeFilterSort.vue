@@ -16,13 +16,14 @@ const handlePreviewChange = () => {
 </script>
 
 <template>
-  <div class="filter-sort-bar">
+  <div class="filter-sort-bar" data-ai-id="ai-filter-bar">
     <div class="tool-group search-group">
       <span class="label">搜索:</span>
       <input
         v-model="searchQuery"
         type="text"
         class="search-input"
+        data-ai-id="ai-filter-search"
         placeholder="名称 / 域名 / IP..."
       />
     </div>
@@ -30,35 +31,35 @@ const handlePreviewChange = () => {
     <div class="tool-group">
       <span class="label">筛选:</span>
       <div class="segmented-control">
-        <button :class="{ active: filterStatus === 'all' }" @click="filterStatus = 'all'">全部</button>
-        <button :class="{ active: filterStatus === 'online' }" @click="filterStatus = 'online'">在线</button>
-        <button :class="{ active: filterStatus === 'offline' }" @click="filterStatus = 'offline'">离线</button>
+        <button data-ai-id="ai-filter-all" :class="{ active: filterStatus === 'all' }" @click="filterStatus = 'all'">全部</button>
+        <button data-ai-id="ai-filter-online" :class="{ active: filterStatus === 'online' }" @click="filterStatus = 'online'">在线</button>
+        <button data-ai-id="ai-filter-offline" :class="{ active: filterStatus === 'offline' }" @click="filterStatus = 'offline'">离线</button>
       </div>
     </div>
 
     <div class="tool-group">
       <span class="label">视图:</span>
       <div class="segmented-control">
-        <button :class="{ active: viewMode === 'card' }" @click="viewMode = 'card'">🎴 卡片</button>
-        <button :class="{ active: viewMode === 'table' }" @click="viewMode = 'table'">📋 表格</button>
+        <button data-ai-id="ai-view-card" :class="{ active: viewMode === 'card' }" @click="viewMode = 'card'">🎴 卡片</button>
+        <button data-ai-id="ai-view-table" :class="{ active: viewMode === 'table' }" @click="viewMode = 'table'">📋 表格</button>
       </div>
     </div>
 
     <div class="tool-group">
       <span class="label">排序:</span>
-      <select v-model="sortKey" class="select-input">
+      <select v-model="sortKey" class="select-input" data-ai-id="ai-filter-sort">
         <option value="name">节点名称</option>
         <option value="ip">IP 地址</option>
         <option value="createdAt">建立时间</option>
       </select>
-      <button class="order-btn" @click="toggleOrder" :title="sortOrder === 'asc' ? '正序' : '倒序'">
+      <button class="order-btn" data-ai-id="ai-filter-order" @click="toggleOrder" :title="sortOrder === 'asc' ? '正序' : '倒序'">
         {{ sortOrder === 'asc' ? '🔼' : '🔽' }}
       </button>
     </div>
 
     <div class="tool-group order-ip-type">
       <label class="checkbox-label" title="勾选：刷新页面后保留各节点的 IP 归属类型；不勾选：刷新后清空并重新从接口探测">
-        <input type="checkbox" v-model="keepIpInfo" />
+        <input type="checkbox" data-ai-id="ai-filter-keepip" v-model="keepIpInfo" />
         保留IP信息
       </label>
     </div>
@@ -66,6 +67,7 @@ const handlePreviewChange = () => {
     <div class="tool-group">
       <button
         class="sync-btn"
+        data-ai-id="ai-filter-sync-all"
         @click="$emit('sync')"
         :disabled="loading"
         title="全部同步：刷新所有节点的状态信息"
@@ -76,11 +78,11 @@ const handlePreviewChange = () => {
 
     <div class="tool-group settings">
       <label class="checkbox-label">
-        <input type="checkbox" v-model="showPreview" @change="handlePreviewChange" />
+        <input type="checkbox" data-ai-id="ai-filter-preview" v-model="showPreview" @change="handlePreviewChange" />
         显示预览
       </label>
       <label class="checkbox-label" :class="{ disabled: !showPreview }">
-        <input type="checkbox" v-model="isPersistent" :disabled="!showPreview" @change="handlePreviewChange" />
+        <input type="checkbox" data-ai-id="ai-filter-preview-persist" v-model="isPersistent" :disabled="!showPreview" @change="handlePreviewChange" />
         预览常驻
       </label>
     </div>

@@ -4,7 +4,7 @@
 // 触发这里的脚本任务维护、基础信息同步或任务恢复逻辑。
 import { useNodes } from '../composables/useNodes';
 import { probeProxyPoolHealth } from './proxy-health';
-import { AgentClient, createClientForNode } from './agent-client';
+import { AgentClient, createClientForNode, effectiveNodeDomain } from './agent-client';
 import { withRetry } from './retry';
 import { runConfigSync } from './configsync';
 import type { AgentNode } from '../types';
@@ -23,8 +23,9 @@ class TaskDaemon {
   private nodeBackoffs = new Map<string, { failures: number; nextRetryAt: number }>();
 
   // 💡 会话客户端缓存：getBaseInfo 建立的会话在 TTL 内跨轮复用，
-  //    例行维护不再每轮重复握手；请求失败时丢弃缓存、重新握手重试
-  private clientCache = new Map<string, { client: AgentClient; cachedAt: number }>();
+  //    例行维护不再每轮重复握手；请求失败时丢弃缓存、重新握手重试。
+  //    记录创建时的实际连接域名：shz 节点隧道地址轮换后按域名快照失效
+  private clientCache = new Map<string, { client: AgentClient; cachedAt: number; domain: string }>();
 
   // 💡 单飞锁：setInterval 不等待上一轮完成，锁防止请求跨轮堆积、占满浏览器连接池
   private taskMaintenanceRunning = false;
@@ -129,11 +130,16 @@ class TaskDaemon {
   private async getClient(node: AgentNode, globalConfig?: MinimalGlobalConfig): Promise<AgentClient> {
     const cached = this.clientCache.get(node.id);
     if (cached && Date.now() - cached.cachedAt < this.CLIENT_TTL_MS) {
-      return cached.client;
+      // 🔄 shz 节点隧道地址轮换（resolvedUrl 变化）后旧缓存客户端指向失效地址，按域名快照丢弃重建
+      if (cached.domain === effectiveNodeDomain(node)) {
+        return cached.client;
+      }
+      this.clientCache.delete(node.id);
     }
+    const domain = effectiveNodeDomain(node);
     const client = createClientForNode(node, globalConfig, { timeout: 15000 });
     await client.getBaseInfo();
-    this.clientCache.set(node.id, { client, cachedAt: Date.now() });
+    this.clientCache.set(node.id, { client, cachedAt: Date.now(), domain });
     return client;
   }
 

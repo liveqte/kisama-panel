@@ -35,7 +35,7 @@ const handleConfirmDelete = () => {
 </script>
 
 <template>
-  <div class="node-list">
+  <div class="node-list" data-ai-id="ai-node-list">
     <DialogModal
       v-model="showDeleteConfirm"
       title="移入回收站"

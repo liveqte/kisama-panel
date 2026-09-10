@@ -1,10 +1,13 @@
 <!-- src/components/RecycleBin.vue -->
 <template>
-  <!-- 悬挂在屏幕右缘的展开按钮：回收站为空时隐藏入口 -->
-  <button v-if="recycledNodes.length" class="rb-fab" title="回收站（冻结的节点）" @click="open">
-    <span class="rb-fab-icon">🗄️</span>
-    <span class="rb-fab-badge">{{ recycledNodes.length }}</span>
-  </button>
+  <!-- 悬浮层容器：pointer-events:none 不阻挡主页交互，与 AI 助手同为独立悬浮组件 -->
+  <div class="rb-layer">
+    <!-- 悬挂在屏幕右缘的展开按钮：回收站为空时隐藏入口 -->
+    <button v-if="recycledNodes.length" class="rb-fab" data-ai-id="ai-recycle-fab" title="回收站（冻结的节点）" @click="open">
+      <span class="rb-fab-icon">🗄️</span>
+      <span class="rb-fab-badge">{{ recycledNodes.length }}</span>
+    </button>
+  </div>
 
   <Teleport to="body">
     <Transition name="rb-fade">
@@ -19,10 +22,11 @@
             <button
               v-if="recycledNodes.length"
               class="btn icon"
+              data-ai-id="ai-recycle-clear"
               title="清空回收站"
               @click="showEmptyConfirm = true"
             >🗑️</button>
-            <button class="btn icon" title="关闭" @click="close">×</button>
+            <button class="btn icon" data-ai-id="ai-recycle-close" title="关闭" @click="close">×</button>
           </div>
         </div>
 
@@ -34,7 +38,8 @@
           <div v-if="!recycledNodes.length" class="rb-empty">回收站是空的</div>
 
           <ul v-else class="rb-list">
-            <li v-for="node in recycledNodes" :key="node.id" class="rb-item">
+            <li v-for="(node, i) in recycledNodes" :key="node.id" class="rb-item"
+                :data-ai-item="String(i)" :data-ai-label="node.name">
               <span class="rb-item-icon">🧊</span>
               <span class="rb-item-main">
                 <span class="rb-item-name">{{ node.name }}</span>
@@ -42,8 +47,8 @@
                 <span class="rb-item-time">{{ formatTime(node.deletedAt) }} 冻结</span>
               </span>
               <span class="rb-item-actions">
-                <button class="btn secondary rb-restore" title="恢复到节点列表" @click="handleRestore(node)">♻️ 恢复</button>
-                <button class="rb-item-delete" title="彻底删除" @click="confirmPurge(node)">🗑</button>
+                <button class="btn secondary rb-restore" data-ai-id="ai-recycle-restore" title="恢复到节点列表" @click="handleRestore(node)">♻️ 恢复</button>
+                <button class="rb-item-delete" data-ai-id="ai-recycle-purge" title="彻底删除" @click="confirmPurge(node)">🗑</button>
               </span>
             </li>
           </ul>
@@ -141,12 +146,18 @@ const formatTime = (time: number) => {
 </script>
 
 <style scoped>
-.rb-fab {
+.rb-layer {
   position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: var(--z-fab);
+}
+
+.rb-fab {
+  position: absolute;
   right: 0;
   top: 50%;
   transform: translateY(-50%);
-  z-index: var(--z-fab);
   display: flex;
   align-items: center;
   gap: 4px;
@@ -159,6 +170,7 @@ const formatTime = (time: number) => {
   cursor: pointer;
   box-shadow: var(--shadow-lg);
   line-height: 1;
+  pointer-events: auto;
 }
 
 .rb-fab:hover {

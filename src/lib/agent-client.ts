@@ -376,12 +376,19 @@ export interface AgentClientOptions {
   forceLegacy?: boolean;
   /** 协议探测落定回调（401 降级探测成功后触发一次），调用方可持久化结果 */
   onProtocolResolved?: (scheme: AgentProtoScheme) => void;
+  /**
+   * 🔧 指定中转站点（如 AI 助手"用第二个中转刷新该节点"场景）：
+   * 跳过随机调度直接使用该中转；仍受 PHP 反代节点直连与"自中转剔除"约束
+   */
+  forceProxy?: string;
 }
 
 export class AgentClient {
   private readonly baseURL: string;
   /** PHP 反代节点标记：域名形如 https://front.host/#target.host/k.php（带 #），已完成一次反代，不再接受第二层中转 */
   private readonly isPhpProxyNode: boolean;
+  /** 🔧 指定中转站点前缀（可选，绕过随机调度） */
+  private readonly forceProxy?: string;
   private ecdsaSkPem?: string;
   private eciesSkPem?: string;
   private readonly defaultHeaders: Record<string, string>;
@@ -431,6 +438,7 @@ export class AgentClient {
     }
     this.baseURL = base;
     this.isPhpProxyNode = options.domain.includes("#");
+    this.forceProxy = options.forceProxy?.trim() || undefined;
     this.eciesSkPem = options.eciesPrivateKey;
     this.ecdsaSkPem = options.ecdsaPrivateKey;
     this.timeout = options.timeout ?? 10_000;
@@ -452,6 +460,10 @@ export class AgentClient {
   private pickProxyTunnel(url: string): string | null {
     // 🔥 PHP 反代节点（域名带 #，请求已通过 x-target-host 完成一次反代）不再接受第二次中转，强制直连
     if (this.isPhpProxyNode) return null;
+    // 🔧 指定中转模式：跳过随机调度直接使用指定中转，但仍做"自中转"剔除校验（目标不能中转自己）
+    if (this.forceProxy) {
+      return normalizeProxyHost(this.forceProxy) === normalizeProxyHost(url) ? null : this.forceProxy;
+    }
     return pickProxyTunnelFor(url);
   }
 
@@ -859,19 +871,28 @@ export class AgentClient {
 // ==================== 节点客户端工厂 ====================
 
 /**
+ * 节点实际连接域名：resolvedUrl（shz.al 动态解析出的隧道地址）非空时优先，
+ * 否则回落 domain。domain 字段语义不变（用户配置的展示域名）。
+ */
+export function effectiveNodeDomain(node: Pick<AgentNode, 'domain' | 'resolvedUrl'>): string {
+  return node.resolvedUrl?.trim() || node.domain;
+}
+
+/**
  * 节点客户端工厂：收敛「节点级密钥优先、全局配置兜底 + new AgentClient」的重复样板
  * （原先在 useNodes / task-daemon / App / FileManager / Terminal / Terminal2 / UpdateModal / AiPrompt 八处各写一份）
  */
 export function createClientForNode(
-  node: Pick<AgentNode, 'domain' | 'ecdsaPrivateKey' | 'eciesPrivateKey'>,
+  node: Pick<AgentNode, 'domain' | 'resolvedUrl' | 'ecdsaPrivateKey' | 'eciesPrivateKey'>,
   globalConfig?: { ecdsaPrivateKey?: string; eciesPrivateKey?: string },
-  opts: { timeout?: number; Encryption?: boolean } = {}
+  opts: { timeout?: number; Encryption?: boolean; forceProxy?: string } = {}
 ): AgentClient {
   return new AgentClient({
-    domain: node.domain,
+    domain: effectiveNodeDomain(node),
     eciesPrivateKey: node.eciesPrivateKey || globalConfig?.eciesPrivateKey || '',
     ecdsaPrivateKey: node.ecdsaPrivateKey || globalConfig?.ecdsaPrivateKey || '',
     timeout: opts.timeout ?? 15_000,
     Encryption: opts.Encryption ?? true,
+    forceProxy: opts.forceProxy,
   });
 }

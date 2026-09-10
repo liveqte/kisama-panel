@@ -12,6 +12,8 @@ const props = withDefaults(defineProps<{
   showFooter?: boolean
   /** 危险操作样式：确认按钮呈红色 */
   danger?: boolean
+  /** 全屏模式：内容铺满整个视口（配合 header-actions 插槽放切换按钮） */
+  fullscreen?: boolean
 }>(), {
   variant: 'modal',
   showFooter: true,
@@ -37,18 +39,25 @@ function confirm() {
   <Teleport to="body">
     <Transition name="fade">
       <div v-if="modelValue" class="dialog-overlay" :class="[variant, width]" @click.self="close">
-        <div class="dialog-content" :class="[variant, width]">
+        <div class="dialog-content" :class="[variant, width, { fullscreen }]">
           <div class="dialog-header">
             <h3 v-if="title">{{ title }}</h3>
-            <button class="close-btn" @click="close">✕</button>
+            <div class="header-actions">
+              <slot name="header-actions" />
+              <button class="close-btn" data-ai-id="ai-dialog-close" @click="close" title="关闭">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                  <path d="M3 3L13 13M13 3L3 13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+                </svg>
+              </button>
+            </div>
           </div>
           <div class="dialog-body">
             <slot />
           </div>
           <div v-if="showFooter" class="dialog-footer">
             <slot name="actions">
-              <button class="btn secondary" @click="close">{{ cancelText || '取消' }}</button>
-              <button class="btn primary" :class="{ danger }" @click="confirm">{{ confirmText || '确定' }}</button>
+              <button class="btn secondary" data-ai-id="ai-dialog-cancel" @click="close">{{ cancelText || '取消' }}</button>
+              <button class="btn primary" data-ai-id="ai-dialog-confirm" :class="{ danger }" @click="confirm">{{ confirmText || '确定' }}</button>
             </slot>
           </div>
         </div>
@@ -98,6 +107,14 @@ function confirm() {
   height: 85vh;
   max-height: 85vh;
 }
+/* 全屏形态：铺满视口（需后置覆盖 large 档的宽高限制） */
+.dialog-content.fullscreen {
+  width: 100vw;
+  max-width: 100vw;
+  height: 100vh;
+  max-height: 100vh;
+  border-radius: 0;
+}
 /* 右侧抽屉形态：全高贴边滑入，宽度自适应内容 */
 .dialog-content.drawer {
   min-width: 360px;
@@ -120,6 +137,12 @@ function confirm() {
   align-items: center;
   margin-bottom: 16px;
 }
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
 .dialog-header h3 {
   font-size: 1.2rem;
   font-weight: 600;
@@ -128,10 +151,20 @@ function confirm() {
 .close-btn {
   background: none;
   border: none;
-  font-size: 1.5rem;
   cursor: pointer;
   color: var(--muted);
-  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+.close-btn:hover {
+  background: var(--surface-3);
+  color: var(--text);
 }
 .dialog-body {
   flex: 1;

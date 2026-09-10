@@ -1,12 +1,15 @@
 {
   "name": "kisama panel",
   "private": true,
-  "version": "0.5.3",
+  "version": "0.5.6",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc -b && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "gen:anchors": "node scripts/gen-anchor-map.mjs",
+    "predev": "npm run gen:anchors",
+    "prebuild": "npm run gen:anchors"
   },
   "dependencies": {
     "@noble/ciphers": "^1.3.0",

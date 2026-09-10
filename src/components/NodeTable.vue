@@ -76,10 +76,11 @@ const getShortStatus = (status?: string): string => {
         </tr>
       </thead>
       <tbody>
-        <tr 
-          v-for="node in nodes" 
+        <tr
+          v-for="node in nodes"
           :key="node.id"
           class="node-table-row"
+          :data-ai-node="node.name"
           @mouseenter="handleMouseEnter(node)"
           @mouseleave="handleMouseLeave"
         >
@@ -108,7 +109,7 @@ const getShortStatus = (status?: string): string => {
             </div>
           </td>
           <td class="truncate-cell">
-            <span class="domain-badge" :title="node.domain">{{ node.domain }}</span>
+            <span class="domain-badge" :title="node.resolvedUrl ? `${node.domain} → ${node.resolvedUrl}` : node.domain">{{ node.domain }}</span>
           </td>
           <td class="truncate-cell">
             <span v-if="node.baseinfo" :title="node.baseinfo.os" class="os-info">
@@ -132,54 +133,59 @@ const getShortStatus = (status?: string): string => {
           
           <td>
             <div class="btn-group">
-              <button class="feature-btn" title="终端" @click="$emit('terminal', node.id)">🖥️</button>
-              
+              <button class="feature-btn" data-ai-id="ai-nodetable-terminal" title="终端" @click="$emit('terminal', node.id)">🖥️</button>
+
               <!-- 💡 ✨【核心修改 1】：全功能终端按钮，若是 PHP 节点则硬性隐藏 -->
-              <button 
-                v-if="!isPhpNode(node)" 
-                class="feature-btn" 
-                title="全功能终端" 
+              <button
+                v-if="!isPhpNode(node)"
+                class="feature-btn"
+                data-ai-id="ai-nodetable-full-terminal"
+                title="全功能终端"
                 @click="$emit('full-terminal', node.id)"
               >
                 ✨
               </button>
-              
-              <button class="feature-btn" title="文件管理" @click="$emit('files', node.id)">📁</button>
-              
+
+              <button class="feature-btn" data-ai-id="ai-nodetable-files" title="文件管理" @click="$emit('files', node.id)">📁</button>
+
               <!-- 💡 ✨【核心修改 2】：计划任务管理按钮，若是 PHP 节点则硬性隐藏 -->
-              <button 
-                v-if="!isPhpNode(node)" 
-                class="feature-btn" 
-                title="任务" 
+              <button
+                v-if="!isPhpNode(node)"
+                class="feature-btn"
+                data-ai-id="ai-nodetable-tasks"
+                title="任务"
                 @click="$emit('tasks', node.id)"
               >
                 📋
               </button>
-              
+
               <!-- 💡 ✨【核心新增】：AI 自动化授权按钮，仅当代理版本 >= 0.4.3 时显示 -->
-              <button 
-                v-if="hasAiAutomation(node)" 
-                class="feature-btn ai-prompt-btn" 
-                title="AI 自动化" 
+              <button
+                v-if="hasAiAutomation(node)"
+                class="feature-btn ai-prompt-btn"
+                data-ai-id="ai-nodetable-ai"
+                title="AI 自动化"
                 @click="$emit('ai-prompt', node.id)"
               >
                 🤖
               </button>
-              
+
               <!-- 💡 🌐【核心新增】：内网映射（Argo 临时隧道）按钮，仅当版本 >= 0.4.5 且非 GO 版本时显示 -->
-              <button 
-                v-if="hasArgoTunnel(node)" 
-                class="feature-btn argo-tunnel-btn" 
-                title="内网映射" 
+              <button
+                v-if="hasArgoTunnel(node)"
+                class="feature-btn argo-tunnel-btn"
+                data-ai-id="ai-nodetable-argo"
+                title="内网映射"
                 @click="$emit('argo-tunnel', node.id)"
               >
                 🌐
               </button>
-              
-              <button 
-                class="feature-btn" 
+
+              <button
+                class="feature-btn"
+                data-ai-id="ai-nodetable-update"
                 :disabled="updatingNodeIds?.has(node.id)"
-                @click.stop="$emit('update-agent', node.id)" 
+                @click.stop="$emit('update-agent', node.id)"
                 title="在线全自动热更新代理端 (Agent)"
               >
                 {{ updatingNodeIds?.has(node.id) ? '⏳' : '⬆️' }}
@@ -188,9 +194,9 @@ const getShortStatus = (status?: string): string => {
           </td>
           <td class="text-center">
             <div class="btn-group justify-center">
-              <button class="action-btn" @click="$emit('refresh', node.id)" :disabled="node.status === 'syncing'" title="刷新">🔄</button>
-              <button class="action-btn" @click="$emit('edit', node.id)" title="编辑">✏️</button>
-              <button class="action-btn danger" @click="$emit('delete', node.id)" title="删除">🗑️</button>
+              <button class="action-btn" data-ai-id="ai-nodetable-refresh" @click="$emit('refresh', node.id)" :disabled="node.status === 'syncing'" title="刷新">🔄</button>
+              <button class="action-btn" data-ai-id="ai-nodetable-edit" @click="$emit('edit', node.id)" title="编辑">✏️</button>
+              <button class="action-btn danger" data-ai-id="ai-nodetable-delete" @click="$emit('delete', node.id)" title="删除">🗑️</button>
             </div>
           </td>
         </tr>

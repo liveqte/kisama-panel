@@ -7,6 +7,12 @@ export interface AgentNode {
   id: string;
   name: string;
   domain: string;
+  /**
+   * 动态域名解析结果（shz.al 节点）：从 shz.al 页面解析出的 trycloudflare 隧道地址。
+   * 连接时优先于 domain 使用；domain 语义不变（保存 shz.al 源域名，仅作展示）。
+   * 易变缓存字段，刻意不纳入 nodeStableSignature。
+   */
+  resolvedUrl?: string;
   eciesPrivateKey?: string;
   ecdsaPrivateKey?: string; 
   baseinfo?: BaseInfo | null;

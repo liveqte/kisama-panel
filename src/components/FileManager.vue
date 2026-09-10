@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, shallowRef, computed, watch, type Ref } from 'vue'
-import { AgentClient, createClientForNode } from '../lib/agent-client'
+import { AgentClient, createClientForNode, effectiveNodeDomain } from '../lib/agent-client'
 import { getUploadChunkSize, uploadFileInChunks } from '../lib/upload-chunk'
 import { useDirPicker, getParentPath } from '../composables/useDirPicker'
 import { isVersionAtLeast } from '../lib/version'
@@ -131,9 +131,11 @@ const showNewFolderDialog = ref(false)
 const showRenameDialog = ref(false)
 const showPermissionDialog = ref(false)
 const showFileContentDialog = ref(false)
-const showNewFileEditor = ref(false) 
-const newFileNameEditor = ref('')    
-const newFileContentEditor = ref('') 
+const showNewFileEditor = ref(false)
+const newFileNameEditor = ref('')
+const newFileContentEditor = ref('')
+// 新建文件 / 文件内容编辑两个弹窗共用同一套编辑器视觉，全屏状态共用（打开时重置）
+const editorFullscreen = ref(false)
 
 const newFolderName = ref('')
 const renameTarget = ref<any>(null)
@@ -142,6 +144,25 @@ const permissionTarget = ref<any>(null)
 const permissionMode = ref('')
 const fileContent = ref('')
 const fileContentPath = ref('')
+
+function contentStats(s: string) {
+  return { lines: s.length === 0 ? 0 : s.split('\n').length, chars: s.length }
+}
+const newFileStats = computed(() => contentStats(newFileContentEditor.value))
+const previewStats = computed(() => contentStats(isPreviewEditable.value ? editableContent.value : fileContent.value))
+
+// 代码编辑器式行号栏：按行数生成 1..N 文本，滚动时与编辑区同步（编辑区已关闭软换行保证逐行对齐）
+const newFileGutter = ref<HTMLElement | null>(null)
+const previewGutter = ref<HTMLElement | null>(null)
+
+function gutterText(lines: number): string {
+  const nums: number[] = []
+  for (let i = 1; i <= lines; i++) nums.push(i)
+  return nums.join('\n')
+}
+function onEditorScroll(e: Event, gutter: HTMLElement | null) {
+  if (gutter) gutter.scrollTop = (e.target as HTMLElement).scrollTop
+}
 
 const isDirectory = (file: any) => file.type === 'dir' || file.type === 'directory'
 
@@ -365,7 +386,7 @@ async function confirmDelete() {
   const count = paths.length
   pendingDeletePaths.value = []
   try {
-    const usePostDelete = agentVersion.value?.includes('php-froxlor') ?? false
+    const usePostDelete = agentVersion.value?.toLowerCase().includes('php') ?? false
     if (usePostDelete) {
       await client.value!.deleteFilesPost(paths)
     } else {
@@ -390,6 +411,7 @@ function openRenameDialog(file: any) {
 function openNewFileEditor() {
   newFileNameEditor.value = ''
   newFileContentEditor.value = ''
+  editorFullscreen.value = false
   showNewFileEditor.value = true
 }
 
@@ -469,7 +491,13 @@ async function handleUpload(e: Event) {
       showToast(useRaw ? `大文件自动建立裸字节切片(共 ${totalChunksCount.value} 块)...` : `文件较大，正在分块编码上传 (共 ${totalChunksCount.value} 块)...`, 'info', 3000)
     }
 
-    await uploadFileInChunks(client.value!, currentPath.value, file, useRaw, (p) => {
+    // 💡 引擎入参是「完整文件路径」而非目录：目录须与文件名拼装后传入，
+    //    引擎内部 parsePathAndFilename 会拆分出 X-File-Path / X-File-Name。
+    //    直接传目录会导致 filename 拆成空串或目录名，agent 端 400 拒绝（史上回归点）
+    const dir = currentPath.value === '.' ? './' : currentPath.value
+    const targetFullPath = dir === './' ? `${dir}${file.name}` : `${dir.replace(/\/$/, '')}/${file.name}`
+
+    await uploadFileInChunks(client.value!, targetFullPath, file, useRaw, (p) => {
       currentChunk.value = p.currentChunk
       uploadProgress.value = p.progress
       if (p.chunkBytes && p.chunkMs) {
@@ -504,7 +532,8 @@ async function viewFileContent(file: any) {
     const res = await client.value!.catFile(file.path)
     fileContent.value = res.content
     fileContentPath.value = file.path
-    editableContent.value = res.content   
+    editableContent.value = res.content
+    editorFullscreen.value = false
     showFileContentDialog.value = true
   } catch (err: any) {
     showToast(`读取失败: ${err.message}`, 'error')
@@ -688,7 +717,8 @@ function close() {
 
 watch(() => props.visible, async (val) => {
   if (val) {
-    const currentDomain = props.node.domain
+    // 缓存 key 用实际连接域名：shz 节点隧道地址轮换后重开窗口也能感知并重置状态
+    const currentDomain = effectiveNodeDomain(props.node)
     if (lastNodeDomain.value !== currentDomain) {
       files.value = []
       currentPath.value = './'
@@ -719,24 +749,24 @@ function doDestConfirm() {
   <Teleport to="body">
     <Transition name="modal">
       <div v-if="visible" class="filemanager-overlay" @click.self="close">
-        <div class="filemanager-modal">
+        <div class="filemanager-modal" data-ai-id="ai-fm-modal">
           <div class="fm-header">
             <div class="fm-title">
               <span class="icon">📁</span>
               <span>{{ node.name }} - 文件管理</span>
             </div>
-            <button class="close-btn" @click="close">✕</button>
+            <button class="close-btn" data-ai-id="ai-fm-close" @click="close">✕</button>
           </div>
 
           <div class="fm-toolbar">
-            <button @click="goBack" :disabled="currentPath === './' || currentPath === '.'" title="返回上级">⬅️</button>
-            <button @click="refresh" title="刷新">🔄</button>
-            <button @click="showNewFolderDialog = true" title="新建文件夹">📂+</button>
-            <button @click="openNewFileEditor" title="新建文件">📄+</button>
-            <button @click="triggerUpload" title="上传文件">⬆️</button>
-            <button @click="deleteSelected" :disabled="selectedFiles.size === 0" title="删除">🗑️</button>
-            <button @click="openCopyDialog" :disabled="selectedFiles.size === 0" title="复制到...">📋</button>
-            <button @click="openCutDialog" :disabled="selectedFiles.size === 0" title="剪切到...">✂️</button>
+            <button data-ai-id="ai-fm-back" @click="goBack" :disabled="currentPath === './' || currentPath === '.'" title="返回上级">⬅️</button>
+            <button data-ai-id="ai-fm-refresh" @click="refresh" title="刷新">🔄</button>
+            <button data-ai-id="ai-fm-newdir" @click="showNewFolderDialog = true" title="新建文件夹">📂+</button>
+            <button data-ai-id="ai-fm-newfile" @click="openNewFileEditor" title="新建文件">📄+</button>
+            <button data-ai-id="ai-fm-upload" @click="triggerUpload" title="上传文件">⬆️</button>
+            <button data-ai-id="ai-fm-delete" @click="deleteSelected" :disabled="selectedFiles.size === 0" title="删除">🗑️</button>
+            <button data-ai-id="ai-fm-copy" @click="openCopyDialog" :disabled="selectedFiles.size === 0" title="复制到...">📋</button>
+            <button data-ai-id="ai-fm-cut" @click="openCutDialog" :disabled="selectedFiles.size === 0" title="剪切到...">✂️</button>
             <span class="spacer"></span>
             <div class="breadcrumb">
               <template v-for="(part, idx) in pathHistory" :key="idx">
@@ -766,7 +796,9 @@ function doDestConfirm() {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="file in sortedFiles" :key="file.path" :class="{ selected: isSelected(file) }" @click="toggleSelect(file)" @dblclick="isDirectory(file) ? enterDirectory(file.path) : openPreview(file)">
+                <tr v-for="(file, i) in sortedFiles" :key="file.path" :class="{ selected: isSelected(file) }"
+                    :data-ai-item="String(i)" :data-ai-label="file.name"
+                    @click="toggleSelect(file)" @dblclick="isDirectory(file) ? enterDirectory(file.path) : openPreview(file)">
                   <td><input type="checkbox" :checked="isSelected(file)" @click.stop="toggleSelect(file)"></td>
                   <td class="file-name-cell" :title="file.name">
                     <span :class="['file-icon', isDirectory(file) ? 'dir' : 'file']">
@@ -777,12 +809,12 @@ function doDestConfirm() {
                   <td>{{ isDirectory(file) ? '-' : formatBytes(file.size) }}</td>
                   <td>{{ file.mode }}</td>
                   <td>
-                    <button class="action-btn" @click.stop="openRenameDialog(file)">✏️</button>
-                    <button class="action-btn" @click.stop="downloadFile(file)" v-if="!isDirectory(file)">⬇️</button>
-                    <button class="action-btn" @click.stop="openPreview(file)" v-if="!isDirectory(file)">👁️</button>
-                    <button class="action-btn" @click.stop="openPermissionDialog(file)">🔒</button>
-                    <button class="action-btn" @click.stop="openCutDialogForSingle(file)">✂️</button>
-                    <button class="action-btn delete-btn" @click.stop="deleteSingle(file)" title="删除">🗑️</button>
+                    <button class="action-btn" data-ai-id="ai-fm-rename" @click.stop="openRenameDialog(file)">✏️</button>
+                    <button class="action-btn" data-ai-id="ai-fm-download" @click.stop="downloadFile(file)" v-if="!isDirectory(file)">⬇️</button>
+                    <button class="action-btn" data-ai-id="ai-fm-preview" @click.stop="openPreview(file)" v-if="!isDirectory(file)">👁️</button>
+                    <button class="action-btn" data-ai-id="ai-fm-permission" @click.stop="openPermissionDialog(file)">🔒</button>
+                    <button class="action-btn" data-ai-id="ai-fm-cut-single" @click.stop="openCutDialogForSingle(file)">✂️</button>
+                    <button class="action-btn delete-btn" data-ai-id="ai-fm-delete-single" @click.stop="deleteSingle(file)" title="删除">🗑️</button>
                   </td>
                 </tr>
                 <tr v-if="files.length === 0 && !loading">
@@ -814,29 +846,42 @@ function doDestConfirm() {
       </div>
     </Transition>
 
-    <DialogModal v-model="showNewFileEditor" title="新建文件" width="large">
-      <div class="preview-dialog-body">
-        <div class="file-info" style="display: flex; align-items: center; gap: 15px; background: var(--surface-2); color: var(--text-soft);">
+    <DialogModal v-model="showNewFileEditor" title="新建文件" width="large" :fullscreen="editorFullscreen">
+      <template #header-actions>
+        <button class="fullscreen-btn" @click="editorFullscreen = !editorFullscreen" :title="editorFullscreen ? '退出全屏' : '全屏'">
+          <svg v-if="!editorFullscreen" width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <path d="M3 7V3H7M13 7V3H9M3 9V13H7M13 9V13H9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <svg v-else width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <path d="M9 3H13V7M3 3H7V7M3 13H7V9M13 13H9V9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </template>
+      <div class="preview-dialog-body" :class="{ fullscreen: editorFullscreen }">
+        <div class="file-info" style="display: flex; align-items: center; gap: 15px; background: var(--surface-2); color: var(--text-soft); margin-bottom: 0;">
           <span style="font-weight: bold; white-space: nowrap;">📄 文件名:</span>
           <input v-model="newFileNameEditor" placeholder="例如: script.py 或 readme.md" style="flex: 1; height: 40px; font-size: 1rem; margin: 0; padding: 0 12px; border: 1px solid var(--border-strong); background: var(--btn-bg); color: var(--text);" />
         </div>
-        <div class="editable-badge">✍️ 正在当前目录创建新文件</div>
         <div class="preview-content">
-          <textarea v-model="newFileContentEditor" class="editable-textarea" placeholder="在此输入文件内容..." spellcheck="false"></textarea>
+          <div class="code-editor">
+            <div v-if="newFileStats.lines > 0" ref="newFileGutter" class="line-gutter">{{ gutterText(newFileStats.lines) }}</div>
+            <textarea v-model="newFileContentEditor" class="editable-textarea" placeholder="在此输入文件内容..." spellcheck="false" wrap="off" @scroll="onEditorScroll($event, newFileGutter)"></textarea>
+          </div>
         </div>
       </div>
       <template #actions>
-        <button class="btn secondary" @click="showNewFileEditor = false">取消</button>
-        <button class="btn primary" @click="saveNewFile">创建并保存</button>
+        <span class="editor-stats">{{ newFileStats.lines }} 行 · {{ newFileStats.chars }} 字符</span>
+        <button class="btn secondary" data-ai-id="ai-fm-newfile-cancel" @click="showNewFileEditor = false">取消</button>
+        <button class="btn primary" data-ai-id="ai-fm-newfile-save" @click="saveNewFile">创建并保存</button>
       </template>
     </DialogModal>
     
     <DialogModal v-model="showNewFolderDialog" title="新建文件夹" @confirm="createNewFolder">
-      <div class="rename-dialog-body"><input v-model="newFolderName" placeholder="请输入文件夹名称" autofocus @keyup.enter="createNewFolder" /></div>
+      <div class="rename-dialog-body"><input v-model="newFolderName" data-ai-id="ai-fm-newfolder-name" placeholder="请输入文件夹名称" autofocus @keyup.enter="createNewFolder" /></div>
     </DialogModal>
     
     <DialogModal v-model="showRenameDialog" title="重命名" @confirm="doRename">
-      <div class="rename-dialog-body"><input v-model="newName" placeholder="请输入新名称" autofocus /></div>
+      <div class="rename-dialog-body"><input v-model="newName" data-ai-id="ai-fm-rename-name" placeholder="请输入新名称" autofocus /></div>
     </DialogModal>
 
     <DialogModal v-model="showPermissionDialog" title="设置权限" @confirm="doSetPermission">
@@ -844,7 +889,7 @@ function doDestConfirm() {
         <div class="file-info"><span>当前项目：</span><code>{{ permissionTarget?.path }}</code></div>
         <div class="input-group">
           <label>八进制权限（Octal）</label>
-          <input v-model="permissionMode" :placeholder="isQueryingAuth ? '正在同步云端权限...' : '例如：755 或 644'" :disabled="isQueryingAuth" autofocus />
+          <input v-model="permissionMode" data-ai-id="ai-fm-permission-mode" :placeholder="isQueryingAuth ? '正在同步云端权限...' : '例如：755 或 644'" :disabled="isQueryingAuth" autofocus />
         </div>
         <div v-if="!isQueryingAuth" class="status-tags">
           <div :class="['tag', authDetails.readable ? 'ok' : 'no']">{{ authDetails.readable ? '✔ 可读' : '✘ 不可读' }}</div>
@@ -854,19 +899,39 @@ function doDestConfirm() {
       </div>
     </DialogModal>
 
-    <DialogModal v-model="showFileContentDialog" :title="previewTitle" width="large">
-      <div class="preview-dialog-body">
+    <DialogModal v-model="showFileContentDialog" :title="previewTitle" width="large" :fullscreen="editorFullscreen">
+      <template #header-actions>
+        <button class="fullscreen-btn" @click="editorFullscreen = !editorFullscreen" :title="editorFullscreen ? '退出全屏' : '全屏'">
+          <svg v-if="!editorFullscreen" width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <path d="M3 7V3H7M13 7V3H9M3 9V13H7M13 9V13H9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <svg v-else width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <path d="M9 3H13V7M3 3H7V7M3 13H7V9M13 13H9V9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </template>
+      <div class="preview-dialog-body" :class="{ fullscreen: editorFullscreen }">
         <div class="preview-content">
-          <textarea v-if="isPreviewEditable" v-model="editableContent" class="editable-textarea" spellcheck="false"></textarea>
-          <pre v-else>{{ fileContent }}</pre>
+          <div class="code-editor">
+            <template v-if="isPreviewEditable">
+              <div v-if="previewStats.lines > 0" ref="previewGutter" class="line-gutter">{{ gutterText(previewStats.lines) }}</div>
+              <textarea v-model="editableContent" class="editable-textarea" spellcheck="false" wrap="off" @scroll="onEditorScroll($event, previewGutter)"></textarea>
+            </template>
+            <template v-else>
+              <div v-if="previewStats.lines > 0" ref="previewGutter" class="line-gutter">{{ gutterText(previewStats.lines) }}</div>
+              <pre @scroll="onEditorScroll($event, previewGutter)">{{ fileContent }}</pre>
+            </template>
+          </div>
         </div>
       </div>
       <template #actions v-if="isPreviewEditable">
-        <button class="btn secondary" @click="cancelPreviewEdit">取消</button>
-        <button class="btn primary" @click="saveAndClosePreview">保存并关闭</button>
+        <span class="editor-stats">{{ previewStats.lines }} 行 · {{ previewStats.chars }} 字符</span>
+        <button class="btn secondary" data-ai-id="ai-fm-editor-cancel" @click="cancelPreviewEdit">取消</button>
+        <button class="btn primary" data-ai-id="ai-fm-editor-save" @click="saveAndClosePreview">保存并关闭</button>
       </template>
       <template #actions v-else>
-        <button class="btn primary" @click="showFileContentDialog = false">关闭</button>
+        <span class="editor-stats">{{ previewStats.lines }} 行 · {{ previewStats.chars }} 字符</span>
+        <button class="btn primary" data-ai-id="ai-fm-editor-close" @click="showFileContentDialog = false">关闭</button>
       </template>
     </DialogModal>
     
@@ -929,14 +994,19 @@ function doDestConfirm() {
 .tag { flex: 1; text-align: center; font-size: 1.05rem; font-weight: 700; padding: 16px 0; border-radius: 12px; border: 2px solid transparent; display: flex; align-items: center; justify-content: center; gap: 8px; transition: all 0.25s ease; }
 .tag.ok { background-color: var(--chip-online-bg); color: var(--chip-online-text); border-color: var(--chip-online-border); }
 .tag.no { background-color: var(--chip-offline-bg); color: var(--chip-offline-text); border-color: var(--chip-offline-border); }
-.preview-dialog-body { height: 100%; box-sizing: border-box; padding: 8px 0 20px; display: flex; flex-direction: column; gap: 16px; min-width: 1050px; }
-.editable-badge { background: var(--chip-online-bg); color: var(--chip-online-text); font-size: 0.95rem; font-weight: 700; padding: 6px 14px; border-radius: 9999px; display: inline-flex; align-items: center; gap: 6px; width: fit-content; border: 1px solid var(--chip-online-border); }
-.preview-content { flex: 1; min-height: 0; display: flex; flex-direction: column; background: #0f172a; border-radius: 12px; border: 2px solid #1e2937; padding: 4px; overflow: hidden; box-shadow: inset 0 4px 12px rgba(0, 0, 0, 0.3); }
-.preview-content pre { flex: 1; min-height: 0; margin: 0; padding: 20px; background: transparent; color: #e2e8f0; font-family: 'Monaco', 'Menlo', 'Ubuntu Mono', monospace; font-size: 1.05rem; line-height: 1.65; white-space: pre-wrap; word-break: break-all; overflow-y: auto; }
-.editable-textarea { flex: 1; min-height: 0; width: 100%; padding: 20px; background: transparent; color: #e2e8f0; font-family: 'Monaco', 'Menlo', 'Ubuntu Mono', monospace; font-size: 1.05rem; line-height: 1.65; border: none; border-radius: 8px; outline: none; resize: none; overflow-y: auto; box-shadow: none; }
+.preview-dialog-body { height: 100%; box-sizing: border-box; padding: 4px 0 12px; display: flex; flex-direction: column; gap: 10px; min-width: 1050px; }
+.preview-dialog-body.fullscreen { min-width: 0; }
+.editor-stats { margin-right: auto; align-self: center; font-size: 0.85rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.fullscreen-btn { background: none; border: none; cursor: pointer; color: var(--muted); width: 24px; height: 24px; padding: 0; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; line-height: 1; transition: background-color 0.2s ease, color 0.2s ease; }
+.fullscreen-btn:hover { background: var(--surface-3); color: var(--text); }
+.preview-content { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--surface-2); border-radius: 12px; border: 2px solid var(--border); padding: 4px; overflow: hidden; box-shadow: inset 0 4px 12px rgba(0, 0, 0, 0.06); }
+.code-editor { flex: 1; min-height: 0; display: flex; align-items: stretch; overflow: hidden; }
+.line-gutter { flex: none; box-sizing: border-box; padding: 20px 10px 20px 14px; text-align: right; color: var(--muted); background: var(--surface-3); border-right: 1px solid var(--border); border-radius: 8px 0 0 8px; font-family: 'Monaco', 'Menlo', 'Ubuntu Mono', monospace; font-size: 1.05rem; line-height: 1.65; white-space: pre; user-select: none; overflow: hidden; }
+.preview-content pre { flex: 1; min-width: 0; min-height: 0; margin: 0; padding: 20px; background: transparent; color: var(--text); font-family: 'Monaco', 'Menlo', 'Ubuntu Mono', monospace; font-size: 1.05rem; line-height: 1.65; white-space: pre; word-break: normal; overflow: auto; }
+.editable-textarea { flex: 1; min-width: 0; min-height: 0; padding: 20px; background: transparent; color: var(--text); font-family: 'Monaco', 'Menlo', 'Ubuntu Mono', monospace; font-size: 1.05rem; line-height: 1.65; border: none; border-radius: 0 8px 8px 0; outline: none; resize: none; overflow: auto; box-shadow: none; }
 .preview-content pre::-webkit-scrollbar, .editable-textarea::-webkit-scrollbar { width: 8px; height: 8px; }
-.preview-content pre::-webkit-scrollbar-thumb, .editable-textarea::-webkit-scrollbar-thumb { background: #64748b; border-radius: 10px; }
-.preview-content pre::-webkit-scrollbar-track, .editable-textarea::-webkit-scrollbar-track { background: #1e2937; }
+.preview-content pre::-webkit-scrollbar-thumb, .editable-textarea::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 10px; }
+.preview-content pre::-webkit-scrollbar-track, .editable-textarea::-webkit-scrollbar-track { background: transparent; }
 .preview-content pre:empty::before { content: '文件内容为空'; color: var(--muted); font-style: italic; display: block; text-align: center; padding: 80px 0; }
 .empty-msg { text-align: center; padding: 60px 0; color: var(--muted); }
 .fm-footer { padding: 12px 24px; background: var(--header-bg); border-top: 1px solid var(--border); font-size: 0.85rem; color: var(--muted); display: flex; justify-content: space-between; }

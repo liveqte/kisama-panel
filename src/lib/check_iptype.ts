@@ -47,14 +47,15 @@ function classifyByAsnType(type: unknown): IpType | null {
 
 /**
  * 💡 一体化情报获取：国旗与 ipType 共用一条请求链路
- * 结果按 IP 缓存，fetchFlag 命中缓存即不再重复请求
+ * 结果按 IP 缓存，fetchFlag 命中缓存即不再重复请求；
+ * force=true 时绕过缓存强制重新探测（供 AI 助手"重新探测"类指令使用），结束后刷新缓存
  */
-export async function fetchIpMeta(ip: string): Promise<IpMeta | null> {
+export async function fetchIpMeta(ip: string, force = false): Promise<IpMeta | null> {
   if (!ip) return null;
   if (isPrivateIP(ip)) return null;
   const cached = metaCache.get(ip);
   // 负结果超过短 TTL 即视为未缓存，允许重新探测
-  if (cached && !(cached.negative && Date.now() - cached.at > META_NEGATIVE_TTL_MS)) {
+  if (!force && cached && !(cached.negative && Date.now() - cached.at > META_NEGATIVE_TTL_MS)) {
     return cached.meta;
   }
 
