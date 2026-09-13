@@ -67,7 +67,7 @@ function observedForReport(action: AiAction, observed: string): string {
 }
 
 /** 用户消息里的修改意图关键词：配合"全程零写入"判定，防止模型没做任何修改就宣称完成 */
-const MUTATION_INTENT = /删除|移除|去掉|关掉|关闭|换成|改成|改为|换上|注入|添加|加上|修改|清理|清空|隐藏|停止|卸载|删掉|拿掉|去除|切换/;
+const MUTATION_INTENT = /删除|移除|去掉|关掉|关闭|换成|改成|改为|换上|注入|添加|加上|修改|清理|清空|隐藏|停止|卸载|删掉|拿掉|去除|切换|新增|插入|写入|装|来个|加|冻结|恢复|还原|上架|下架/;
 
 /** probe-first 全文读取闸门只服务于删除/清理任务，新增或换肤不得被误判为资产删除。 */
 const ASSET_REMOVAL_INTENT = /删除|移除|去掉|关掉|关闭|清理|清空|隐藏|停止|卸载|删掉|拿掉|去除/;
@@ -546,10 +546,15 @@ async function send() {
         const finishHint = MUTATION_INTENT.test(text)
           ? '\n[提示] 修改已完成且写后复查确认后，请直接输出给用户的最终结论（不要再调用工具）。'
           : '\n[提示] 若以上结果已能回答用户问题，请直接输出最终答复（不要再调用工具）；仅当确实还缺信息时才继续调用。';
+        // ⏳ 轮次预算告警：临近上限时强提示收尾，防止验证类读取烧尽轮次导致任务无结论
+        const remainTurns = MAX_TOOL_TURNS - round;
+        const budgetHint = remainTurns <= 3
+          ? `\n[⚠️ 轮次预算] 仅剩 ${remainTurns} 轮工具调用机会：请立即完成最后必要的修改并输出最终结论，禁止再做任何验证类读取。`
+          : '';
         messages = [...messages,
           { role: 'assistant', content: null, tool_calls: resp.toolCalls.map(tc => ({ id: tc.id, type: 'function' as const, function: { name: tc.name, arguments: tc.args } })) },
           ...toolMsgs,
-          { role: 'user', content: `[当前状态] ${buildSnapshot()}${finishHint}` },
+          { role: 'user', content: `[当前状态] ${buildSnapshot()}${finishHint}${budgetHint}` },
         ];
         round++;
         continue;
@@ -780,7 +785,7 @@ function saveConfig() {
     </div>
 
     <!-- AI 接口配置（正常模态，复用全局 DialogModal） -->
-    <DialogModal v-model="showConfig" title="🤖 AI 助手设置" confirm-text="保存" @confirm="saveConfig">
+    <DialogModal v-model="showConfig" title="🤖 AI 助手设置" width="small" confirm-text="保存" @confirm="saveConfig">
       <div class="ai-cfg">
         <div class="form-group">
           <label>接口地址（OpenAI 兼容）</label>

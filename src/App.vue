@@ -188,7 +188,8 @@ const handleAddSubmit = async (data: NodeFormData) => {
       cleanDomain,
       sanitizeKeyInput(data.eciesPrivateKey, 'ecies'),
       sanitizeKeyInput(data.ecdsaPrivateKey, 'ecdsa'),
-      data.incognitoMode
+      data.incognitoMode,
+      data.relayMode
     );
     showToast('节点添加成功', 'success');
   } catch (err: any) {
@@ -392,11 +393,12 @@ const getTerminalWsUrl = (node: AgentNode) => {
   const path = useRandomPath ? generateRandomPath() : 'terminal';
 
   // 💡 中转选路统一走 agent-client 的共享调度器（allSites 门禁 / 自中转剔除语义一致）；
-  //    PHP 反代节点（域名带 #）由 pickProxyTunnelFor 内部判据外，此处显式保持直连
+  //    PHP 反代节点（域名带 #）由 pickProxyTunnelFor 内部判据外，此处显式保持直连；
+  //    节点级 relayMode（direct/force）同样交由调度器统一解释
   const isPhpProxyNode = node.domain.includes('#');
   const chosenProxy = isPhpProxyNode
     ? null
-    : pickProxyTunnelFor(`${nodeProtocol}://${host}`);
+    : pickProxyTunnelFor(`${nodeProtocol}://${host}`, { relayMode: node.relayMode });
 
   if (chosenProxy) {
     const proxyHost = chosenProxy.replace(/^https?:\/\//, '').replace(/\/+$/, '');
@@ -473,8 +475,9 @@ const getTerminalWsUrl = (node: AgentNode) => {
       @logged-in="handleInitialCloudSync"
     />
     <Transition name="modal">
-      <div v-if="showForm" class="modal-overlay" @click.self="showForm = false; editNode = null">
-        <div class="modal-content" style="max-width: 720px;">
+      <!-- 添加/编辑弹窗不支持点击外部关闭（防误触丢失已填内容），仅可通过 × / 取消 / 提交关闭 -->
+      <div v-if="showForm" class="modal-overlay">
+        <div class="modal-content" style="max-width: 880px;">
           <div class="modal-header">
             <h3>{{ editNode ? '✏️ 编辑节点' : '➕ 添加新节点' }}</h3>
             <button class="btn icon" @click="showForm = false; editNode = null">×</button>
@@ -596,8 +599,9 @@ const getTerminalWsUrl = (node: AgentNode) => {
   color-scheme: light;
 
   /* ============ 弹层 z-index 阶梯（全站唯一登记处，弹窗/抽屉统一引用） ============ */
+  --z-preview: 900;       /* 节点悬浮预览卡（低于一切弹层：任何弹窗/抽屉打开时都盖住它） */
   --z-modal-base: 1000;   /* 普通页面级弹窗（终端/文件管理器/任务管理等重工作区） */
-  --z-fab: 1500;          /* 悬浮按钮（回收站/通知中心入口） */
+  --z-fab: 1500;          /* 悬浮按钮/悬浮件（回收站/通知中心入口/终端最小化悬浮窗） */
   --z-drawer: 2100;       /* 右侧抽屉（回收站/通知中心） */
   --z-dialog: 2200;       /* 确认对话框（永远盖过抽屉与普通弹窗） */
   --z-ai: 2300;           /* AI 助手悬浮层（盖过确认框：AI 操作模态内表单时面板仍可见可点，且不阻挡主页交互） */

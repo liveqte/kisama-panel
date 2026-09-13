@@ -28,5 +28,6 @@ export function nodeStableSignature(n: Partial<AgentNode>) {
     Encryption: n.Encryption,
     forceNoiseWss: n.forceNoiseWss,
     incognitoMode: n.incognitoMode,
+    relayMode: n.relayMode,
   };
 }

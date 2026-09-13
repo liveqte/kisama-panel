@@ -55,6 +55,7 @@ const buildClient = (): AgentClient => {
     eciesPrivateKey: eciesKey,
     ecdsaPrivateKey: ecdsaKey,
     timeout: 15000,
+    relayMode: props.node.relayMode, // 节点级中转模式（Argo 隧道查询同样尊重强制中转/强制直连）
   });
 };
 

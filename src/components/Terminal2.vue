@@ -26,6 +26,13 @@ interface TerminalTab {
   cipher?: Noise; // 🔥 新增：明确引入 Noise 类型
   latencyMs: number | null;
   lastHeartbeatSentAt: number;
+  // 🔹 心跳看门狗 / 断线自愈状态（假死连接与 Noise 失序检测）
+  heartbeatTimer?: any;                    // 心跳定时器句柄（重连前必须清除）
+  lastReceivedAt: number;                  // 最近一次成功读取服务端帧的时间（活跃连接可跳过心跳）
+  missedHeartbeats: number;                // 连续无心跳回包次数（≥阈值判定假死）
+  decryptFailures: number;                 // 连续解密失败次数（Noise nonce 失序不可恢复）
+  autoReconnects: number;                  // 本轮连接周期内自动重连次数（成功建立后清零）
+  reconnecting?: boolean;                  // 自动重连进行中（防重复触发）
 
   nodeId: string;
   wsUrl: string;
@@ -299,6 +306,11 @@ const addTab = () => {
     connectionStatus: 'connecting',
     latencyMs: null,
     lastHeartbeatSentAt: 0,
+    lastReceivedAt: 0,
+    missedHeartbeats: 0,
+    decryptFailures: 0,
+    autoReconnects: 0,
+    reconnecting: false,
   });
   
   tabs.value.forEach(tab => {
@@ -429,6 +441,74 @@ const switchTab = (tabId: string) => {
   });
 };
 
+// ============ 心跳看门狗 & 断线自愈 ============
+const HEARTBEAT_INTERVAL_MS = 10000;   // 心跳发送间隔
+const HEARTBEAT_MAX_MISSED = 3;        // 连续 3 次心跳无回包（≈30s）判定连接假死
+const DECRYPT_MAX_FAILURES = 3;        // 连续 3 帧解密失败判定 Noise nonce 失序
+const MAX_AUTO_RECONNECTS = 3;         // 单轮连接周期内自动重连上限（防离线节点无限循环）
+
+// 心跳同时兼任存活探测：连接假死（网络波动半开连接）时 WS 不会触发
+// onerror/onclose，必须靠心跳超时主动判定并重建。
+const sendHeartbeat = (tab: TerminalTab) => {
+  if (!tab.ws || tab.ws.readyState !== WebSocket.OPEN) return;
+  // 近期有服务端数据流入即为存活证明：跳过心跳（顺带避免心跳回包
+  // 与 PTY 输出洪流在旧版 agent 上竞争发送顺序导致解密失序）
+  if (Date.now() - tab.lastReceivedAt < HEARTBEAT_INTERVAL_MS) {
+    tab.missedHeartbeats = 0;
+    return;
+  }
+  tab.missedHeartbeats++;
+  if (tab.missedHeartbeats >= HEARTBEAT_MAX_MISSED) {
+    reconnectTab(tab, `心跳连续 ${tab.missedHeartbeats} 次无响应，连接疑似假死`);
+    return;
+  }
+  tab.lastHeartbeatSentAt = Date.now();
+  const heartbeatPayload = JSON.stringify({ type: 'heartbeat' });
+  const textEncoder = new TextEncoder();
+
+  if (tab.useNoise && tab.cipher?.isEstablished) {
+    const encrypted = tab.cipher.encrypt(textEncoder.encode(heartbeatPayload));
+    tab.ws.send(encrypted as any);
+  } else {
+    tab.ws.send(textEncoder.encode(heartbeatPayload));
+  }
+};
+
+const startHeartbeat = (tab: TerminalTab) => {
+  stopHeartbeat(tab);
+  tab.heartbeatTimer = setInterval(() => sendHeartbeat(tab), HEARTBEAT_INTERVAL_MS);
+};
+
+const stopHeartbeat = (tab: TerminalTab) => {
+  if (tab.heartbeatTimer) {
+    clearInterval(tab.heartbeatTimer);
+    tab.heartbeatTimer = null;
+  }
+};
+
+// 断线自愈：关闭当前 WS 并重建。新连接 = 新 Noise 握手 = 全新密钥流，
+// 是心跳假死 / 解密失序这两种无法在原连接上恢复的场景的唯一出路。
+const reconnectTab = (tab: TerminalTab, reason: string) => {
+  if (tab.reconnecting) return;
+  tab.reconnecting = true;
+  stopHeartbeat(tab);
+  tab.autoReconnects++;
+  if (tab.autoReconnects > MAX_AUTO_RECONNECTS) {
+    tab.reconnecting = false;
+    try { tab.ws?.close(); } catch {}
+    tab.connectionStatus = 'disconnected';
+    tab.terminal.writeln(`\r\n\x1b[1;31m✗ ${reason}，自动重连 ${MAX_AUTO_RECONNECTS} 次均未恢复，请检查节点网络后按 <Enter> 键手动重连。\x1b[0m`);
+    return;
+  }
+  tab.terminal.writeln(`\r\n\x1b[1;33m⚠️ ${reason}，正在自动重连（第 ${tab.autoReconnects}/${MAX_AUTO_RECONNECTS} 次）...\x1b[0m`);
+  try { tab.ws?.close(); } catch {}
+  setTimeout(() => {
+    tab.reconnecting = false;
+    if (!tabs.value.includes(tab)) return; // 标签页已被用户关闭
+    connectWebSocket(tab);
+  }, 1000);
+};
+
 // ============ WebSocket 连接 (方案 B 动态监听完美擦除版) ============
 // ============ WebSocket 连接 (方案 B 动态监听完美擦除 + 作用域修复版) ============
 const connectWebSocket = async (tab: TerminalTab) => {
@@ -440,38 +520,9 @@ const connectWebSocket = async (tab: TerminalTab) => {
     return;
   }
 
-  // 🚀 【核心修复】将控制状态与心跳控制函数提升到 try 块上方，建立完整的函数作用域
+  // 🚀 【核心修复】initCmdSent 保持在 try 块上方，建立完整的函数作用域
+  // （心跳收发已提升为 tab 级函数，供看门狗与自动重连共用）
   let initCmdSent = false;
-  let heartbeatInterval: any = null;
-
-  // 🚀 安全发送心跳包的函数
-  const sendHeartbeat = () => {
-    if (tab.ws && tab.ws.readyState === WebSocket.OPEN) {
-      tab.lastHeartbeatSentAt = Date.now();
-      const heartbeatPayload = JSON.stringify({ type: 'heartbeat' });
-      const textEncoder = new TextEncoder();
-      
-      if (tab.useNoise && tab.cipher?.isEstablished) {
-        const encrypted = tab.cipher.encrypt(textEncoder.encode(heartbeatPayload));
-        tab.ws.send(encrypted as any);
-      } else {
-        tab.ws.send(textEncoder.encode(heartbeatPayload));
-      }
-    }
-  };
-
-  const startHeartbeat = () => {
-    if (heartbeatInterval) clearInterval(heartbeatInterval);
-    // 每 10 秒送秋波一次（SKILL.md 推荐频率），同时作为延迟采样包
-    heartbeatInterval = setInterval(sendHeartbeat, 10000);
-  };
-
-  const stopHeartbeat = () => {
-    if (heartbeatInterval) {
-      clearInterval(heartbeatInterval);
-      heartbeatInterval = null;
-    }
-  };
   
   try {
     tab.connectionStatus = 'connecting';
@@ -541,6 +592,10 @@ const connectWebSocket = async (tab: TerminalTab) => {
     tab.ws.binaryType = 'arraybuffer';
     // 每次连接尝试重置认证实证哨兵，供 onclose 判断 1008 是否发生在认证通过前
     tab.wsAuthVerified = false;
+    // 每次连接重置看门狗计数（新连接 = 新密钥流，历史失序不作数）
+    tab.lastReceivedAt = 0;
+    tab.missedHeartbeats = 0;
+    tab.decryptFailures = 0;
 
     tab.ws.onopen = async () => {
       if (tab.useNoise) {
@@ -563,7 +618,9 @@ const connectWebSocket = async (tab: TerminalTab) => {
         // 注意：此处不复位 wsFallbackDone —— onopen 仅代表 WS 升级完成，
         // token 认证被拒 (1008) 发生在这之后。哨兵只在真正收到服务端数据
         // （onmessage，认证确实通过）后才复位，否则会形成 1008 无限互换探测。
-        startHeartbeat();
+        // 连接完全建立：清零自动重连计数，开启新的连接周期
+        tab.autoReconnects = 0;
+        startHeartbeat(tab);
         const resizePayload = JSON.stringify({ type: 'resize', cols: tab.terminal.cols, rows: tab.terminal.rows });
         const textEncoder = new TextEncoder();
         tab.ws?.send(textEncoder.encode(resizePayload));
@@ -598,8 +655,10 @@ const connectWebSocket = async (tab: TerminalTab) => {
                 tab.connectionStatus = 'connected';
                 // 握手成功后复位一次性重试哨兵
                 tab.keyRotationRetried = false;
+                // 连接完全建立：清零自动重连计数，开启新的连接周期
+                tab.autoReconnects = 0;
 
-                startHeartbeat();
+                startHeartbeat(tab);
                 
                 const resizePayload = JSON.stringify({ type: 'resize', cols: tab.terminal.cols, rows: tab.terminal.rows });
                 const textEncoder = new TextEncoder();
@@ -615,7 +674,14 @@ const connectWebSocket = async (tab: TerminalTab) => {
           try {
             dataToWrite = cipher.decrypt(rawBytes);
           } catch (err) {
+            tab.decryptFailures++;
             console.error("解密失败", err);
+            // Noise 传输层一旦 nonce 失序（MAC 校验失败）即永久失步：
+            // 接收方 nonce 不再前进，此后所有帧必然解密失败，原连接不可恢复。
+            // 连续多帧失败后必须重建会话（新握手 = 新密钥流），否则终端永远卡死。
+            if (tab.decryptFailures >= DECRYPT_MAX_FAILURES) {
+              reconnectTab(tab, '加密通道失序（连续解密失败）');
+            }
           }
         } else {
           dataToWrite = event.data;
@@ -631,6 +697,11 @@ const connectWebSocket = async (tab: TerminalTab) => {
 
       // ==================== 2. 🎯 数据拦截、清洗与终端渲染器 ====================
       if (dataToWrite !== null) {
+        // 成功读到一帧（含心跳回包）：连接存活证据，刷新看门狗计数
+        tab.lastReceivedAt = Date.now();
+        tab.missedHeartbeats = 0;
+        tab.decryptFailures = 0;
+
         let textCheck = '';
         if (dataToWrite instanceof Uint8Array) {
           textCheck = new TextDecoder().decode(dataToWrite);
@@ -686,14 +757,18 @@ const connectWebSocket = async (tab: TerminalTab) => {
     };
     
     tab.ws.onerror = () => {
-      stopHeartbeat();
+      stopHeartbeat(tab);
       tab.connectionStatus = 'error';
       tab.terminal.writeln('\x1b[1;31m✗ 连接错误\x1b[0m');
     };
-    
+
     tab.ws.onclose = (ev: CloseEvent) => {
-      stopHeartbeat();
+      stopHeartbeat(tab);
       tab.connectionStatus = 'disconnected';
+
+      // 自动重连流程主动关闭的连接：提示已由 reconnectTab 打印，
+      // 且不适用 1008/1000 特殊分支（那是对端拒绝，不是自愈关连接）
+      if (tab.reconnecting) return;
 
       // ⚠️ LEGACY_AGENT_SUPPORT：1008 token 降级探测（0.6.0 移除）。
       // agent 0.4.8 用 HMAC(session_key) token，旧版用 agent 公钥 token；
@@ -729,7 +804,7 @@ const connectWebSocket = async (tab: TerminalTab) => {
     };
   } catch (error) {
     // ✨ ✨ ✨ 完美修复：由于声明提升，现在 catch 块里能顺利调用并执行它了！
-    stopHeartbeat(); 
+    stopHeartbeat(tab);
     tab.connectionStatus = 'error';
     tab.terminal.writeln(`\r\n\x1b[1;31m✗ 连接失败: ${error}\x1b[0m`);
     tab.terminal.writeln('\x1b[1;33m按 <Enter> 键尝试重新连接...\x1b[0m');
@@ -1168,7 +1243,8 @@ onUnmounted(() => {
   left: 0;
   right: 0;
   bottom: 0;
-  z-index: 9999;
+  /* 与其他页面级弹窗统一走阶梯（--z-modal-base），确认框/抽屉/AI 面板可正常盖过终端 */
+  z-index: var(--z-modal-base);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1558,7 +1634,8 @@ onUnmounted(() => {
   border: 1px solid #30363d;
   border-radius: 10px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
-  z-index: 10000;
+  /* 最小化悬浮窗与回收站/通知中心入口同为悬浮件（--z-fab），不遮确认框与抽屉 */
+  z-index: var(--z-fab);
   overflow: hidden;
   cursor: pointer;
   transition: transform 0.2s ease, box-shadow 0.2s ease;

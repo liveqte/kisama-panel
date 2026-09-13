@@ -1,12 +1,12 @@
 <!-- src/components/NodeForm.vue -->
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { validatePemKey } from '../lib/validatePemKey'
 import { isShzDomain } from '../lib/shz-resolver'
 import { useToast } from '../composables/useToast'
 
 const { showToast } = useToast()
-import type { NodeFormData } from '../types' // [新增] 引入刚刚定义的公共类型
+import type { NodeFormData, NodeRelayMode } from '../types' // [新增] 引入刚刚定义的公共类型
 
 const props = defineProps<{
   // [修改] 直接复用 NodeFormData，并补充 id (因为编辑时可能需要)
@@ -27,7 +27,14 @@ const form = ref<NodeFormData>({
   eciesPrivateKey: '',
   ecdsaPrivateKey: '',
   forceNoiseWss: false,
-  incognitoMode: true // 无痕模式默认开启
+  incognitoMode: true, // 无痕模式默认开启
+  relayMode: 'auto' // 中转模式默认跟随全局
+})
+
+// <select> 的 v-model 只产 string，用 computed 做一次收窄转换保证类型安全
+const relayModeModel = computed<string>({
+  get: () => form.value.relayMode ?? 'auto',
+  set: (v) => { form.value.relayMode = v as NodeRelayMode }
 })
 
 const errors = ref({
@@ -46,16 +53,17 @@ watch(
         domain: newVal.domain || '',
         eciesPrivateKey: newVal.eciesPrivateKey || '',
         ecdsaPrivateKey: newVal.ecdsaPrivateKey || '',
-        // [优化] 对于布尔值，推荐使用 ?? (空值合并运算符) 替代 || 
+        // [优化] 对于布尔值，推荐使用 ?? (空值合并运算符) 替代 ||
         forceNoiseWss: newVal.forceNoiseWss ?? false,
-        incognitoMode: newVal.incognitoMode ?? true // 无痕模式未配置时默认开启
+        incognitoMode: newVal.incognitoMode ?? true, // 无痕模式未配置时默认开启
+        relayMode: newVal.relayMode ?? 'auto' // 中转模式未配置时跟随全局
       }
-      // 如果编辑时已有密钥内容或开启了强制加密，自动展开高级设置
-      if (newVal.eciesPrivateKey || newVal.ecdsaPrivateKey || newVal.forceNoiseWss) {
+      // 如果编辑时已有密钥内容、开启了强制加密或配置了节点级中转，自动展开高级设置
+      if (newVal.eciesPrivateKey || newVal.ecdsaPrivateKey || newVal.forceNoiseWss || (newVal.relayMode && newVal.relayMode !== 'auto')) {
         showAdvanced.value = true
       }
     } else {
-      form.value = { name: '', domain: '', eciesPrivateKey: '', ecdsaPrivateKey: '', forceNoiseWss: false, incognitoMode: true }
+      form.value = { name: '', domain: '', eciesPrivateKey: '', ecdsaPrivateKey: '', forceNoiseWss: false, incognitoMode: true, relayMode: 'auto' }
       showAdvanced.value = false
     }
     errors.value = { ecies: '', ecdsa: '' }
@@ -87,7 +95,11 @@ const handleSubmit = () => {
     }
   }
 
-  emit('submit', { ...form.value })
+  emit('submit', {
+    ...form.value,
+    // auto 归一化为缺省：落库不写冗余值，与历史节点数据保持一致
+    relayMode: form.value.relayMode === 'auto' ? undefined : form.value.relayMode
+  })
 }
 </script>
 
@@ -101,7 +113,7 @@ const handleSubmit = () => {
       </div>
       <div class="form-group">
         <label>Domain / URL <span class="required">*</span></label>
-        <input v-model="form.domain" type="text" data-ai-id="ai-nodeform-domain" placeholder="agent.example.com 或 xxx.shz.al" required />
+        <input v-model="form.domain" type="text" data-ai-id="ai-nodeform-domain" placeholder="agent.example.com 或 shz.al/~xxx" required />
         <span v-if="isShzDomain(form.domain)" class="shz-hint">
           🔄 shz.al 动态域名节点：实际连接地址将在每次同步时自动从该页面解析
         </span>
@@ -135,6 +147,19 @@ const handleSubmit = () => {
             <input type="checkbox" v-model="form.incognitoMode" data-ai-id="ai-nodeform-incognito" />
             <span class="checkbox-text">无痕模式（开启后终端历史命令不写入磁盘，默认开启）</span>
           </label>
+        </div>
+
+        <!-- [新增] 节点级网络中转模式 -->
+        <div class="form-group checkbox-group relay-wide">
+          <label class="relay-label">网络中转模式</label>
+          <select v-model="relayModeModel" data-ai-id="ai-nodeform-relay-mode" class="relay-select">
+            <option value="auto">跟随全局设置（默认）</option>
+            <option value="force">强制走中转站点池（适用于证书无效的 HTTPS 节点）</option>
+            <option value="direct">强制直连（即使全局中转已开启）</option>
+          </select>
+          <span class="relay-hint">
+            仅在「通用设置」录入过中转站点后可选强制中转；强制中转不会中转节点自身——中转池中与该节点域名相同的站点会被自动剔除。
+          </span>
         </div>
 
         <div class="form-group">
@@ -254,16 +279,28 @@ const handleSubmit = () => {
   color: var(--muted);
 }
 
-/* 高级设置内容 */
+/* 高级设置内容：宽屏双列布局（两个密钥框并排）压缩整体高度，避免按钮被挤出视口 */
 .advanced-content {
-  display: flex;
-  flex-direction: column;
-  gap: 16px; /* 增加内部元素间距 */
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: start;
+  gap: 16px;
   padding: 16px 18px;
   margin-bottom: 8px;
   background: var(--surface-2);
   border-radius: 18px;
   border: 1px solid var(--border);
+}
+
+/* 中转模式带说明文字，独占一整行 */
+.relay-wide {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 640px) {
+  .advanced-content {
+    grid-template-columns: 1fr;
+  }
 }
 
 /* 新增：复选框容器样式 */
@@ -301,6 +338,39 @@ const handleSubmit = () => {
   color: var(--text-soft);
 }
 
+/* 节点级网络中转模式下拉 */
+.relay-label {
+  display: block;
+  font-size: 0.9rem;
+  font-weight: 500;
+  color: var(--text-soft);
+  margin-bottom: 8px;
+}
+
+.relay-select {
+  width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--border, #eef2f6);
+  border-radius: 8px;
+  background: var(--surface-2, transparent);
+  color: var(--text);
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.relay-select:focus {
+  outline: none;
+  border-color: var(--primary);
+}
+
+.relay-hint {
+  display: block;
+  margin-top: 8px;
+  font-size: 0.78rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
 /* 过渡动画 */
 .slide-fade-enter-active {
   transition: all 0.2s ease-out;
@@ -334,12 +404,17 @@ const handleSubmit = () => {
   font-size: 0.9rem;
 }
 
+/* 底部按钮：粘性固定在弹窗可视区底部，内容再高也无需滚动即可见 */
 .form-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
   display: flex;
   justify-content: flex-end;
   gap: 12px;
-  margin-top: 24px;
-  padding-top: 16px;
+  margin: 24px -24px -24px; /* 负外边距横向铺满弹窗、纵向盖住弹窗内边距，滚动时内容不会从按钮下方穿出 */
+  padding: 16px 24px 24px;
   border-top: 1px solid var(--border);
+  background: var(--card);
 }
 </style>

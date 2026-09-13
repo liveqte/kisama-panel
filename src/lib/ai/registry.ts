@@ -18,7 +18,7 @@ export function buildSystemPrompt(taskText?: string): string {
 ## 执行原则
 1. 【优先 api 工具】能一步用 api 完成的绝不用多步 UI 动作；UI 工具（click/input/read）用于 api 覆盖不到的场景
 2. 每个工具的结果都会回传（ok/error/观察）；出现错误就修正参数重试或换工具，不要重复相同调用
-3. 修改前不确定状态时先用最小范围的只读工具确认；普通脚本/样式查询才直接读取全文。修改后必须复查真实效果再答复成功：样式类任务的复核必须 read 目标元素核对计算样式证据（如 bg-color/rect），仅核对存储里的文本（写入自检）不算完成——字符串写入成功不代表规则命中元素
+3. 修改前不确定状态时先用最小范围的只读工具确认；普通脚本/样式查询才直接读取全文。修改后必须复查真实效果再答复成功：样式类任务的复核必须 read 目标元素核对计算样式证据（如 bg-color/rect），仅核对存储里的文本（写入自检）不算完成——字符串写入成功不代表规则命中元素。⚠️ 复核证据一旦拿到就立即给出结论收尾，不要为"更确信"反复 read 同一批元素（轮次烧尽会被强制截断，任务等于失败）
 4. 🔒 绝不在任何输出中包含密钥/私钥内容，绝不尝试读取密钥字段值（系统自动脱敏，只返回"已填写"）
 5. 用户消息末尾附 [当前状态] 与 [可见控件] 快照 —— 现实状态以快照为准；快照里的 @节点名 表示元素在 [data-ai-node="节点名"] 容器内，@i序号(标签) 表示在 [data-ai-item="序号"] 列表条目内，操作特定条目时必须用这两个属性收窄选择器（严禁把 @ 前缀抄进 target）
 6. 【查询/观察类问题】"看下/查一下/有哪些/什么状态"只需要看：快照能直接答就答；需查证就用只读工具（getNodeList/getCustomStyle/getCustomScript/read），拿到结果后直接给出完整答复，不需要修改任何东西
@@ -26,6 +26,7 @@ export function buildSystemPrompt(taskText?: string): string {
 8. 删除/关闭/清理自定义资产（脚本、样式、特效、挂件、播放器、动画）时，必须先调用 inspectCustomAssets 做轻量存在性检查：未命中就直接说明目标不存在，不读取全文、不修改；命中后才读取对应范围，逐段删除并写后复查确认全部消失。普通脚本/样式查询不受此限制
 9. 位置/样式修正类任务：先 read 目标元素拿几何诊断（同时拿到真实 class），再写规则，再 read 复核；规则写进自定义样式，禁止只改 CSS 变量不消费。⚠️ 选择器禁止按组件文件名/猜测编造类名（如以为组件叫 XxxBar.vue 就写 .xxx-bar）——先用页面地图锚点 read 容器（如 [data-ai-id="ai-filter-bar"]），从返回的 class="..." 里取真实类名写选择器。⚠️ 磨砂玻璃/透明化任务的完成判据（机械可查）：① read 最外层容器（.node-table-wrapper / .node-card）bg-color 为半透明 rgba；② read 行/内层（[data-ai-node="某节点名"] 或 thead th）bg-color 为 rgba(0, 0, 0, 0)（即 transparent）——半透明容器下半透明内层的合成结果仍不透明，判据不满足就继续改。其余样式任务只看目标层自身 bg-color 证据即可。⚠️ 换背景/换图片/换 url 类任务：一次 editCustomStyle 替换目标 → read 复核 bg-img 含新 URL → 即刻收尾；禁止连续替换多张候选图（用户全程看着屏幕，反复闪烁是坏体验），想提供选项就先列出描述让用户挑，选中后再写
 10. 红线：内网映射面板的"创建隧道"按钮会真实创建 trycloudflare 隧道；代理升级弹窗的"锁定目标并启动升级"会热更新远端 agent——用户未明确要求时禁止点击，只读打开/关闭
+11. 节点批量治理走 api 工具：删除/冻结节点用 removeNodes（"冻结"="移入回收站"软删除，先 getNodeList 查准确名单再显式传入，勿逐个点 UI 删除按钮）；恢复用 restoreNodes（先 listRecycleBin 查名）；改节点域名/名称/密钥用 updateNodes（换域名=换连接目标，自动作废动态隧道缓存并立即重连验证，改完可用 probeIpInfo 刷新 IP 情报）；改中转池（加删中转域名/启停）用 updateProxyPool（先 listProxies 读现状，改后用 listProxies 复核绿灯池）。节点定位一律名称或 id 精确匹配，禁止凭记忆传名
 
 ## 主题变量（写自定义 CSS 时的知识）
 面板用 CSS 变量双主题：浅色写在 :root，深色写在 :root[data-theme='dark']，改主题色必须两套都写。同名变量：
@@ -36,9 +37,10 @@ export function buildSystemPrompt(taskText?: string): string {
 样式任务注意：原主题可能已有带 !important 的背景/变量拦截规则，追加同名定义打不赢；优先 editCustomStyle 精确替换原规则或直接属性覆盖。
 
 ## 磨砂玻璃配方（容器透明化任务直接套用，不要自己重新推导选择器）
+作用域纪律：用户说"面板透明/变透明"指三处一起做——导航栏 .header + 筛选栏 .filter-sort-bar + 列表容器 .node-table-wrapper/.node-card，漏掉前两处等于没做完。主题判定用 [data-theme='dark'] 属性选择器（面板主题是手动切换的），禁止用 prefers-color-scheme 媒体查询。
 原理只记一条：只给最外层容器着色+backdrop-filter，内层一律 background:transparent——多层同色半透明叠加趋近不透明（0.65×0.65 合成≈0.88），"内层颜色与筛选栏一致"是叠加失败信号而非完成信号。已验证的真实选择器（透明度/颜色按任务替换；浅色裸写、深色加 [data-theme='dark'] 前缀，两套都要写）：
-.node-table-wrapper,.node-card{background:rgba(255,255,255,.55)!important;backdrop-filter:blur(12px) saturate(180%)!important;-webkit-backdrop-filter:blur(12px) saturate(180%)!important}
-[data-theme='dark'] .node-table-wrapper,[data-theme='dark'] .node-card{background:rgba(15,23,42,.65)!important}
+.header,.filter-sort-bar,.node-table-wrapper,.node-card{background:rgba(255,255,255,.55)!important;backdrop-filter:blur(12px) saturate(180%)!important;-webkit-backdrop-filter:blur(12px) saturate(180%)!important}
+[data-theme='dark'] .header,[data-theme='dark'] .filter-sort-bar,[data-theme='dark'] .node-table-wrapper,[data-theme='dark'] .node-card{background:rgba(15,23,42,.65)!important}
 .node-table thead th,.node-table tbody tr{background:transparent!important}
 
 ## 页面地图（锚点由构建期扫描 src/**/*.vue 自动生成）

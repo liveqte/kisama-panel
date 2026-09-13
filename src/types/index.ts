@@ -3,6 +3,16 @@
 import type { BaseInfo } from '../lib/agent-client'; 
 
 // 业务扩展类型
+
+/**
+ * 节点级中转模式（三态）：
+ * - auto（缺省）：跟随 Setting 的全局中转开关与「中转全部站点」门禁；
+ * - force：强制走中转站点池（独立于全局开关，适用于证书无效的 HTTPS 节点；
+ *   仍受"节点自身域名不能中转自己"与 PHP 反代节点直连约束）；
+ * - direct：强制直连（即使全局中转已开启）。
+ */
+export type NodeRelayMode = 'auto' | 'force' | 'direct';
+
 export interface AgentNode {
   id: string;
   name: string;
@@ -27,6 +37,7 @@ export interface AgentNode {
   Encryption?: boolean;
   forceNoiseWss?: boolean;
   incognitoMode?: boolean; // 无痕模式：开启时不将终端历史命令写入磁盘
+  relayMode?: NodeRelayMode; // 节点级中转模式，缺省 auto 跟随全局
 }
 
 export interface NodeFormData {
@@ -37,6 +48,7 @@ export interface NodeFormData {
   ecdsaPrivateKey?: string;
   forceNoiseWss?: boolean;
   incognitoMode?: boolean; // 无痕模式：开启时不将终端历史命令写入磁盘
+  relayMode?: NodeRelayMode;
 }
 
 export interface NodeConfigExport {

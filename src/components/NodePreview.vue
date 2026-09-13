@@ -86,7 +86,8 @@ const formatDate = (timestamp?: number): string => {
   border-radius: 16px;
   box-shadow: var(--shadow-lg);
   padding: 16px;
-  z-index: 9999;
+  /* 低于一切弹层（--z-preview），弹窗打开时预览卡被盖住而非挡住弹窗 */
+  z-index: var(--z-preview);
   /* 鼠标穿透，防止挡住底层的操作引发卡片频繁抖动 */
   pointer-events: none; 
 }

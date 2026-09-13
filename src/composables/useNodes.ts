@@ -5,7 +5,7 @@ import { isShzDomain, resolveShzTarget } from '../lib/shz-resolver';
 import { withRetry } from '../lib/retry';
 import { probeProxyPoolHealth } from '../lib/proxy-health';
 import { fetchIpMeta, fetchFlag, type IpType } from '../lib/check_iptype';
-import type { AgentNode } from '../types';
+import type { AgentNode, NodeRelayMode } from '../types';
 import { nodeStableSignature } from '../lib/node-stable';
 import { useRecycleBin } from './useRecycleBin';
 
@@ -315,11 +315,29 @@ export function useNodes() {
           throw new Error('中转网关异常或隧道断开 (Cloudflare Tunnel Error / Missing arch)');
       }
       
-      // 💡 ✨ 3.【核心新增第三道防线：Session Key 安全门禁】
+      // 💡 ✨ 3.【核心第三道防线：Session Key 安全门禁】
       // 即使返回了合法 JSON，只要 session_key 为空、不存在或为 null，
-      // 立刻阻断连接放行，判定为认证失败，自动分流进入 error (ERR) 状态
+      // 立刻阻断连接放行，按 x-encrypted 模式头规范 (docs/API.MD 第十节) 区分失败原因：
+      //   - x-encrypted: false → 旧版违规实现（规范下 DEBUG 节点必带 session_key）
+      //   - 头缺失/其他 → 生产模式验签未通过（ECDSA 签名被拒或 ECIES 密钥不匹配）
+      // 两者均自动分流进入 error (ERR) 状态
       if (!baseinfo || !baseinfo.session_key) {
-          throw new Error('安全加密认证失败：服务端返回的 Session Key 缺失 (密钥配置/Crypto 异常)');
+          if (client.isPlaintextMode) {
+              throw new Error('节点响应携带 x-encrypted: false 却缺失 session_key：旧版违规实现，请升级代理端 (密钥配置/Crypto 异常)');
+          }
+          throw new Error('验签失败：ECDSA 签名未通过或 ECIES 密钥配置不匹配 (密钥配置/Crypto 异常)');
+      }
+
+      // 🌟 x-encrypted 模式头规范：DEBUG 模式节点（x-encrypted: false）认证形同虚设，
+      // 凭据经 baseinfo 明文下发 —— 连接放行但必须醒目告警，提示尽快关闭 DEBUG
+      if (client.isPlaintextMode) {
+          console.warn(`[Sync] 节点「${currentNode.name}」处于 DEBUG 模式：认证已关闭，凭据经 baseinfo 明文下发，请尽快关闭 DEBUG`);
+      }
+
+      // 🌟 生产明文认证模式（PHP 独有，x-encrypted: plain）：响应 body 明文（请求仍 AES 加密），
+      // 连接放行但提醒确保 HTTPS 链路（机密性由 TLS 承担）
+      if (client.isPlainAuthMode) {
+          console.warn(`[Sync] 节点「${currentNode.name}」处于生产明文认证模式 (x-encrypted: plain)：响应 body 未加密，请确保节点走 HTTPS 链路`);
       }
       
       // 🎯 【优化：仅当 IP 首次出现或发生变化时才请求 ISP 情报，减少 API 调用】
@@ -388,7 +406,8 @@ export function useNodes() {
     domain: string,
     eciesPrivateKey?: string,
     ecdsaPrivateKey?: string,
-    incognitoMode?: boolean
+    incognitoMode?: boolean,
+    relayMode?: NodeRelayMode
   ) => {
     const newNode: AgentNode = {
       id: generateUUID(),
@@ -397,6 +416,7 @@ export function useNodes() {
       eciesPrivateKey: eciesPrivateKey?.trim() || undefined,
       ecdsaPrivateKey: ecdsaPrivateKey?.trim() || undefined,
       incognitoMode: incognitoMode ?? true, // 无痕模式默认开启
+      relayMode: relayMode === 'auto' ? undefined : relayMode, // auto 落库为缺省，与历史节点保持一致
       createdAt: Date.now(),
       status: 'syncing'
     };

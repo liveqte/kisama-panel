@@ -339,7 +339,7 @@ watch(() => globalForm.value.eciesPrivateKey, async (newVal) => {
 <template>
   <Transition name="modal">
     <div v-if="visible" class="modal-overlay" @click.self="emit('update:visible', false)">
-      <div class="modal-content" style="max-width: 720px;">
+      <div class="modal-content" :class="{ 'editor-mode': activeTab === 'styles' || activeTab === 'scripts' }" style="max-width: 720px;">
         
         <div class="tabs-nav">
             <button class="tab-btn" data-ai-id="ai-setting-tab-keys" :class="{ active: activeTab === 'keys' }" @click="activeTab = 'keys'">🔐 密钥设置</button>
@@ -348,7 +348,7 @@ watch(() => globalForm.value.eciesPrivateKey, async (newVal) => {
             <button class="tab-btn" data-ai-id="ai-setting-tab-scripts" :class="{ active: activeTab === 'scripts' }" @click="activeTab = 'scripts'">⚡ 脚本注入</button>
         </div>
 
-        <div class="modal-body" style="min-height: 320px;">
+        <div class="modal-body">
           <div v-if="activeTab === 'keys'" class="tab-pane animate-fade">
             <div class="quick-header">
               <span class="hint">全局默认连接及加密私钥（手动填入或向导生成）</span>
@@ -398,7 +398,7 @@ watch(() => globalForm.value.eciesPrivateKey, async (newVal) => {
           <div v-if="activeTab === 'general'" class="tab-pane animate-fade">
             <div class="form-section">
               <h4>⚙️ 全局网络中转配置</h4>
-              <p class="hint" style="margin-bottom: 16px;">提示：主要用于绕过浏览器的安全策略拦截，并解决**节点在内部网络下“连不上外网自己”**的奇特现象。当控制端是 HTTPS 时，浏览器严禁直接勾连明文的 HTTP 节点；同时中转机制还能充当外部桥梁，帮那些被内网路由困住的节点从外网顺利“跨越”访问到自身，保障 100% 互通。</p>
+              <p class="hint" style="margin-bottom: 16px;">提示：主要用于绕过浏览器的安全策略拦截，并解决**节点在内部网络下“连不上外网自己”**的奇特现象。当控制端是 HTTPS 时，浏览器严禁直接勾连明文的 HTTP 节点；同时中转机制还能充当外部桥梁，帮那些被内网路由困住的节点从外网顺利“跨越”访问到自身，保障 100% 互通。💡 需要单独控制某个节点（如证书无效的 HTTPS 节点）时，可在该节点的「高级设置 → 网络中转模式」中强制中转或强制直连，不受本全局开关限制。</p>
               <div class="form-group checkbox-group" style="background:var(--card); padding:12px 14px; border-radius:12px; border:1px solid var(--border)">
                 <label class="checkbox-label" style="display:flex; align-items:center; gap:10px; cursor:pointer;">
                   <input type="checkbox" v-model="proxyEnabled" style="width:18px; height:18px; accent-color:var(--primary)" />
@@ -522,6 +522,16 @@ watch(() => globalForm.value.eciesPrivateKey, async (newVal) => {
 .css-code-editor::-webkit-scrollbar, .script-code-editor::-webkit-scrollbar { width: 8px; height: 8px; }
 .css-code-editor::-webkit-scrollbar-thumb, .script-code-editor::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 10px; }
 .css-code-editor::-webkit-scrollbar-track, .script-code-editor::-webkit-scrollbar-track { background: transparent; }
+.css-code-editor::-webkit-scrollbar-corner, .script-code-editor::-webkit-scrollbar-corner { background: transparent; }
 .animate-fade { animation: fadeIn 0.25s ease-in-out; }
 @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+.modal-body { min-height: 320px; }
+/* 编辑器模式（样式美化/脚本注入 tab）：容器不滚动，编辑器填满剩余高度，滚动全部收敛到 textarea 内部（含横向），杜绝双滚动条 */
+.modal-content.editor-mode { display: flex; flex-direction: column; height: min(82vh, 760px); overflow: hidden; }
+.modal-content.editor-mode .modal-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.modal-content.editor-mode .tab-pane { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.modal-content.editor-mode .form-section { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.modal-content.editor-mode .form-group { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.modal-content.editor-mode .code-editor { flex: 1; min-height: 200px; }
+.modal-content.editor-mode .css-code-editor, .modal-content.editor-mode .script-code-editor { height: 100%; resize: none; }
 </style>

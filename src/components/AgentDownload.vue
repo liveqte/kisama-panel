@@ -15,7 +15,7 @@ import {
 // ============ 配置区域 ============
 const GITHUB_CONFIG = ref({
   repo: AGENT_REPO,
-  branch: 'refs/tags/0.0.7', // 默认版本
+  branch: 'refs/tags/0.5.0', // 默认版本
 });
 
 // 文件路径映射
@@ -211,17 +211,17 @@ const compressedEcdsaB64 = computed(() => {
 const nodeNpxCmd = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '/* 请先在设置中配置 ECDSA 公钥 */';
   const ecies = props.globalConfig.eciesPublicKey || '/* 请先在设置中配置 ECIES 公钥 */';
-  return `export ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000\nnpx kisama-js`;
+  return `export ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000\nnpx kisama-agent`;
 });
 const nodeNpxCopyCmd = computed(() => {
-  return `export ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000\nnpx kisama-js`;
+  return `export ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000\nnpx kisama-agent`;
 });
 
 // 🟢 Node.js 方式三：独立模块嵌入代码
 const nodeEmbedCode = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '/* 请在设置中配置 ECDSA 公钥 */';
   const ecies = props.globalConfig.eciesPublicKey || '/* 请先在设置中配置 ECIES 公钥 */';
-  return `const { main } = require('kisama-js'); \nconst Options = { \n  PORT: 8000, \n  ECDSA_PUBLIC_KEY_PEM: '${ecdsa}', \n  ECIES_PUBLIC_KEY_PEM: '${ecies}' \n}; \nmain(Options).catch(err => console.error("kisama exit by:", err));`;
+  return `const { main } = require('kisama-agent'); \nconst Options = { \n  PORT: 8000, \n  ECDSA_PUBLIC_KEY_PEM: '${ecdsa}', \n  ECIES_PUBLIC_KEY_PEM: '${ecies}' \n}; \nmain(Options).catch(err => console.error("kisama exit by:", err));`;
 });
 
 // 🟢 Node.js 方式四：原一键命令与源码离线下载
@@ -238,23 +238,28 @@ const nodeCopyCmd = computed(() => {
 const pyPipCmd = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '# 请先在设置中配置 ECDSA 公钥';
   const ecies = props.globalConfig.eciesPublicKey || '# 请先在设置中配置 ECIES 公钥';
-  return `export ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000\npip install kisama\nkisama`;
+  return `export ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000\npip install kisama-agent\nkisama-agent`;
 });
 const pyPipCopyCmd = computed(() => {
-  return `export ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000\npip install kisama\nkisama`;
+  return `export ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000\npip install kisama-agent\nkisama-agent`;
 });
 
 // 🐍 Python 方式三：作为依赖模块嵌入 (对应Node.js逻辑)
 const pyEmbedCode = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '# 请在设置中配置 ECDSA 公钥';
   const ecies = props.globalConfig.eciesPublicKey || '# 请先在设置中配置 ECIES 公钥';
-  return `import os
+  return `# 1) 先在既有项目的 requirements.txt 中增加依赖
+# requirements.txt
+kisama-agent
+
+# 2) 再在既有项目代码中嵌入并调用入口函数
+import os
 import time
-import kisama.agent
+import kisama_agent.agent
 os.environ["KPORT"] = "8000"
 os.environ["ECDSA_PUBKEY"] = "${ecdsa}"
 os.environ["ECIES_PUBKEY"] = "${ecies}"
-kisama.agent.O0_fn_34()
+kisama_agent.agent.main()
 `;
 });
 
@@ -613,7 +618,7 @@ const copyCommand = (cmd: string) => {
               <div class="section-header">
                 <h4>🔌 方式三：作为依赖嵌入现有微服务项目</h4>
                 <p class="desc">
-                  ⚠️ 提示：请先确保在您既有项目的 <code>package.json</code> 依赖中手动添加并执行 <code>"kisama-js": "latest"</code> 安装。
+                  ⚠️ 提示：请先确保在您既有项目的 <code>package.json</code> 依赖中手动添加并执行 <code>"kisama-agent": "latest"</code> 安装。
                 </p>
               </div>
               <div class="code-block">
@@ -671,7 +676,6 @@ const copyCommand = (cmd: string) => {
               </button>
             </div>
 
-            <!-- ⚠️ 方式二（pip 一键启动）与方式三（依赖模块嵌入）暂时失效，先下架；恢复时取消本段注释
             <hr class="divider" />
 
             <div class="download-section">
@@ -690,14 +694,16 @@ const copyCommand = (cmd: string) => {
             <div class="download-section">
               <div class="section-header">
                 <h4>🔌 方式三：作为依赖模块嵌入现有 Python 项目</h4>
-                <p class="desc">在既有 Python 项目中通过模块方式引用，利用内部作用域注入上下文并调用入口主函数。</p>
+                <p class="desc">
+                  在既有 Python 项目中通过模块方式引用，利用内部作用域注入上下文并调用入口主函数。
+                  <br />⚠️ 提示：请先在既有项目的 <code>requirements.txt</code> 中增加 <code>kisama-agent</code> 依赖，并执行 <code>pip install -r requirements.txt</code> 安装。
+                </p>
               </div>
               <div class="code-block">
                 <code class="command-text">{{ pyEmbedCode }}</code>
                 <button class="btn secondary btn-sm copy-btn" @click="copyCommand(pyEmbedCode)">复制脚本</button>
               </div>
             </div>
-            -->
 
             <hr class="divider" />
 

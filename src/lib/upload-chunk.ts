@@ -3,6 +3,7 @@
 // 双通道分块上传引擎（FileManager.vue 文件管理器与 update.ts agent 自更新
 // 两条上传链路共用，勿在调用方各自硬编码）
 import type { AgentClient } from './agent-client';
+import type { NodeRelayMode } from '../types';
 import { readProxyConfig } from './proxy-health';
 import { withRetry } from './retry';
 
@@ -17,10 +18,14 @@ const UPLOAD_CHUNK_PROXY = 1 * 1024 * 1024;
 const UPLOAD_CHUNK_DIRECT = 2 * 1024 * 1024;
 
 /**
- * 按全局中转开关返回当前应使用的上传分块大小（字节）。
- * 开启中转返回 1MB，直连返回 2MB。
+ * 按节点级中转模式与全局中转开关返回当前应使用的上传分块大小（字节）。
+ * 节点级模式优先（force 必过中转返回 1MB、direct 必直连返回 2MB），
+ * auto/缺省跟随全局中转开关：开启中转返回 1MB，直连返回 2MB。
+ * 依据必须与 agent-client 实际选路一致，否则大文件分块会以直连块大小压向中转链路（504 风险）。
  */
-export function getUploadChunkSize(): number {
+export function getUploadChunkSize(relayMode?: NodeRelayMode): number {
+  if (relayMode === 'force') return UPLOAD_CHUNK_PROXY;
+  if (relayMode === 'direct') return UPLOAD_CHUNK_DIRECT;
   try {
     if (typeof window !== 'undefined') {
       if (readProxyConfig()?.enabled) {
@@ -116,7 +121,8 @@ export async function uploadFileInChunks(
 ): Promise<void> {
   const totalSize = fileBlob.size;
   const { path, filename } = parsePathAndFilename(targetFullPath);
-  const currentChunkSize = getUploadChunkSize();
+  // 分块大小与客户端实际选路对齐（节点级 relayMode 优先于全局开关）
+  const currentChunkSize = getUploadChunkSize(client.relayMode);
 
   if (totalSize <= currentChunkSize) {
     // 【小文件闪传模式】

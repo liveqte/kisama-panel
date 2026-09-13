@@ -7,11 +7,13 @@
 
 import type { AiAction, AiActionResult, AiNavigatePanel } from './types';
 import { SENSITIVE_RE } from './types';
+import type { AgentNode } from '../../types';
 import { getAiBridge, type AiNodePanelName } from './bridge';
 import { useNodes } from '../../composables/useNodes';
+import { useRecycleBin } from '../../composables/useRecycleBin';
 import { useNotificationCenter } from '../../composables/useNotificationCenter';
 import { injectCustomStyle, injectCustomScript } from '../runtime-inject';
-import { readProxyConfig } from '../proxy-health';
+import { readProxyConfig, probeDomains } from '../proxy-health';
 
 const MAX_PLAN_STEPS = 12;
 const STEP_DELAY_MS = 280;
@@ -116,6 +118,15 @@ function apiInspectCustomAssets(args: Record<string, any>): AiActionResult {
   const aliases = Array.isArray(args?.aliases) ? args.aliases.map(String) : [];
   const scope = ['all', 'script', 'style', 'dom'].includes(String(args?.scope)) ? String(args.scope) : 'all';
   if (!query && !aliases.length) throw new Error('inspectCustomAssets 需要 args.query（目标关键词）或 args.aliases（代码标识别名）');
+  // 🚧 闸门外调用一律拒绝（自纠型错误）：探针只服务于删除/清理任务的前置检查。
+  // 实测模型会把"未发现"观察当最终答案停手，新增任务因此什么都没写入——
+  // 用 ok:false 把模型打回正确路径：新增→直接写入；查询→读取全文或如实回答
+  if (!customAssetReadGate) {
+    return {
+      ok: false,
+      error: 'inspectCustomAssets 仅用于删除/关闭/清理资产任务的前置检查，当前任务不是删除类任务，本次调用被拒绝。若用户要求新增/注入：直接调用 setCustomScript 或 setCustomStyle（merge:true）写入即可；若用户在查询：调用 getCustomScript/getCustomStyle 读取后如实回答。',
+    };
+  }
   const terms = customAssetTerms(query, aliases);
   const script = readCustom('kisama_custom_script');
   const style = readCustom('kisama_custom_style');
@@ -142,9 +153,13 @@ function apiInspectCustomAssets(args: Record<string, any>): AiActionResult {
   const known: string[] = [];
   if (terms.some(t => ['snow', 'snowflake', 'snow-canvas'].includes(t.toLocaleLowerCase()))) known.push(`snow/snowflake:${scriptHits + styleHits + domHits > 0 ? '可能存在' : '未发现'}`);
   if (terms.some(t => ['music-player', 'aplayer', 'audio', 'soundhelix'].includes(t.toLocaleLowerCase()))) known.push(`music-player/aplayer/audio:${scriptHits + styleHits + domHits > 0 ? '可能存在' : '未发现'}`);
+  // 未命中提示按任务类型区分：删除类（有闸门）→ 停止修改；非闸门场景（新增前查重）→ 可直接写入
+  const missHint = customAssetReadGate
+    ? '未发现目标，不应继续读取全文或修改'
+    : '未发现同名既有资产：若是新增/注入任务，直接 setCustomScript/setCustomStyle 写入即可（注意避免重复添加同款）';
   return {
     ok: true,
-    observed: `资产探针「${query || aliases[0]}」：脚本${script.length}字符，样式${style.length}字符；${hitParts || '未扫描'}；${matched ? '发现目标候选，可读取对应范围并编辑' : '未发现目标，不应继续读取全文或修改'}${known.length ? `；${known.join('，')}` : ''}`,
+    observed: `资产探针「${query || aliases[0]}」：脚本${script.length}字符，样式${style.length}字符；${hitParts || '未扫描'}；${matched ? '发现目标候选，可读取对应范围并编辑' : missHint}${known.length ? `；${known.join('，')}` : ''}`,
     meta: { assetProbe: true, query, aliases, scope, matched, scriptMatched, styleMatched, domMatched, scriptHits, styleHits, domHits, scriptLength: script.length, styleLength: style.length },
   };
 }
@@ -513,6 +528,184 @@ async function apiAddNodes(args: Record<string, any>): Promise<AiActionResult> {
   return { ok: true, observed: parts.join(' | ') };
 }
 
+/** 🗄️ 批量移入回收站（软删除）：nodes 为精确名称/id，先用 getNodeList 查名单，不接受筛选条件 */
+async function apiRemoveNodes(args: Record<string, any>): Promise<AiActionResult> {
+  const list = Array.isArray(args?.nodes) ? args.nodes.map(String) : [];
+  if (!list.length) throw new Error('removeNodes 需要 args.nodes 数组（节点名称或 id，精确匹配；先用 getNodeList 查准确名单）');
+  if (list.length > MAX_BATCH_NODES) throw new Error(`单次最多移除 ${MAX_BATCH_NODES} 个节点`);
+  const { nodes, deleteNode } = useNodes();
+  const okNames: string[] = [];
+  const fails: string[] = [];
+  for (const t of list) {
+    if (aborted) break;
+    const target = String(t).trim();
+    const node = nodes.value.find(n => n.name === target || n.id === target);
+    if (!node) { fails.push(`${target}: 未找到（名称/id 需精确匹配）`); continue; }
+    deleteNode(node.id);
+    okNames.push(node.name);
+  }
+  const parts = [`已移入回收站 ${okNames.length}/${list.length} 个节点（误删可用 restoreNodes 恢复）`];
+  if (okNames.length) parts.push(`成功: ${okNames.join(', ')}`);
+  if (fails.length) parts.push(`失败: ${fails.join('; ')}`);
+  if (!okNames.length && fails.length) return { ok: false, error: parts.join(' | ') };
+  return { ok: true, observed: parts.join(' | ') };
+}
+
+/** 🗄️ 回收站清单（只读）：删除任务核对结果 / 恢复前查准确名称 */
+function apiListRecycleBin(): AiActionResult {
+  const { recycledNodes } = useRecycleBin();
+  if (!recycledNodes.value.length) return { ok: true, observed: '回收站为空' };
+  const lines = recycledNodes.value.map(n =>
+    `- ${n.name} | ${n.domain} | id=${n.id} | 冻结于 ${new Date(n.deletedAt).toLocaleString()}`
+  );
+  return { ok: true, observed: `回收站共 ${recycledNodes.value.length} 个冻结节点：\n${lines.join('\n')}` };
+}
+
+/** 🗄️ 从回收站恢复：编排与回收站 UI 一致（取出冻结副本 → 写回活跃列表；同 id 已在列表则仅清冻结副本） */
+async function apiRestoreNodes(args: Record<string, any>): Promise<AiActionResult> {
+  const list = Array.isArray(args?.nodes) ? args.nodes.map(String) : [];
+  if (!list.length) throw new Error('restoreNodes 需要 args.nodes 数组（回收站中的节点名称或 id，可先 listRecycleBin 查询）');
+  if (list.length > MAX_BATCH_NODES) throw new Error(`单次最多恢复 ${MAX_BATCH_NODES} 个节点`);
+  const { recycledNodes, takeFromRecycleBin } = useRecycleBin();
+  const { restoreNode } = useNodes();
+  const okParts: string[] = [];
+  const fails: string[] = [];
+  for (const t of list) {
+    if (aborted) break;
+    const target = String(t).trim();
+    const frozen = recycledNodes.value.find(n => n.name === target || n.id === target);
+    if (!frozen) { fails.push(`${target}: 回收站中未找到`); continue; }
+    const taken = takeFromRecycleBin(frozen.id);
+    if (!taken) { fails.push(`${target}: 取出冻结副本失败`); continue; }
+    if (restoreNode(taken)) okParts.push(taken.name);
+    else okParts.push(`${taken.name}(已在活跃列表，仅清除冻结副本)`);
+  }
+  const parts = [`已恢复 ${okParts.length}/${list.length} 个节点（恢复后为离线状态，可用 syncNode 重连）`];
+  if (okParts.length) parts.push(`成功: ${okParts.join(', ')}`);
+  if (fails.length) parts.push(`失败: ${fails.join('; ')}`);
+  if (!okParts.length && fails.length) return { ok: false, error: parts.join(' | ') };
+  return { ok: true, observed: parts.join(' | ') };
+}
+
+/**
+ * 🌐 修改中转池配置（增删域名/启停/allSites）：校验规则镜像设置页（https:// 前缀、去重、启用需非空池），
+ * 写入后立即 probeDomains 实测探活回写绿灯池（全灭降级全量池，与后台探测策略一致）——
+ * 不走 probeProxyPoolHealth 以绕开 10s 冷却，保证结果确定
+ */
+async function apiUpdateProxyPool(args: Record<string, any>): Promise<AiActionResult> {
+  const add = Array.isArray(args?.add) ? args.add.map(String) : [];
+  const remove = Array.isArray(args?.remove) ? args.remove.map(String) : [];
+  const enabled = typeof args?.enabled === 'boolean' ? args.enabled : undefined;
+  const allSites = typeof args?.allSites === 'boolean' ? args.allSites : undefined;
+  if (!add.length && !remove.length && enabled === undefined && allSites === undefined) {
+    throw new Error('updateProxyPool 至少需要一项变更：add / remove / enabled / allSites');
+  }
+  const badAdd = add.map(s => s.trim()).filter(d => d && !/^https:\/\//.test(d));
+  if (badAdd.length) throw new Error(`中转域名必须以 https:// 开头: ${badAdd.join(', ')}`);
+
+  const prev = readProxyConfig() || { enabled: false, domains: [] as string[] };
+  const domains = [...(Array.isArray(prev.domains) ? prev.domains : [])];
+  for (const raw of add) {
+    const d = raw.trim().replace(/\/+$/, '');
+    if (d && !domains.includes(d)) domains.push(d);
+  }
+  const removeNotes: string[] = [];
+  for (const raw of remove) {
+    const d = raw.trim().replace(/\/+$/, '');
+    const idx = domains.indexOf(d);
+    if (idx === -1) removeNotes.push(`${d}: 池中不存在（跳过）`);
+    else domains.splice(idx, 1);
+  }
+  if ((enabled ?? prev.enabled) === true && domains.length === 0) {
+    throw new Error('中转池为空时不能启用（enabled=true），请先 add 至少一个 https:// 域名');
+  }
+  // 旧绿灯池与新池取交集防残留已移除域名；探活后覆盖
+  let healthy = (Array.isArray(prev.healthyDomains) ? prev.healthyDomains : []).filter(d => domains.includes(d));
+  const nextEnabled = enabled ?? !!prev.enabled;
+  const nextAllSites = allSites ?? !!prev.allSites;
+  const writeCfg = () => localStorage.setItem('kisama_proxy_config',
+    JSON.stringify({ enabled: nextEnabled, allSites: nextAllSites, domains, healthyDomains: healthy }));
+  writeCfg();
+
+  let degradeNote = '';
+  if (nextEnabled && domains.length) {
+    const alive = await probeDomains(domains);
+    const aliveDomains = domains.filter(d => alive[d]);
+    if (aliveDomains.length) {
+      healthy = aliveDomains;
+    } else {
+      // 全灭平滑降级回全量池（与后台探测策略一致）——必须显式标注，否则模型/用户会把降级误读成"全部绿灯"
+      healthy = [...domains];
+      degradeNote = `⚠️ 实测探活 0/${domains.length} 全部不可达（域名无效或探针无法透传），绿灯池为降级回退的全量池而非真实存活`;
+    }
+    writeCfg();
+  }
+  const parts = [
+    `中转池已更新: enabled=${nextEnabled}, allSites=${nextAllSites}, 共 ${domains.length} 站`,
+    add.length ? `新增: ${add.join(', ')}` : '',
+    remove.length ? `移除: ${removeNotes.length ? removeNotes.join('; ') : '完成'}` : '',
+    `绿灯池(${healthy.length}): ${healthy.join(', ') || '(无)'}`,
+    degradeNote,
+  ].filter(Boolean);
+  return { ok: true, observed: `${parts.join('；')}。可用 listProxies 复核${degradeNote ? '。请注意如实向用户转述降级情况，不要说成全部可用' : ''}` };
+}
+
+/**
+ * ✏️ 修改节点连接信息（域名/名称/密钥/无痕模式）：镜像 App.vue 编辑提交规则——
+ * 换 domain 时刚性重置 createdAt 并作废 shz 动态隧道缓存，且立即走 agent-client
+ * 底层加密连接重连验证（等价用户手动编辑后刷新）；仅改名/开关不重连
+ */
+async function apiUpdateNodes(args: Record<string, any>): Promise<AiActionResult> {
+  const list = Array.isArray(args?.nodes) ? args.nodes : [];
+  if (!list.length) throw new Error('updateNodes 需要 args.nodes 数组（每项必须含 node 字段定位节点）');
+  if (list.length > MAX_BATCH_NODES) throw new Error(`单次最多修改 ${MAX_BATCH_NODES} 个节点`);
+  const { nodes, updateNode, syncNodeBaseInfo } = useNodes();
+  const parts: string[] = [];
+  let failCount = 0;
+  for (const item of list) {
+    if (aborted) break;
+    const target = String(item?.node ?? '').trim();
+    if (!target) { parts.push('❌ 缺少 node 字段（节点名称或 id）'); failCount++; continue; }
+    const node = nodes.value.find(n => n.name === target || n.id === target);
+    if (!node) { parts.push(`❌ ${target}: 未找到（名称/id 需精确匹配，可先 getNodeList 查询）`); failCount++; continue; }
+
+    const updates: Partial<AgentNode> = {};
+    if (item.name !== undefined && String(item.name).trim()) updates.name = String(item.name).trim();
+    if (item.incognitoMode !== undefined) updates.incognitoMode = !!item.incognitoMode;
+    if (item.eciesPrivateKey !== undefined) updates.eciesPrivateKey = String(item.eciesPrivateKey).trim() || undefined;
+    if (item.ecdsaPrivateKey !== undefined) updates.ecdsaPrivateKey = String(item.ecdsaPrivateKey).trim() || undefined;
+    if (item.domain !== undefined) {
+      const cleanDomain = String(item.domain).trim().replace(/\/+$/, '');
+      const originalDomain = (node.domain || '').trim().replace(/\/+$/, '');
+      if (cleanDomain && cleanDomain !== originalDomain) {
+        updates.domain = cleanDomain;
+        updates.createdAt = Date.now();
+        updates.resolvedUrl = undefined;
+      }
+    }
+    const changedKeys = Object.keys(updates);
+    if (!changedKeys.length) { parts.push(`⚠️ ${node.name}: 没有实际变更（域名为空或与原值相同）`); continue; }
+    updateNode(node.id, updates);
+
+    if (updates.domain !== undefined) {
+      try {
+        await syncNodeBaseInfo(node.id);
+        const after = nodes.value.find(n => n.id === node.id);
+        parts.push(`✅ ${node.name}: 域名 → ${updates.domain}，重连完成（${node.status || 'unknown'} → ${after?.status || 'unknown'}）`);
+      } catch (e: any) {
+        const after = nodes.value.find(n => n.id === node.id);
+        parts.push(`⚠️ ${node.name}: 域名已更新为 ${updates.domain}，但重连失败（${e?.message || String(e)}），当前状态 ${after?.status || 'unknown'}`);
+        failCount++;
+      }
+    } else {
+      parts.push(`✅ ${node.name}: 已更新 ${changedKeys.join('/')}`);
+    }
+  }
+  const okCount = parts.filter(p => p.startsWith('✅')).length;
+  if (!okCount && failCount) return { ok: false, error: parts.join(' | ') };
+  return { ok: true, observed: parts.join(' | ') };
+}
+
 function apiGetNodeList(): AiActionResult {
   const { nodes } = useNodes();
   // 按状态分组、非在线组排最前：小模型在 35 行无序长列表里逐行筛 offline 会漏读
@@ -619,7 +812,15 @@ function apiEditCustom(
     if (eIdx === -1) {
       throw new Error(`searchEnd 片段在 searchStart 之后未找到: ${searchEnd.slice(0, 60)}（注意 searchEnd 取该段自身的收尾锚点，如 </script>，不要取整段结尾）`);
     }
+    const removedSeg = existing.slice(sIdx, eIdx + searchEnd.length);
     const final = existing.slice(0, sIdx) + existing.slice(eIdx + searchEnd.length);
+    // 🛡️ 配平防线（样式）：块删除从规则中间切入/切出会留下孤儿片段（如残留 "peat: no-repeat; }"），
+    //    破坏其后所有规则的解析——编辑后必须仍然配平，否则拒绝落盘并指引修复
+    if (key === 'kisama_custom_style' && !cssBraceBalanced(final)) {
+      throw new Error(`🛡️ 本次编辑后的样式花括号不平衡（多余的 } 或误删了半条规则）。常见原因：searchStart/searchEnd 锚点从一条规则中间切入/切出——先 getCustomStyle 检查锚点附近原文，把锚点对齐到完整规则的边界后重试；若编辑前样式本身已失衡，先修复失衡再做其他编辑`);
+    }
+    // 🧹 先清理被删除挂件遗留在页面上的孤儿元素（canvas/播放器容器等），再重注入剩余内容
+    const orphanIds = key === 'kisama_custom_script' ? removeOrphanedArtifacts(removedSeg) : [];
     writeCustom(key, final);
     reinject(final);
     // 🛡️ 删除类自动复核：目标片段必须从存储与注入元素双双消失，杜绝"删了但还挂载着"的谎报
@@ -631,7 +832,7 @@ function apiEditCustom(
     if (gone) return { ok: false, error: `🛡️ 删除自检失败：${gone}。请重试或换用整份重写` };
     return {
       ok: true,
-      observed: `已删除${label}中「${searchStart.slice(0, 30)}…」至「${searchEnd.slice(0, 30)}」的整段并实时生效（${label}现为 ${final.length} 字符，写入自检通过：存储一致、目标片段已从注入元素消失）`,
+      observed: `已删除${label}中「${searchStart.slice(0, 30)}…」至「${searchEnd.slice(0, 30)}」的整段并实时生效（${label}现为 ${final.length} 字符，写入自检通过：存储一致、目标片段已从注入元素消失${orphanIds.length ? `；已同步清理遗留页面元素: #${orphanIds.join(', #')}` : ''}）`,
     };
   }
 
@@ -655,6 +856,10 @@ function apiEditCustom(
     throw new Error(`search 片段命中 ${count} 处，请扩大片段范围使其唯一后重试，或加 args.all:true 全部替换`);
   }
   const final = args?.all ? existing.split(search).join(replace) : existing.replace(search, replace);
+  // 🛡️ 配平防线（样式）：局部替换可能吞掉半条规则的括号，编辑后必须仍然配平
+  if (key === 'kisama_custom_style' && !cssBraceBalanced(final)) {
+    throw new Error(`🛡️ 本次编辑后的样式花括号不平衡（替换片段可能吞掉了规则的 { 或 }）。请扩大 search 到完整语义单元后重试；若编辑前样式本身已失衡，先修复失衡再做其他编辑`);
+  }
   writeCustom(key, final);
   reinject(final);
   // 🛡️ 替换类自动复核：持久化读回 + 注入元素一致性
@@ -695,6 +900,23 @@ function cssBraceBalanced(css: string): boolean {
     }
   }
   return depth === 0 && !inComment;
+}
+
+/**
+ * 🧹 删除挂件源码后清理遗留在页面上的孤儿产物（脚本直接 appendChild 到 body 的 canvas/播放器容器等）：
+ * 提取被删除片段中声明的 id="..." 并移除对应存活元素——否则脚本源已删、页面特效还在飘，
+ * goneMarkers 只核对注入容器覆盖不到这类遗留，模型会误判"已删除"
+ */
+function removeOrphanedArtifacts(deletedSegment: string): string[] {
+  const ids = [...deletedSegment.matchAll(/\bid=["']([A-Za-z][\w-]*)["']/g)].map(m => m[1]);
+  const removed: string[] = [];
+  for (const id of new Set(ids)) {
+    for (const el of Array.from(document.querySelectorAll(`[id="${id}"]`))) {
+      el.remove();
+      removed.push(id);
+    }
+  }
+  return [...new Set(removed)];
 }
 
 function apiSetCustomStyle(args: Record<string, any>): AiActionResult {
@@ -789,6 +1011,16 @@ async function runApi(action: Extract<AiAction, { type: 'api' }>): Promise<AiAct
       return withTimeout(apiProbeIpInfo(action.args || {}), API_TIMEOUT_MS, 'probeIpInfo');
     case 'addNodes':
       return withTimeout(apiAddNodes(action.args || {}), API_TIMEOUT_MS, 'addNodes');
+    case 'removeNodes':
+      return apiRemoveNodes(action.args || {});
+    case 'listRecycleBin':
+      return apiListRecycleBin();
+    case 'restoreNodes':
+      return apiRestoreNodes(action.args || {});
+    case 'updateProxyPool':
+      return withTimeout(apiUpdateProxyPool(action.args || {}), DEFAULT_TIMEOUT_MS, 'updateProxyPool');
+    case 'updateNodes':
+      return withTimeout(apiUpdateNodes(action.args || {}), API_TIMEOUT_MS, 'updateNodes');
     case 'clearNotifications':
       return apiClearNotifications();
     case 'inspectCustomAssets':
@@ -823,7 +1055,7 @@ async function runApi(action: Extract<AiAction, { type: 'api' }>): Promise<AiAct
     case 'editCustomScript':
       return apiEditCustom(action.args || {}, 'kisama_custom_script', injectCustomScript, '脚本');
     default:
-      throw new Error(`未知的 api: ${action.name}（可用: getNodeList/listProxies/syncNode/probeIpInfo/addNodes/clearNotifications/setCustomStyle/getCustomStyle/setCustomScript/getCustomScript）`);
+      throw new Error(`未知的 api: ${action.name}（可用: ${KNOWN_API_NAMES.join('/')}）`);
   }
 }
 
@@ -831,13 +1063,14 @@ async function runApi(action: Extract<AiAction, { type: 'api' }>): Promise<AiAct
 const KNOWN_API_NAMES = [
   'getNodeList', 'listNodes', 'listProxies', 'syncNode', 'probeIpInfo', 'addNodes', 'clearNotifications',
   'inspectCustomAssets', 'setCustomStyle', 'getCustomStyle', 'editCustomStyle', 'setCustomScript', 'getCustomScript', 'editCustomScript',
+  'removeNodes', 'listRecycleBin', 'restoreNodes', 'updateProxyPool', 'updateNodes',
 ] as const;
 
 /** 模型偶尔把 api 名直接写进 type 字段（如 {"type":"getCustomStyle"}），此处兜底改写为
  *  {"type":"api","name":...} —— 否则落进 default 分支报"未知动作类型"，白烧一轮往返。
  *  另：模型偶尔把 code/css 等参数写在动作顶层而非 args 内（args 变空对象导致"需要 args.code"
  *  连环失败），此处从顶层回收已知参数键。 */
-const API_ARG_KEYS = ['code', 'css', 'search', 'replace', 'searchStart', 'searchEnd', 'all', 'merge', 'force', 'node', 'proxy', 'nodes', 'query', 'aliases', 'scope'] as const;
+const API_ARG_KEYS = ['code', 'css', 'search', 'replace', 'searchStart', 'searchEnd', 'all', 'merge', 'force', 'node', 'proxy', 'nodes', 'query', 'aliases', 'scope', 'add', 'remove', 'enabled', 'allSites'] as const;
 export function normalizeAction(action: AiAction): AiAction {
   if (!action || typeof action !== 'object') return action;
   const raw = action as unknown as Record<string, any>;

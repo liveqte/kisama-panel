@@ -176,7 +176,7 @@ const apiTools: AiToolSchema[] = [
     type: 'function',
     function: {
       name: 'inspectCustomAssets',
-      description: '轻量检查自定义脚本/样式/安全 DOM 标识中是否可能存在目标组件，只返回字符数、命中数和范围，不返回代码全文。删除/关闭/清理脚本特效、播放器、动画等资产时必须先调用；未命中就直接告知目标不存在，不要再读取全文。',
+      description: '轻量检查自定义脚本/样式/安全 DOM 标识中是否已存在目标组件，只返回字符数、命中数和范围，不返回代码全文。⭐仅限删除/关闭/清理已有资产的任务先调用：此时未命中就直接告知用户目标不存在并结束，不读取全文、不做修改。新增/注入类任务（要加特效/播放器/挂件）严禁调用本工具，直接 setCustomScript 写入即可。',
       parameters: S('检查自定义资产', [], {
         query: str('用户要查找的目标关键词，如雪花、音乐播放器、鼠标特效'),
         aliases: { type: 'array', items: { type: 'string' }, description: '代码中可能使用的英文标识或别名，如 snow、snowflake、music-player' },
@@ -252,6 +252,71 @@ const apiTools: AiToolSchema[] = [
       }),
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'removeNodes',
+      description: '将节点批量移入回收站冻结保存（软删除，可随时用 restoreNodes 恢复）。用户说"冻结/收进回收站/移除/删掉节点"都指本工具——冻结=移入回收站，节点不会被彻底删除。nodes 必须是明确的节点名称或 id 数组（精确匹配，≤10 个/次）——不要凭猜测传名，先用 getNodeList 查出准确名单再调用；本工具不接受筛选条件。',
+      parameters: S('批量移入回收站', ['nodes'], {
+        nodes: { type: 'array', items: { type: 'string' }, description: '节点名称或 id 数组（≤10 个，精确匹配 getNodeList 返回的名称）' },
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'listRecycleBin',
+      description: '读取回收站中冻结节点的清单（名称/域名/id/冻结时间）。删除任务后用它核对结果；恢复前用它查准确名称。',
+      parameters: S('读取回收站'),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'restoreNodes',
+      description: '从回收站恢复节点到活跃列表（≤10 个/次）。nodes 为回收站中的节点名称或 id（精确匹配，建议先 listRecycleBin 查准确名称）。恢复后状态为离线，需要重连时再调 syncNode。',
+      parameters: S('从回收站恢复', ['nodes'], {
+        nodes: { type: 'array', items: { type: 'string' }, description: '回收站中的节点名称或 id 数组（≤10 个）' },
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'updateProxyPool',
+      description: '修改中转池配置（增删中转域名/启停/allSites），写后立即实测探活并回写绿灯池。与 listProxies 搭配：先读后改，改后复核。add 的域名必须 https:// 开头；remove 按域名精确匹配；enabled=true 时池内至少要有一个域名。',
+      parameters: S('修改中转池配置', [], {
+        add: { type: 'array', items: { type: 'string' }, description: '要添加的中转域名（https:// 开头，自动去尾斜杠/去重）' },
+        remove: { type: 'array', items: { type: 'string' }, description: '要移除的中转域名（与池内写法一致，精确匹配）' },
+        enabled: { type: 'boolean', description: '是否启用全局中转' },
+        allSites: { type: 'boolean', description: '是否中转全部站点（含 HTTPS 节点，不含 PHP 反代节点）' },
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'updateNodes',
+      description: '修改节点连接信息（≤10 个/次）：改名称/域名/密钥/无痕模式。改 domain 会作废 shz 动态隧道缓存，并立即用 agent 底层加密连接重连验证（回报状态变化）；只改名称则不重连。用户说"节点换 IP 了/换地址了"即改 domain。node 字段定位节点（名称或 id，精确匹配）。',
+      parameters: S('修改节点信息', ['nodes'], {
+        nodes: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              node: { type: 'string', description: '要修改的节点名称或 id' },
+              name: { type: 'string', description: '新名称（可选）' },
+              domain: { type: 'string', description: '新域名/连接地址（可选；变更后自动重连验证）' },
+              ecdsaPrivateKey: { type: 'string', description: '新 ECDSA 私钥（可选）' },
+              eciesPrivateKey: { type: 'string', description: '新 ECIES 私钥（可选）' },
+              incognitoMode: { type: 'boolean', description: '无痕模式开关（可选）' },
+            },
+            required: ['node'],
+          },
+        },
+      }),
+    },
+  },
 ];
 
 export const AI_TOOLS: AiToolSchema[] = [...uiTools, ...apiTools];
@@ -261,6 +326,7 @@ export const MUTATION_TOOLS = new Set([
   'input', 'clear', 'click', 'navigate', 'theme',
   'syncNode', 'probeIpInfo', 'addNodes', 'clearNotifications',
   'setCustomStyle', 'editCustomStyle', 'setCustomScript', 'editCustomScript',
+  'removeNodes', 'restoreNodes', 'updateProxyPool', 'updateNodes',
 ]);
 
 /** 工具名 → 是否内容型读取（观察不截断） */
@@ -271,7 +337,7 @@ export const ASSET_PROBE_TOOL = 'inspectCustomAssets';
 
 /** 工具名 → 执行超时（ms） */
 export function toolTimeoutMs(name: string): number {
-  if (['syncNode', 'probeIpInfo', 'addNodes'].includes(name)) return 180_000;
+  if (['syncNode', 'probeIpInfo', 'addNodes', 'updateNodes'].includes(name)) return 180_000;
   return 15_000;
 }
 
@@ -290,6 +356,18 @@ export function describeTool(name: string, args: Record<string, any>): string {
     case 'theme': return `切换到${args.mode === 'dark' ? '深色' : '浅色'}模式`;
     case 'wait': return `等待 ${args.ms ?? 600}ms`;
     case 'answer': return '💬 回复用户';
+    case 'removeNodes': return `移入回收站 ${(Array.isArray(args.nodes) ? args.nodes : []).join('、')}`;
+    case 'restoreNodes': return `从回收站恢复 ${(Array.isArray(args.nodes) ? args.nodes : []).join('、')}`;
+    case 'updateProxyPool': {
+      const ops = [
+        Array.isArray(args.add) && args.add.length ? `+${args.add.join(',')}` : '',
+        Array.isArray(args.remove) && args.remove.length ? `-${args.remove.join(',')}` : '',
+        args.enabled !== undefined ? `enabled=${args.enabled}` : '',
+        args.allSites !== undefined ? `allSites=${args.allSites}` : '',
+      ].filter(Boolean).join(' ');
+      return `修改中转池 ${ops}`;
+    }
+    case 'updateNodes': return `修改节点 ${(Array.isArray(args.nodes) ? args.nodes : []).map((n: any) => n?.node ?? '?').join('、')}`;
     default: {
       const a = JSON.stringify(args ?? {});
       return `调用 ${name}(${a.length > 120 ? a.slice(0, 120) + '…' : a})`;

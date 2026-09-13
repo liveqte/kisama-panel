@@ -32,3 +32,4 @@ dist-ssr
 # Local-only files (do not track)
 UPDATE.md
 publish.ps1
+发布.bat

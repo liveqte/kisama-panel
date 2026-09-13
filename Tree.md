@@ -21,15 +21,16 @@ src/
 │   ├── ArgoTunnel.vue               # 🧩 Argo 临时隧道管理：节点内网端口映射为 trycloudflare 公网域名
 │   ├── DialogModal.vue              # 🧩 通用对话框：modal(居中)/drawer(右抽屉)/fullscreen 三形态、showFooter/danger 选项、
 │   │                                #    header-actions 插槽（标题栏右侧按钮位）、标题/内容插槽/确认取消按钮的标准弹窗外壳（z-index 走全局变量）
-│   ├── FileManager.vue              # 🧩 节点文件管理器：浏览/上传(共享分块引擎)/下载/删除/剪切复制(共用目录选择器)/新建，
+│   ├── FileManager.vue              # 🧩 节点文件管理器：浏览/上传(共享分块引擎)/下载/删除/剪切复制(共用目录选择器)/压缩解压(右键菜单+版本门控)/新建，
 │   │                                #    新建文件与内容编辑弹窗支持全屏切换、代码编辑器式行号栏(滚动同步)及行数/字符数统计
 │   ├── FileViewer.vue               # 🧩 多媒体全屏预览：图片缩放、视频音频播放（按扩展名自动分流）
 │   ├── NodeCard.vue                 # 🧩 节点卡片视图：单节点状态/操作入口（终端/文件/任务/AI/隧道/升级），
 │   │                                #    元信息函数由 lib/node-meta 提供，国旗状态由 prop 只读下发
 │   ├── NodeFilterSort.vue           # 🧩 筛选栏：搜索、在线筛选、卡片/表格切换、排序、保留IP信息、🔃全部同步小按钮
-│   ├── NodeForm.vue                 # 🧩 添加/编辑节点表单：域名、双密钥、无痕模式等高级项
+│   ├── NodeForm.vue                 # 🧩 添加/编辑节点表单：域名、双密钥、无痕模式、节点级网络中转模式等高级项
+│   │                                #    （高级设置双列布局、底部按钮粘性常显——内容超高也免滚动直达操作按钮）
 │   ├── NodeList.vue                 # 🧩 节点列表容器：卡片/表格分发、国旗状态统一下发、加载骨架屏、空状态三步引导
-│   ├── NodePreview.vue              # 🧩 节点悬浮预览卡：悬停卡片时展示详细信息
+│   ├── NodePreview.vue              # 🧩 节点悬浮预览卡：悬停卡片时展示详细信息（z-index 走 --z-preview，低于一切弹层——弹窗/抽屉/确认框打开时被盖住）
 │   ├── NodeTable.vue                # 🧩 节点表格视图：紧凑列布局的全量节点操作表（与 NodeCard 共享 lib/node-meta）
 │   ├── Setting.vue                  # 🧩 全局设置弹窗四 Tab：🔐密钥 / ⚙️通用(中转池+看板发布) / 🎨样式美化 / ⚡脚本注入
 │   ├── TaskManager.vue              # 🧩 节点任务管理：启动(onetime)与定时(cron)任务的查看/编辑/日志
@@ -58,7 +59,8 @@ src/
 │   ├── agent-client.ts              # 🔧 Agent 客户端 SDK：ECDSA P-256 签名认证 + AES-GCM 请求加密 + ECIES 响应解密、
 │   │                                #    明文模式自动嗅探、`#` 反代语法(x-target-host)、共享中转调度 pickProxyTunnelFor、
 │   │                                #    forceProxy 指定中转(AI 助手专用)、createClientForNode 客户端工厂(resolvedUrl 优先于 domain)、
-│   │                                #    effectiveNodeDomain 连接域名收口、临时密钥授权、Argo 隧道接口、看板静态上报
+│   │                                #    effectiveNodeDomain 连接域名收口、临时密钥授权、Argo 隧道接口、看板静态上报、
+│   │                                #    HTTP 2xx 状态门禁(非 2xx 一律抛 AgentAPIError + extractErrorMessage 错误提取)
 │   ├── ai/                          # 🚀 AI 助手智能体三件套（眼/手/脑，悬浮面板的引擎层）
 │   │   ├── bridge.ts                #    开窗窄桥：App.vue 注册 openPanel/openSettings/setTheme 能力，executor 间接调用避免循环依赖
 │   │   ├── executor.ts              #    手：动作执行器 —— click/input/clear/navigate/read/theme/wait 真实事件派发、

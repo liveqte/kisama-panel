@@ -334,14 +334,16 @@ const displayIpv6 = computed(() => {
   display: flex;
   align-items: center;
   gap: 4px;
-  white-space: nowrap; 
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .truncate-os {
+  display: block; /* 覆盖 .info-item 的 flex：text-overflow 需要块级容器才能出省略号 */
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 90px; /* 防止超长系统文本把连接时间挤掉 */
-  flex-shrink: 1;
+  flex: 0 1 auto;
+  min-width: 0; /* 默认按内容展示，行宽不足时才收缩出省略号，其余项不会被挤掉 */
 }
 .meta-time {
   color: var(--muted);

@@ -57,6 +57,7 @@ export function extractTags(text: string): string[] {
     'getCustomScript', 'getCustomStyle', 'inspectCustomAssets', 'syncNode', 'probeIpInfo', 'addNodes',
     'clearNotifications', 'getNodeList', 'listProxies', 'navigate', 'click', 'read', 'theme',
     'wait', 'input', 'answer',
+    'removeNodes', 'listRecycleBin', 'restoreNodes', 'updateProxyPool', 'updateNodes',
   ];
   for (const k of known) if (text.includes(k)) tags.add(k);
   const segments = text.split(/[，。！？；、,.!?;:：\s()（）“”"']+/).filter(Boolean);
@@ -123,7 +124,7 @@ const SEED_LESSONS: Array<Omit<AiLesson, 'id' | 'ts' | 'count'>> = [
   { tags: ['样式', 'editCustomStyle'], fail: 'search 片段未命中或命中多处，空格/换行与原文不一致', fix: 'search 必须唯一命中且取完整语义单元；命中多处加 all:true；追加新规则用 setCustomStyle merge:true', ok: true },
   { tags: ['位置', '修正', 'offsetParent'], fail: '改了 CSS 但元素没回到视口原位置（fixed 元素被带 transform/filter 的祖先劫持包含块）', fix: '写规则前先 read 目标元素诊断几何；用视口单位锚回：垂直 top:50vh，水平 right:calc((100% - 100vw)/2)；改完 read 复核 rect', ok: true },
   { tags: ['删除', '验证'], fail: 'read 已删除的元素报"元素不存在或不可见"被记 FAIL，误以为失败', fix: '这是删除成功的预期结果——read body 或复查快照确认该元素/特征不再出现，再答复成功', ok: true },
-  { tags: ['背景', '背景图'], fail: '追加同名 CSS 变量打不赢原主题带 !important 的拦截规则', fix: '用 editCustomStyle 精确替换原规则里的 url；或追加 html,body{background-image:url(…)!important} 直接属性覆盖；完成后 read body 复核背景图', ok: true },
+  { tags: ['背景', '背景图', '换背景'], fail: '换背景时既有规则替换成功，但样式里还残留（或又追加）其他背景规则——同优先级下样式表靠后的规则胜出，read body 实际显示的还是旧图；只核对存储文本就答复成功属于谎报', fix: '换背景收尾时样式里只允许保留一条生效背景规则：editCustomStyle 原地替换既有规则的 url，并删掉所有遗留/追加的背景规则与 --bg 变量规则；完成后必须 read body 复核 bg-img 已变成新 URL（计算证据）才算完成', ok: true },
   { tags: ['读取', 'getCustomScript'], fail: '脚本/样式全文较长时误以为被截断，反复重读同一内容烧轮次', fix: 'getCustomScript/getCustomStyle 的观察即全文（带「已截断」标记才是截断）；写入修改后重新读取确认结果（此时内容已变化，不算重复读取）', ok: true },
   { tags: ['删除', '多个', '音乐', 'inspectCustomAssets'], fail: '删除任务未先确认目标范围，直接读取脚本/样式全文或只删第一段就宣称完成', fix: '先用 inspectCustomAssets 轻量探测；未命中直接说明不存在且不读全文，命中后只读取匹配资源，逐段删除并依靠写后复核确认目标消失', ok: true },
   { tags: ['样式', '筛选栏', '半透明'], fail: '选择器按组件文件名猜类名（如组件 NodeFilterSort.vue 就写 .node-filter-sort/.filter-bar），规则匹配不到任何元素，写入/替换全部 ok 静默失败', fix: '先 read 容器锚点（如 [data-ai-id="ai-filter-bar"]）从返回的 class="..." 取真实类名写选择器；写后必须 read 元素核对 bg-color 等计算样式证据，只查存储文本不算完成', ok: true },
@@ -131,6 +132,8 @@ const SEED_LESSONS: Array<Omit<AiLesson, 'id' | 'ts' | 'count'>> = [
   { tags: ['磨砂', '透明', '节点列表'], fail: '容器和行各自设同色半透明背景（如都 rgba(x,0.65)），叠加合成不透明度≈0.88 视觉仍浑浊；大容器 read 时 bg-color 常被 300 字符截断截掉，复核盲区', fix: '只给最外层容器（.node-table-wrapper / .node-card）着色+backdrop-filter，内层（tbody tr）背景设 transparent 避免叠加；read 输出几何信息在前（bg-color 在前 300 字符内），大容器也能拿到背景证据', ok: true },
   { tags: ['背景', '换', '图片'], fail: '换背景任务连续替换多张候选图（写入都成功、无复核），用户全程看着屏幕背景反复闪烁，最后还转回第一张', fix: '换背景/换 url 一次替换到位：editCustomStyle 替换目标 → read 复核 bg-img 含新 URL → 收尾；想提供选项先列出描述让用户挑，选中后再写', ok: true },
   { tags: ['播放器', 'APlayer'], fail: 'MetingJS/自动解析歌单不可用，APlayer 没有 auto 参数', fix: 'APlayer 用直链 audio 数组 + fixed:true；CSS 用 <link> 引入；容器 createElement + appendChild 再传 container', ok: true },
+  { tags: ['新增', '加', '特效', '挂件', 'inspectCustomAssets'], fail: '新增挂件/特效任务先跑资产探针，看到"未发现"就把探针观察当最终结论直接停手，什么都没写入', fix: '新增/注入类任务不要调用 inspectCustomAssets，直接 setCustomScript {merge:true} 写入；探针只服务于删除/清理任务；写完必须验证挂件 DOM 真实存在再答复', ok: true },
+  { tags: ['冻结', '离线', '回收站', 'removeNodes'], fail: '"冻结离线节点"任务反复 getNodeList 却从不写入——面板把"移入回收站"叫"冻结"，模型没把冻结映射到 removeNodes', fix: '用户说冻结/收进回收站=removeNodes（软删除可恢复）：先 getNodeList 按状态分组拿 offline 名单，再显式传给 removeNodes，最后 listRecycleBin 核对', ok: true },
 ];
 
 let seeded = false;

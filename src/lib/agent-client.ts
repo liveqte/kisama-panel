@@ -13,7 +13,7 @@ import type { AgentProtoScheme } from './proto-detect';
 import { getProtoScheme, saveProtoScheme, clearProtoScheme } from './proto-detect';
 import { readProxyConfig } from './proxy-health';
 import { b64ToBytes, bytesToB64, bytesToHex } from './b64';
-import type { AgentNode } from '../types';
+import type { AgentNode, NodeRelayMode } from '../types';
 
 // ==================== 中转选路共享调度 ====================
 
@@ -34,22 +34,33 @@ export function normalizeProxyHost(domain: string): string {
  * 🔥 核心反自吃策略：自己不能中转自己 —— 候选池中与被访问节点自身域名相同的中转站直接剔除；
  *    即使配置了「中转全部站点（含 HTTPS）」且候选池只剩自己，也绝不选中，找不到别的中转站就降级直连。
  * opts.alwaysTunnel：跳过 allSites/HTTPS 门禁强制走中转（保留给特殊场景，默认关闭与实例语义一致）
+ * opts.ignoreGlobalSwitch：越过全局中转开关（enabled=false 时仍可用池子选路），
+ *     仅供节点级「强制中转」场景使用，其余场景禁止传（保持全局门禁语义）
+ * opts.relayMode：节点级三态中转模式 —— 'direct' 强制直连（优先级最高，即使全局中转开启）；
+ *     'force' 强制走中转池（等价 alwaysTunnel + ignoreGlobalSwitch，适用于证书无效的 HTTPS 节点）；
+ *     'auto'/缺省：跟随全局开关与 allSites 门禁。自中转剔除对三种模式一律生效。
  */
 export function pickProxyTunnelFor(
   targetUrl: string,
-  opts?: { alwaysTunnel?: boolean }
+  opts?: { alwaysTunnel?: boolean; ignoreGlobalSwitch?: boolean; relayMode?: NodeRelayMode }
 ): string | null {
   try {
     if (typeof window === 'undefined') return null;
+    // 🚫 节点级强制直连：即使全局中转开启也不走中转
+    if (opts?.relayMode === 'direct') return null;
+    // 🔁 节点级强制中转 = 越过全局开关 + 跳过 HTTPS/allSites 门禁（自中转剔除仍生效）
+    const alwaysTunnel = !!opts?.alwaysTunnel || opts?.relayMode === 'force';
+    const ignoreGlobalSwitch = !!opts?.ignoreGlobalSwitch || opts?.relayMode === 'force';
     const parsed = readProxyConfig();
     if (!parsed) return null;
     // 优先提取健康的绿灯站点池，如果全灭则降级回总池
     const targetPool = Array.isArray(parsed.healthyDomains) ? parsed.healthyDomains : parsed.domains;
 
-    if (!parsed.enabled || !Array.isArray(targetPool) || targetPool.length === 0) return null;
+    if (!Array.isArray(targetPool) || targetPool.length === 0) return null;
+    if (!parsed.enabled && !ignoreGlobalSwitch) return null;
 
     const isTargetHttps = targetUrl.toLowerCase().startsWith('https://');
-    const shouldTunnel = opts?.alwaysTunnel || parsed.allSites || !isTargetHttps;
+    const shouldTunnel = alwaysTunnel || parsed.allSites || !isTargetHttps;
     if (!shouldTunnel) return null;
 
     // 🔥 剔除与被访问节点自身域名相同的中转站（自己不能中转自己）
@@ -137,6 +148,8 @@ export interface FileDownloadResponse { headers: Record<string, string>; body: s
 export interface FileDeleteResponse { status: string; results: any[]; }
 export interface FileMoveResponse { status: string; total: number; success: number; results: any[]; }
 export interface FileNewDirResponse { status: string; path: string; }
+export interface FileZipResponse { status: string; message?: string; path: string; entries: number; size: number; results: { item: string; status: string; added?: number }[]; }
+export interface FileUnzipResponse { status: string; message?: string; path: string; dest: string; extracted: number; skipped: number; files: string[]; files_truncated?: boolean; }
 export interface TaskListResponse { status: string; count: number; tasks: string[]; }
 export interface TaskSetResponse { status: string; count: number; tasks: string[]; executed: any[]; }
 export type CronTask = Record<string, string>;
@@ -210,6 +223,18 @@ export class AgentAPIError extends Error {
     this.data = data;
   }
 }
+
+// 从非 2xx 响应体提取可读错误信息：优先 JSON 的 message 字段，其次剥离 HTML 标签后的纯文本（截断），兜底 HTTP 状态码
+const extractErrorMessage = (data: unknown, statusCode: number): string => {
+  if (data && typeof data === 'object') {
+    const msg = (data as Record<string, unknown>).message;
+    if (typeof msg === 'string' && msg.trim()) return msg.trim();
+  } else if (typeof data === 'string' && data.trim()) {
+    const text = data.trim().replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+    if (text) return text.length > 120 ? `${text.slice(0, 120)}…` : text;
+  }
+  return `请求失败 (HTTP ${statusCode})`;
+};
 
 // ==================== 核心助手函数保持不变 (getBytes, b64ToBytes, bytesToB64, generateAuthHeaders, aesGcmEncrypt, eciesDecryptResponse) ====================
 const generateNonce = (): string => bytesToB64(crypto.getRandomValues(new Uint8Array(16)));
@@ -381,6 +406,12 @@ export interface AgentClientOptions {
    * 跳过随机调度直接使用该中转；仍受 PHP 反代节点直连与"自中转剔除"约束
    */
   forceProxy?: string;
+  /**
+   * 节点级中转模式（NodeForm 单节点三态开关）：
+   * auto=跟随全局（缺省）；force=强制走中转池（越过全局开关，证书无效的 HTTPS 节点用）；
+   * direct=强制直连（即使全局中转开启）。forceProxy 单次显式指令优先级最高。
+   */
+  relayMode?: NodeRelayMode;
 }
 
 export class AgentClient {
@@ -389,6 +420,8 @@ export class AgentClient {
   private readonly isPhpProxyNode: boolean;
   /** 🔧 指定中转站点前缀（可选，绕过随机调度） */
   private readonly forceProxy?: string;
+  /** 节点级中转模式：auto 跟随全局 / force 强制中转 / direct 强制直连（公开只读，供 upload-chunk 决策分块大小） */
+  readonly relayMode: NodeRelayMode;
   private ecdsaSkPem?: string;
   private eciesSkPem?: string;
   private readonly defaultHeaders: Record<string, string>;
@@ -406,15 +439,35 @@ export class AgentClient {
   private keyRefreshedInFlight: boolean = false;
   private readonly onProtocolResolved?: (scheme: AgentProtoScheme) => void;
   /**
-   * 节点明文模式：当节点回应包携带 x-encrypted: false 时置位，
-   * 表示该节点已关闭加密（同时也关闭了认证），
-   * 后续与该节点的全部通信走明文，不再包装 ECDSA 签名头与 AES 加密体。
+   * 节点 DEBUG 模式：当节点回应包携带 x-encrypted: false 时置位
+   * (docs/API.MD 第十节 x-encrypted 模式位规范：false 仅属于 DEBUG 模式)。
+   * DEBUG 节点认证形同虚设，后续与该节点的全部通信走明文，不再包装 ECDSA 签名头与 AES 加密体。
    */
   private plaintextMode: boolean = false;
 
-  /** 查询当前节点是否处于明文模式（x-encrypted: false） */
+  /**
+   * 生产明文认证模式（PHP 独有，docs/API.MD 第十节 x-encrypted: plain）：
+   * 节点验签照常、请求方向仍接收 AES 加密 body（面板请求路径零改动），
+   * 仅响应 body 为明文。识别后照常签名 + AES 加密请求，响应按明文解析。
+   */
+  private plainAuthMode: boolean = false;
+
+  /** 查询当前节点是否处于 DEBUG 模式（x-encrypted: false，旧语义名保留兼容） */
   get isPlaintextMode(): boolean {
     return this.plaintextMode;
+  }
+
+  /** 查询当前节点是否处于生产明文认证模式（x-encrypted: plain，仅 PHP 版本会出现） */
+  get isPlainAuthMode(): boolean {
+    return this.plainAuthMode;
+  }
+
+  /** 代理端版本：来自 baseinfo 响应与 x-agent-version 响应头（先到先得，用于特性路由） */
+  private agentVersion?: string;
+
+  /** 是否 PHP 代理：PHP 独有路由（如 POST /api/file/delete）的判定依据 */
+  get isPhpAgent(): boolean {
+    return !!this.agentVersion && this.agentVersion.toLowerCase().includes('php');
   }
 
   /** 当前生效的签名协议版本（探测过程中可能变化） */
@@ -439,9 +492,11 @@ export class AgentClient {
     this.baseURL = base;
     this.isPhpProxyNode = options.domain.includes("#");
     this.forceProxy = options.forceProxy?.trim() || undefined;
+    this.relayMode = options.relayMode ?? 'auto';
     this.eciesSkPem = options.eciesPrivateKey;
     this.ecdsaSkPem = options.ecdsaPrivateKey;
-    this.timeout = options.timeout ?? 10_000;
+    // ⏱ 25s: 无 gmp 主机的 ECIES(BCMath) 响应加密实测 p50≈15s/p90≈17s, 10s 会大面积误杀
+    this.timeout = options.timeout ?? 25_000;
     this.defaultHeaders = { "Content-Type": "application/json", ...options.headers };
     if (tHost) this.defaultHeaders["x-target-host"] = tHost;
     this.Encryption = options.Encryption ?? true;
@@ -456,6 +511,7 @@ export class AgentClient {
   /**
    * 智能中传调度：选出中转站点（返回站点前缀，如 https://relay.example.com；不可用则返回 null 直连）。
    * 判定逻辑统一在模块级 pickProxyTunnelFor，此处仅补充实例自身语义。
+   * 优先级：PHP 反代节点直连 > forceProxy 单次显式指令 > relayMode（direct/force）> 全局语义。
    */
   private pickProxyTunnel(url: string): string | null {
     // 🔥 PHP 反代节点（域名带 #，请求已通过 x-target-host 完成一次反代）不再接受第二次中转，强制直连
@@ -464,7 +520,8 @@ export class AgentClient {
     if (this.forceProxy) {
       return normalizeProxyHost(this.forceProxy) === normalizeProxyHost(url) ? null : this.forceProxy;
     }
-    return pickProxyTunnelFor(url);
+    // 节点级三态（direct/force）统一交由模块级调度器解释，与 WS 选路（App.getTerminalWsUrl）语义一致
+    return pickProxyTunnelFor(url, this.relayMode === 'auto' ? undefined : { relayMode: this.relayMode });
   }
 
   // src/lib/agent-client.ts (只修改静态 uploadStatusPage 方法)
@@ -541,14 +598,25 @@ export class AgentClient {
 
       let rawText = await res.text();
 
-      // 0. 节点加密开关嗅探：x-encrypted: false 表示节点关闭了加密（连带认证），永久切换为明文直连模式
+      // 0. 节点运行模式嗅探（docs/API.MD 第十节 x-encrypted 模式位规范）：
+      //    x-encrypted: false ⇒ 节点处于 DEBUG 模式（认证形同虚设），永久切换为明文直连模式
       // ⚠️ LEGACY_AGENT_SUPPORT（0.6.0 移除该条件）：旧版 agent（≤0.4.7）在 baseinfo 白名单上验签失败
       // 会匿名放行，同样返回 200 + x-encrypted: false —— 协议未落定前该信号不可信，
-      // 交由 safeFetch 的静默验签失败探测处理，此处不得抢先置位明文模式。
+      // 交由 safeFetch 的静默验签失败探测处理，此处不得抢先置位 DEBUG 模式。
       const rawEncryptedHeader = res.headers.get("x-encrypted") || res.headers.get("X-Encrypted");
       if (rawEncryptedHeader === "false" && this.protoSchemeConfirmed) {
         this.plaintextMode = true;
-        console.info(`[AgentClient] 节点 ${this.baseURL} 已关闭加密 (x-encrypted: false)，后续通信切换为明文模式（不再签名/加密）`);
+        console.info(`[AgentClient] 节点 ${this.baseURL} 处于 DEBUG 模式 (x-encrypted: false)，后续通信切换为明文模式（不再签名/加密）`);
+      }
+      // 🌟 生产明文认证模式（PHP 独有）：验签照常、请求 AES 不变，仅响应明文——识别记录，响应按明文解析
+      if (rawEncryptedHeader === "plain") {
+        this.plainAuthMode = true;
+        console.info(`[AgentClient] 节点 ${this.baseURL} 处于生产明文认证模式 (x-encrypted: plain)：签名/AES 请求保持，响应明文解析`);
+      }
+      // 记录代理端版本（PHP 无条件发送该头，其余版本加密响应携带），供 PHP 独有路由判定
+      const agentVersionHeader = res.headers.get("x-agent-version") || res.headers.get("X-Agent-Version");
+      if (agentVersionHeader && !this.agentVersion) {
+        this.agentVersion = agentVersionHeader;
       }
 
       // 1. 标准判定：从 Header 读取
@@ -619,10 +687,16 @@ export class AgentClient {
           console.info(`[AgentClient] 节点 ${this.baseURL} 检测到旧版 agent 白名单静默验签失败，协议探测落定: ${flipped === 'v1-legacy' ? '旧版两段签名 (≤0.4.7，0.6.0 起面板不再支持)' : 'v2 五段签名 (≥0.4.8)'}`);
           return retry;
         }
-        // 两套签名都拿不到 session_key → 该节点认证已关闭（真明文节点），置位明文模式
-        this.plaintextMode = true;
-        console.info(`[AgentClient] 节点 ${this.baseURL} 两套协议均未通过认证（baseinfo 无 session_key），判定为明文模式节点，后续通信不再签名/加密`);
-        // 保持原响应返回（匿名 baseinfo 数据仍可供 UI 展示基础信息）
+        // 按模式位规范：带签名请求拿不到 session_key 且响应头未声明 DEBUG（false）
+        // → 生产模式验签未通过（ECDSA 被拒 / 密钥不匹配），绝不置位明文模式（防误降级）。
+        // 若响应头为 false 则属旧版违规实现（规范下 DEBUG 必带 session_key），同样按验签失败上报。
+        const retryHeader = retry.res.headers.get("x-encrypted") || retry.res.headers.get("X-Encrypted");
+        if (retryHeader !== "false") {
+          console.warn(`[AgentClient] 节点 ${this.baseURL} 两套协议均验签失败（baseinfo 无 session_key 且未声明 DEBUG）：请检查 ECDSA/ECIES 密钥配置`);
+        } else {
+          console.warn(`[AgentClient] 节点 ${this.baseURL} 返回 x-encrypted: false 却缺失 session_key：旧版违规实现，请升级代理端`);
+        }
+        // 保持原响应返回（匿名 baseinfo 数据仍可供 UI 展示基础信息，session_key 门禁交由调用方把关）
       } else if (!isBaseInfoCall || (isBaseInfoShape && !!parsed.session_key)) {
         // 落定当前协议：
         // - 非白名单请求首发即成功 → 当前协议必然正确；
@@ -665,10 +739,16 @@ export class AgentClient {
   private async request<T>(method: string, path: string, body?: unknown, queryParams?: Record<string, string | number | boolean>): Promise<T> {
     const url = new URL(`${this.baseURL}${path}`);
     if (queryParams) Object.entries(queryParams).forEach(([k, v]) => url.searchParams.set(k, String(v)));
-    const { data } = await this.safeFetch(url.toString(), { method, body: body ? JSON.stringify(body) : undefined });
-    
-    try { 
-      return JSON.parse(data) as T; 
+    const { res, data } = await this.safeFetch(url.toString(), { method, body: body ? JSON.stringify(body) : undefined });
+
+    // 🌟 只有 HTTP 2xx 才视为成功：4xx/5xx 一律抛 AgentAPIError，防止错误响应体
+    //    （如 404 "Endpoint context route not found"）被调用方当成功结果渲染出 NaN/undefined
+    if (!res.ok) {
+      throw new AgentAPIError(extractErrorMessage(data, res.status), res.status, data);
+    }
+
+    try {
+      return JSON.parse(data) as T;
     } catch (parseErr: any) { 
       // 💡 ✨【核心新增：解密成果动态嗅探器】：如果能走到这里，说明 safeFetch 没有报错，密文已经成功解开了！
       console.group('%c🔍 [ECIES 响应体解密成果嗅探]', 'color: #ec4899; font-weight: bold; font-size: 12px;');
@@ -683,6 +763,7 @@ export class AgentClient {
   async getBaseInfo(): Promise<BaseInfo> {
     const res = await this.request<BaseInfo>("GET", "/api/baseinfo");
     if (res.session_key) this.sessionKey = b64ToBytes(res.session_key);
+    if (res.version) this.agentVersion = res.version;
     return res;
   }
   async getStatus(): Promise<SystemStatus> { return this.request<SystemStatus>("GET", "/api/status"); }
@@ -768,11 +849,17 @@ export class AgentClient {
       }
       let rawText = await res.text();
       
-      // 6. 顺畅接入现有的 ECIES 密文响应流安全解密管道（同时嗅探节点明文开关）
+      // 6. 顺畅接入现有的 ECIES 密文响应流安全解密管道（同时嗅探节点运行模式）
+      // 🌟 模式位规范 (docs/API.MD 第十节)：x-encrypted: false ⇒ 节点处于 DEBUG 模式
       const rawEncryptedHeader = res.headers.get("x-encrypted") || res.headers.get("X-Encrypted");
       if (rawEncryptedHeader === "false") {
         this.plaintextMode = true;
-        console.info(`[AgentClient] 节点 ${this.baseURL} 已关闭加密 (x-encrypted: false)，后续通信切换为明文模式（不再签名/加密）`);
+        console.info(`[AgentClient] 节点 ${this.baseURL} 处于 DEBUG 模式 (x-encrypted: false)，后续通信切换为明文模式（不再签名/加密）`);
+      }
+      // 🌟 生产明文认证模式（PHP 独有）：识别记录；fileraw 请求体本就是原始二进制，无需调整
+      if (rawEncryptedHeader === "plain") {
+        this.plainAuthMode = true;
+        console.info(`[AgentClient] 节点 ${this.baseURL} 处于生产明文认证模式 (x-encrypted: plain)：签名/AES 请求保持，响应明文解析`);
       }
       const isEncryptedHeader = rawEncryptedHeader === "true";
       const looksLikeBase64Cipher = !this.plaintextMode && /^[A-Za-z0-9+/=]{100,}$/.test(rawText.trim()) && !rawText.trim().startsWith('{');
@@ -799,11 +886,22 @@ export class AgentClient {
     res.headers.forEach((v, k) => (headers[k] = v));
     return { headers, blob: data }; 
   }
-  async deleteFiles(paths: string[]): Promise<FileDeleteResponse> { return this.request<FileDeleteResponse>("DELETE", "/api/file", { paths }); }
+  async deleteFiles(paths: string[]): Promise<FileDeleteResponse> {
+    // 🌟 PHP 代理优先走 POST /api/file/delete（部分主机/网关禁用 DELETE 方法，
+    // 路由效果与 DELETE /api/file 完全等价，docs/API.MD 三.10）；其余代理走标准 DELETE
+    if (this.isPhpAgent) return this.deleteFilesPost(paths);
+    return this.request<FileDeleteResponse>("DELETE", "/api/file", { paths });
+  }
   async deleteFilesPost(paths: string[]): Promise<FileDeleteResponse> { return this.request<FileDeleteResponse>("POST", "/api/file/delete", { paths }); }
   async moveFiles(mappings: Record<string, string>): Promise<FileMoveResponse> { return this.request<FileMoveResponse>("PUT", "/api/file", mappings); }
   async copyFiles(mappings: Record<string, string>): Promise<FileMoveResponse> { return this.request<FileMoveResponse>("POST", "/api/file/cp", mappings); }
   async createDirectory(path: string): Promise<FileNewDirResponse> { return this.request<FileNewDirResponse>("POST", "/api/file/new", { path }); }
+  async zipItems(path: string, items: string[], flat = false): Promise<FileZipResponse> { return this.request<FileZipResponse>("POST", "/api/file/zip", { path, items, flat }); }
+  async unzipFile(path: string, destPath?: string, overwrite = true): Promise<FileUnzipResponse> {
+    const body: Record<string, unknown> = { path, overwrite };
+    if (destPath) body.dest_path = destPath;
+    return this.request<FileUnzipResponse>("POST", "/api/file/unzip", body);
+  }
   async getOneTimeTasks(): Promise<TaskListResponse> { return this.request<TaskListResponse>("GET", "/api/task/onetime"); }
   async setOneTimeTasks(tasks: string[]): Promise<TaskSetResponse> { return this.request<TaskSetResponse>("POST", "/api/task/onetime", tasks); }
   async getCronTasks(): Promise<CronListResponse> { return this.request<CronListResponse>("GET", "/api/task/cron"); }
@@ -883,7 +981,7 @@ export function effectiveNodeDomain(node: Pick<AgentNode, 'domain' | 'resolvedUr
  * （原先在 useNodes / task-daemon / App / FileManager / Terminal / Terminal2 / UpdateModal / AiPrompt 八处各写一份）
  */
 export function createClientForNode(
-  node: Pick<AgentNode, 'domain' | 'resolvedUrl' | 'ecdsaPrivateKey' | 'eciesPrivateKey'>,
+  node: Pick<AgentNode, 'domain' | 'resolvedUrl' | 'ecdsaPrivateKey' | 'eciesPrivateKey' | 'relayMode'>,
   globalConfig?: { ecdsaPrivateKey?: string; eciesPrivateKey?: string },
   opts: { timeout?: number; Encryption?: boolean; forceProxy?: string } = {}
 ): AgentClient {
@@ -894,5 +992,6 @@ export function createClientForNode(
     timeout: opts.timeout ?? 15_000,
     Encryption: opts.Encryption ?? true,
     forceProxy: opts.forceProxy,
+    relayMode: node.relayMode,
   });
 }

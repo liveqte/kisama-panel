@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, shallowRef, computed, watch, type Ref } from 'vue'
+import { ref, shallowRef, computed, watch, nextTick, type Ref } from 'vue'
 import { AgentClient, createClientForNode, effectiveNodeDomain } from '../lib/agent-client'
 import { getUploadChunkSize, uploadFileInChunks } from '../lib/upload-chunk'
 import { useDirPicker, getParentPath } from '../composables/useDirPicker'
@@ -166,6 +166,10 @@ function onEditorScroll(e: Event, gutter: HTMLElement | null) {
 
 const isDirectory = (file: any) => file.type === 'dir' || file.type === 'directory'
 
+// 📦 ZIP 压缩/解压（/api/file/zip、/api/file/unzip）：0.5.4 起各语言版本（php/go/py）均可用
+const canArchive = computed(() => isVersionAtLeast(agentVersion.value, '0.5.4'))
+const isZipFile = (file: any) => !isDirectory(file) && (file.name || '').toLowerCase().endsWith('.zip')
+
 async function saveNewFile() {
   const filename = newFileNameEditor.value.trim();
   const content = newFileContentEditor.value;
@@ -211,11 +215,11 @@ const { currentPath: destPath, entries: destEntries, selectedDest: destSelected,
 const destDirs = computed(() => destEntries.value.filter(f => isDirectory(f)))
 
 const showDestDialog = ref(false)
-const destMode = ref<'cut' | 'copy'>('cut')
+const destMode = ref<'cut' | 'copy' | 'unzip'>('cut')
 const destTargets = ref<any[]>([])
 
-const destDialogTitle = computed(() => destMode.value === 'cut' ? '选择目标目录' : '复制到目录')
-const destConfirmText = computed(() => destMode.value === 'cut' ? '移动到此处' : '复制到此处')
+const destDialogTitle = computed(() => destMode.value === 'cut' ? '选择目标目录' : destMode.value === 'unzip' ? '选择解压目标目录' : '复制到目录')
+const destConfirmText = computed(() => destMode.value === 'cut' ? '移动到此处' : destMode.value === 'unzip' ? '解压到此处' : '复制到此处')
 
 async function openDestPicker(mode: 'cut' | 'copy', targets: any[]) {
   destMode.value = mode
@@ -386,12 +390,9 @@ async function confirmDelete() {
   const count = paths.length
   pendingDeletePaths.value = []
   try {
-    const usePostDelete = agentVersion.value?.toLowerCase().includes('php') ?? false
-    if (usePostDelete) {
-      await client.value!.deleteFilesPost(paths)
-    } else {
-      await client.value!.deleteFiles(paths)
-    }
+    // 🌟 PHP 代理优先 POST /api/file/delete 的路由决策已下沉至 AgentClient.deleteFiles
+    // （依据 baseinfo/x-agent-version 识别 PHP），此处统一调用即可
+    await client.value!.deleteFiles(paths)
     refresh()
     showToast(`成功删除 ${count} 个项目`, 'success')
   } catch (err: any) {
@@ -475,7 +476,7 @@ async function handleUpload(e: Event) {
   const file = input.files?.[0]
   if (!file) return
 
-  const CHUNK_SIZE = getUploadChunkSize();
+  const CHUNK_SIZE = getUploadChunkSize(props.node.relayMode);
 
   try {
     loading.value = true
@@ -716,22 +717,24 @@ function close() {
 }
 
 watch(() => props.visible, async (val) => {
-  if (val) {
-    // 缓存 key 用实际连接域名：shz 节点隧道地址轮换后重开窗口也能感知并重置状态
-    const currentDomain = effectiveNodeDomain(props.node)
-    if (lastNodeDomain.value !== currentDomain) {
-      files.value = []
-      currentPath.value = './'
-      pathHistory.value = ['./']
-      selectedFiles.value.clear()
-      agentVersion.value = ''
-      lastNodeDomain.value = currentDomain 
-      await initClient()
-      loadFiles('./')
-    } else {
-      await initClient()
-      loadFiles(currentPath.value)
-    }
+  if (!val) {
+    closeContextMenu()
+    return
+  }
+  // 缓存 key 用实际连接域名：shz 节点隧道地址轮换后重开窗口也能感知并重置状态
+  const currentDomain = effectiveNodeDomain(props.node)
+  if (lastNodeDomain.value !== currentDomain) {
+    files.value = []
+    currentPath.value = './'
+    pathHistory.value = ['./']
+    selectedFiles.value.clear()
+    agentVersion.value = ''
+    lastNodeDomain.value = currentDomain
+    await initClient()
+    loadFiles('./')
+  } else {
+    await initClient()
+    loadFiles(currentPath.value)
   }
 }, { immediate: true })
 
@@ -741,7 +744,185 @@ async function openCutDialogForSingle(file: any) {
 }
 function doDestConfirm() {
   if (destMode.value === 'cut') return doCut()
+  if (destMode.value === 'unzip') return doUnzipTo()
   return doCopy()
+}
+
+// 📦 ZIP 压缩：从右键菜单或工具栏进入，弹窗确认包名后整包提交
+const showCompressDialog = ref(false)
+const compressZipName = ref('')
+const compressTargets = ref<any[]>([])
+const archiveBusyText = ref('')
+
+function generateZipName(baseName: string, existingNames: string[]): string {
+  const stem = baseName.replace(/\.zip$/i, '')
+  let candidate = `${stem}.zip`
+  let counter = 2
+  while (existingNames.includes(candidate)) {
+    candidate = `${stem}_${counter}.zip`
+    counter++
+  }
+  return candidate
+}
+
+function openCompressDialog(targets: any[]) {
+  if (!canArchive.value || targets.length === 0 || archiveBusyText.value) return
+  compressTargets.value = targets
+  // 默认包名自动避让当前目录同名文件（zip 路由对已存在目标会直接覆盖重建）
+  const existing = files.value.map(f => f.name)
+  const base = targets.length === 1 ? targets[0].name : 'archive'
+  compressZipName.value = generateZipName(base, existing)
+  showCompressDialog.value = true
+}
+
+async function doCompress() {
+  const rawName = compressZipName.value.trim()
+  if (!rawName || compressTargets.value.length === 0) {
+    showCompressDialog.value = false
+    return
+  }
+  if (rawName.includes('/')) {
+    showToast('压缩包名不能包含路径分隔符', 'error')
+    return
+  }
+  const targets = [...compressTargets.value]
+  const name = rawName.toLowerCase().endsWith('.zip') ? rawName : `${rawName}.zip`
+  const zipPath = joinPath(currentPath.value, name)
+  showCompressDialog.value = false
+  archiveBusyText.value = `正在压缩 ${name} ...`
+  try {
+    const res = await client.value!.zipItems(zipPath, targets.map(f => f.path))
+    if (!res || res.status !== 'ok') throw new Error(res?.message || '代理端返回异常')
+    refresh()
+    showToast(`压缩完成：${res.entries} 个条目 · ${formatBytes(res.size)}`, 'success')
+  } catch (err: any) {
+    showToast(`压缩失败：${err.message}`, 'error')
+  } finally {
+    archiveBusyText.value = ''
+  }
+}
+
+// 📂 ZIP 解压：「解压到此处」缺省 dest_path（agent 解压到 zip 所在目录）；「解压到...」复用目录选择器
+function unzipDoneMessage(res: { extracted: number; skipped: number }): string {
+  return `解压完成：成功 ${res.extracted} 个${res.skipped ? `，跳过 ${res.skipped} 个` : ''}`
+}
+
+async function unzipHere(file: any) {
+  archiveBusyText.value = `正在解压 ${file.name} ...`
+  try {
+    const res = await client.value!.unzipFile(file.path)
+    if (!res || res.status !== 'ok') throw new Error(res?.message || '代理端返回异常')
+    refresh()
+    showToast(unzipDoneMessage(res), 'success')
+  } catch (err: any) {
+    showToast(`解压失败：${err.message}`, 'error')
+  } finally {
+    archiveBusyText.value = ''
+  }
+}
+
+const unzipTarget = ref<any>(null)
+const unzipOverwrite = ref(true)
+
+async function openUnzipDestPicker(file: any) {
+  if (!client.value) return
+  destMode.value = 'unzip'
+  unzipTarget.value = file
+  unzipOverwrite.value = true
+  await destPicker.open(currentPath.value)
+  showDestDialog.value = true
+}
+
+async function doUnzipTo() {
+  const file = unzipTarget.value
+  const dest = destSelected.value
+  if (!file || !dest) {
+    showDestDialog.value = false
+    return
+  }
+  showDestDialog.value = false
+  unzipTarget.value = null
+  archiveBusyText.value = `正在解压 ${file.name} ...`
+  try {
+    const res = await client.value!.unzipFile(file.path, dest, unzipOverwrite.value)
+    if (!res || res.status !== 'ok') throw new Error(res?.message || '代理端返回异常')
+    refresh()
+    showToast(unzipDoneMessage(res), 'success')
+  } catch (err: any) {
+    showToast(`解压失败：${err.message}`, 'error')
+  } finally {
+    archiveBusyText.value = ''
+  }
+}
+
+// 🖱️ 右键上下文菜单：右击未选中行→单选该行；右击已选中行→保持多选，菜单作用于该选中集
+const showContextMenu = ref(false)
+const contextMenuX = ref(0)
+const contextMenuY = ref(0)
+const contextFiles = ref<any[]>([])
+const contextMenuRef = ref<HTMLElement | null>(null)
+
+function onContextKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') closeContextMenu()
+}
+
+function openContextMenu(e: MouseEvent, file: any) {
+  if (!selectedFiles.value.has(file.path)) {
+    selectedFiles.value = new Set([file.path])
+  }
+  contextFiles.value = files.value.filter(f => selectedFiles.value.has(f.path))
+  contextMenuX.value = e.clientX
+  contextMenuY.value = e.clientY
+  showContextMenu.value = true
+  // 本次右击事件仍在向 window 冒泡，关闭监听延迟挂接，避免菜单刚打开即被同一次事件关闭；
+  // 不挂 contextmenu 关闭监听：再次右击其他行时由 openContextMenu 自然重新定位
+  setTimeout(() => {
+    window.addEventListener('click', closeContextMenu)
+    window.addEventListener('scroll', closeContextMenu, true)
+    window.addEventListener('resize', closeContextMenu)
+    window.addEventListener('keydown', onContextKeydown)
+  }, 0)
+  // 渲染后按菜单实际尺寸与视口边界收敛坐标，防止贴边溢出
+  nextTick(() => {
+    const menu = contextMenuRef.value
+    if (!menu) return
+    const rect = menu.getBoundingClientRect()
+    if (contextMenuX.value + rect.width > window.innerWidth - 8) {
+      contextMenuX.value = window.innerWidth - rect.width - 8
+    }
+    if (contextMenuY.value + rect.height > window.innerHeight - 8) {
+      contextMenuY.value = window.innerHeight - rect.height - 8
+    }
+  })
+}
+
+function closeContextMenu() {
+  if (!showContextMenu.value) return
+  showContextMenu.value = false
+  window.removeEventListener('click', closeContextMenu)
+  window.removeEventListener('scroll', closeContextMenu, true)
+  window.removeEventListener('resize', closeContextMenu)
+  window.removeEventListener('keydown', onContextKeydown)
+}
+
+function handleContextAction(action: 'enter' | 'preview' | 'download' | 'rename' | 'permission' | 'compress' | 'unzipHere' | 'unzipTo' | 'cut' | 'copy' | 'delete') {
+  const targets = [...contextFiles.value]
+  const first = targets[0]
+  closeContextMenu()
+  switch (action) {
+    case 'enter': enterDirectory(first.path); break
+    case 'preview': openPreview(first); break
+    case 'download': downloadFile(first); break
+    case 'rename': openRenameDialog(first); break
+    case 'permission': openPermissionDialog(first); break
+    case 'compress': openCompressDialog(targets); break
+    case 'unzipHere': unzipHere(first); break
+    case 'unzipTo': openUnzipDestPicker(first); break
+    // 剪切/复制/删除均直接作用于 selectedFiles（右击时已同步为菜单作用集）
+    case 'cut': openCutDialog(); break
+    case 'copy': openCopyDialog(); break
+    case 'delete': deleteSelected(); break
+  }
 }
 </script>
 
@@ -767,6 +948,7 @@ function doDestConfirm() {
             <button data-ai-id="ai-fm-delete" @click="deleteSelected" :disabled="selectedFiles.size === 0" title="删除">🗑️</button>
             <button data-ai-id="ai-fm-copy" @click="openCopyDialog" :disabled="selectedFiles.size === 0" title="复制到...">📋</button>
             <button data-ai-id="ai-fm-cut" @click="openCutDialog" :disabled="selectedFiles.size === 0" title="剪切到...">✂️</button>
+            <button v-if="canArchive" data-ai-id="ai-fm-zip" @click="openCompressDialog(files.filter(f => selectedFiles.has(f.path)))" :disabled="selectedFiles.size === 0" title="压缩选中项为ZIP">📦</button>
             <span class="spacer"></span>
             <div class="breadcrumb">
               <template v-for="(part, idx) in pathHistory" :key="idx">
@@ -798,7 +980,8 @@ function doDestConfirm() {
               <tbody>
                 <tr v-for="(file, i) in sortedFiles" :key="file.path" :class="{ selected: isSelected(file) }"
                     :data-ai-item="String(i)" :data-ai-label="file.name"
-                    @click="toggleSelect(file)" @dblclick="isDirectory(file) ? enterDirectory(file.path) : openPreview(file)">
+                    @click="toggleSelect(file)" @dblclick="isDirectory(file) ? enterDirectory(file.path) : openPreview(file)"
+                    @contextmenu.prevent="openContextMenu($event, file)">
                   <td><input type="checkbox" :checked="isSelected(file)" @click.stop="toggleSelect(file)"></td>
                   <td class="file-name-cell" :title="file.name">
                     <span :class="['file-icon', isDirectory(file) ? 'dir' : 'file']">
@@ -823,6 +1006,7 @@ function doDestConfirm() {
               </tbody>
             </table>
             <div v-if="loading" class="loading-indicator">加载中...</div>
+            <div v-if="archiveBusyText" class="archive-busy-overlay"><span>⏳ {{ archiveBusyText }}</span></div>
           </div>
           <div v-if="isUploading" class="upload-progress-wrapper">
             <div class="upload-progress-bar" :style="{ width: uploadProgress + '%' }"></div>
@@ -954,8 +1138,48 @@ function doDestConfirm() {
             <span>📁 {{ dir.name }}</span>
           </div>
         </div>
+        <label v-if="destMode === 'unzip'" class="unzip-overwrite-row">
+          <input type="checkbox" v-model="unzipOverwrite" data-ai-id="ai-fm-unzip-overwrite" />
+          <span>覆盖已存在的文件</span>
+        </label>
       </div>
     </DialogModal>
+    <DialogModal v-model="showCompressDialog" title="压缩为 ZIP" @confirm="doCompress" confirm-text="开始压缩">
+      <div class="compress-dialog-body">
+        <div class="file-info"><span>压缩 {{ compressTargets.length }} 个项目到：</span><code>{{ currentPath }}</code></div>
+        <div class="input-group">
+          <label>压缩包名</label>
+          <input v-model="compressZipName" data-ai-id="ai-fm-zip-name" placeholder="例如：backup.zip" autofocus @keyup.enter="doCompress" />
+        </div>
+        <p class="compress-hint">
+          包含 {{ compressTargets.filter(f => isDirectory(f)).length }} 个文件夹、{{ compressTargets.filter(f => !isDirectory(f)).length }} 个文件，文件夹将递归打包。
+        </p>
+      </div>
+    </DialogModal>
+
+    <div v-if="showContextMenu" ref="contextMenuRef" class="context-menu" data-ai-id="ai-fm-context-menu"
+         :style="{ left: contextMenuX + 'px', top: contextMenuY + 'px' }" @contextmenu.prevent>
+      <template v-if="contextFiles.length === 1">
+        <button v-if="isDirectory(contextFiles[0])" class="ctx-item" data-ai-id="ai-fm-ctx-enter" @click="handleContextAction('enter')">📁 进入</button>
+        <button v-else class="ctx-item" data-ai-id="ai-fm-ctx-preview" @click="handleContextAction('preview')">👁️ 预览</button>
+        <button v-if="!isDirectory(contextFiles[0])" class="ctx-item" data-ai-id="ai-fm-ctx-download" @click="handleContextAction('download')">⬇️ 下载</button>
+        <button class="ctx-item" data-ai-id="ai-fm-ctx-rename" @click="handleContextAction('rename')">✏️ 重命名</button>
+        <button class="ctx-item" data-ai-id="ai-fm-ctx-permission" @click="handleContextAction('permission')">🔒 权限</button>
+      </template>
+      <button v-if="canArchive" class="ctx-item" data-ai-id="ai-fm-ctx-zip" @click="handleContextAction('compress')">
+        📦 {{ contextFiles.length > 1 ? `压缩 ${contextFiles.length} 项为 ZIP` : '压缩为 ZIP' }}
+      </button>
+      <template v-if="canArchive && contextFiles.length === 1 && isZipFile(contextFiles[0])">
+        <button class="ctx-item" data-ai-id="ai-fm-ctx-unzip-here" @click="handleContextAction('unzipHere')">📂 解压到此处</button>
+        <button class="ctx-item" data-ai-id="ai-fm-ctx-unzip-to" @click="handleContextAction('unzipTo')">📂 解压到...</button>
+      </template>
+      <div class="ctx-sep"></div>
+      <button class="ctx-item" data-ai-id="ai-fm-ctx-cut" @click="handleContextAction('cut')">✂️ 剪切到...</button>
+      <button class="ctx-item" data-ai-id="ai-fm-ctx-copy" @click="handleContextAction('copy')">📋 复制到...</button>
+      <div class="ctx-sep"></div>
+      <button class="ctx-item danger" data-ai-id="ai-fm-ctx-delete" @click="handleContextAction('delete')">🗑️ 删除</button>
+    </div>
+
     <FileViewer v-model="showFileViewer" :src="viewerSrc" :name="viewerName" :kind="viewerKind" />
     <input type="file" ref="fileInputRef" style="display: none" @change="handleUpload" />
   </Teleport>
@@ -971,7 +1195,7 @@ function doDestConfirm() {
 .fm-toolbar button { height: 36px; padding: 0 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--btn-bg); color: var(--text-soft); cursor: pointer; font-size: 0.9rem; transition: all 0.2s; display: flex; align-items: center; justify-content: center; }
 .fm-toolbar button:hover:not(:disabled) { background: var(--surface-3); border-color: var(--border-strong); color: var(--text); }
 .breadcrumb { display: flex; align-items: center; gap: 6px; font-size: 0.9rem; background: var(--card); padding: 4px 12px; border-radius: 20px; border: 1px solid var(--border); color: var(--text-soft); }
-.fm-content { flex: 1; overflow-y: auto; }
+.fm-content { flex: 1; overflow-y: auto; position: relative; }
 .file-table { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; }
 .file-table th { position: sticky; top: 0; z-index: 10; text-align: left; padding: 14px 16px; background: var(--surface-2); font-weight: 600; color: var(--muted); font-size: 0.85rem; border-bottom: 1px solid var(--border); text-transform: uppercase; letter-spacing: 0.05em; }
 .file-table td { padding: 12px 16px; border-bottom: 1px solid var(--border); color: var(--text-soft); font-size: 0.95rem; }
@@ -1039,4 +1263,18 @@ function doDestConfirm() {
 .upload-status-metrics { display: flex; align-items: center; gap: 12px; margin-left: 20px; }
 .chunk-badge { background: var(--surface-3); color: var(--text-soft); padding: 2px 8px; border-radius: 6px; font-size: 0.8rem; font-weight: 600; border: 1px solid var(--border); }
 .speed-badge { background: var(--chip-syncing-bg); color: var(--chip-syncing-text); padding: 2px 8px; border-radius: 6px; font-size: 0.8rem; font-weight: 600; border: 1px solid var(--chip-syncing-border); }
+/* 📦 ZIP 压缩/解压：压缩弹窗、忙碌遮罩与右键菜单 */
+.compress-dialog-body { padding: 24px 0; min-width: 460px; }
+.compress-dialog-body .input-group { margin-bottom: 16px; }
+.compress-dialog-body .input-group label { display: block; font-size: 1.1rem; font-weight: 700; color: var(--text-soft); margin-bottom: 10px; margin-left: 4px; }
+.compress-hint { font-size: 0.9rem; color: var(--muted); margin: 0 4px; }
+.archive-busy-overlay { position: absolute; inset: 0; z-index: 20; background: rgba(15, 23, 42, 0.35); backdrop-filter: blur(2px); display: flex; align-items: center; justify-content: center; }
+.archive-busy-overlay span { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 24px; font-size: 1rem; font-weight: 700; color: var(--text); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2); }
+.context-menu { position: fixed; z-index: var(--z-dialog); min-width: 200px; background: var(--card); border: 1px solid var(--border-strong); border-radius: 10px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25); padding: 6px; display: flex; flex-direction: column; }
+.ctx-item { display: flex; align-items: center; gap: 8px; width: 100%; border: none; background: transparent; color: var(--text-soft); padding: 8px 12px; border-radius: 6px; font-size: 0.9rem; cursor: pointer; text-align: left; transition: background 0.15s; white-space: nowrap; }
+.ctx-item:hover { background: var(--surface-3); color: var(--text); }
+.ctx-item.danger:hover { background: var(--hover-tint-red); color: var(--chip-error-text); }
+.ctx-sep { height: 1px; background: var(--border); margin: 4px 6px; }
+.unzip-overwrite-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 0.9rem; color: var(--text-soft); cursor: pointer; user-select: none; }
+.unzip-overwrite-row input[type="checkbox"] { width: 16px !important; height: 16px !important; margin: 0 !important; padding: 0 !important; font-size: inherit !important; font-family: inherit !important; border-radius: 4px !important; box-shadow: none !important; }
 </style>

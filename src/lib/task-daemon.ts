@@ -137,7 +137,7 @@ class TaskDaemon {
       this.clientCache.delete(node.id);
     }
     const domain = effectiveNodeDomain(node);
-    const client = createClientForNode(node, globalConfig, { timeout: 15000 });
+    const client = createClientForNode(node, globalConfig);
     await client.getBaseInfo();
     this.clientCache.set(node.id, { client, cachedAt: Date.now(), domain });
     return client;

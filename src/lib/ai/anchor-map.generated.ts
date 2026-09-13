@@ -58,7 +58,19 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "String(i)",
     "ai-fm-back",
     "ai-fm-close",
+    "ai-fm-context-menu",
     "ai-fm-copy",
+    "ai-fm-ctx-copy",
+    "ai-fm-ctx-cut",
+    "ai-fm-ctx-delete",
+    "ai-fm-ctx-download",
+    "ai-fm-ctx-enter",
+    "ai-fm-ctx-permission",
+    "ai-fm-ctx-preview",
+    "ai-fm-ctx-rename",
+    "ai-fm-ctx-unzip-here",
+    "ai-fm-ctx-unzip-to",
+    "ai-fm-ctx-zip",
     "ai-fm-cut",
     "ai-fm-cut-single",
     "ai-fm-delete",
@@ -79,7 +91,10 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-fm-refresh",
     "ai-fm-rename",
     "ai-fm-rename-name",
-    "ai-fm-upload"
+    "ai-fm-unzip-overwrite",
+    "ai-fm-upload",
+    "ai-fm-zip",
+    "ai-fm-zip-name"
   ],
   "components/NodeCard.vue": [
     "ai-nodecard-ai",
@@ -118,6 +133,7 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-nodeform-force-noise",
     "ai-nodeform-incognito",
     "ai-nodeform-name",
+    "ai-nodeform-relay-mode",
     "ai-nodeform-submit"
   ],
   "components/NodeList.vue": [
@@ -186,7 +202,7 @@ export const ANCHOR_MAP: Record<string, string[]> = {
   ]
 };
 
-export const ANCHOR_COUNT = 145;
+export const ANCHOR_COUNT = 161;
 
 /** 全部锚点平铺列表（提示词注入用） */
 export const ALL_ANCHORS: string[] = Object.values(ANCHOR_MAP).flat();
