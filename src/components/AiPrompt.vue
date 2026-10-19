@@ -1,40 +1,66 @@
 <!-- src/components/AiPrompt.vue
-  🎫 AI 自动化授权面板：获取临时密钥对 (GET /api/tempkey)，
-  结合 Kisama Control Skill 生成完整 Prompt，供 AI 使用密钥连接并管理本服务器
+  🎫 AI 自动化授权面板：获取临时密钥对 (GET /api/tempkey?format=short)，
+  生成临时凭证授权 Prompt（到期时间 + 连接串），供 AI 连接并管理本服务器
 -->
 <script setup lang="ts">
 import { ref, watch, computed } from 'vue';
 import { createClientForNode, type TempKeyResponse } from '../lib/agent-client';
-import { AGENT_REPO, fetchLatestReleaseTagOrMain } from '../lib/agent-source';
+import {
+  AGENT_REPO,
+  fetchLatestReleaseTagOrMain,
+  readAgentSourceConfig,
+  resolveSourceRef,
+  resolveAccelerator,
+  applyAccelerator,
+  isSourceConfigInvalid
+} from '../lib/agent-source';
 import { sanitizeKeyInput } from '../lib/key-normalize';
+import { buildNodeShareLink } from '../lib/share-link';
 import type { AgentNode } from '../types';
 
-// 🔗 Kisama Control 技能包（从 Kisama_agent 仓库最新 release tag 中获取 kisama-skill.zip）
+// 🔗 Kisama Control 技能包（版本渠道 + 加速节点跟随 AgentDownload 下载设置，
+//    localStorage: kisama_agent_source_config；从对应 ref 中获取 kisama-skill.zip）
 const KISAMA_REPO = AGENT_REPO;
 const KISAMA_SKILL_FILE = 'kisama-skill.zip';
 // 🎯 兜底直链（非 HTML 页面，保证 AI 可以直接下载）
 const KISAMA_SKILL_FALLBACK = `https://raw.githubusercontent.com/${KISAMA_REPO}/main/${KISAMA_SKILL_FILE}`;
 
-// 💡 解析最新 tag 下技能包的【真实下载直链】注入提示词（而非 main 分支或 blob HTML 页面）
-async function resolveSkillUrl(): Promise<string> {
+// 💡 解析下载源配置对应的 ref；配置未完成（自选渠道留空）或 GitHub 网络失败时
+//    回退旧的宽松行为（最新正式版 tag / '0.5.0'）——本面板主职是临时密钥，不因技能包配置中止
+async function resolveSkillRef(): Promise<string> {
+  const cfg = readAgentSourceConfig();
+  if (isSourceConfigInvalid(cfg)) return fetchLatestReleaseTagOrMain(KISAMA_REPO);
   try {
-    const latestTag = await fetchLatestReleaseTagOrMain(KISAMA_REPO);
+    return await resolveSourceRef(cfg);
+  } catch {
+    return fetchLatestReleaseTagOrMain(KISAMA_REPO);
+  }
+}
+
+// 💡 解析当前 ref 下技能包的【真实下载直链】注入提示词（而非 main 分支或 blob HTML 页面），
+//    并按下载设置套用加速节点
+async function resolveSkillUrl(): Promise<{ url: string; ref: string }> {
+  try {
+    const ref = await resolveSkillRef();
+    const acc = resolveAccelerator(readAgentSourceConfig());
+    const rawUrl = `https://raw.githubusercontent.com/${KISAMA_REPO}/${ref}/${KISAMA_SKILL_FILE}`;
     // 1. 优先走 GitHub Contents API：返回 download_url，即 raw.githubusercontent.com 直链
     try {
       const fileResp = await fetch(
-        `https://api.github.com/repos/${KISAMA_REPO}/contents/${KISAMA_SKILL_FILE}?ref=${latestTag}`
+        `https://api.github.com/repos/${KISAMA_REPO}/contents/${KISAMA_SKILL_FILE}?ref=${ref}`
       );
       if (fileResp.ok) {
         const fileData = await fileResp.json();
-        if (fileData?.download_url) return fileData.download_url as string;
+        if (fileData?.download_url)
+          return { url: applyAccelerator(fileData.download_url as string, acc), ref };
       }
     } catch (e) {
       // 限流/鉴权失败时继续走直链兜底
     }
-    // 2. 直链兜底：同一 tag 下的 raw 下载地址
-    return `https://raw.githubusercontent.com/${KISAMA_REPO}/${latestTag}/${KISAMA_SKILL_FILE}`;
+    // 2. 直链兜底：同一 ref 下的 raw 下载地址（含加速改写）
+    return { url: applyAccelerator(rawUrl, acc), ref };
   } catch (e) {
-    return KISAMA_SKILL_FALLBACK;
+    return { url: KISAMA_SKILL_FALLBACK, ref: 'main' };
   }
 }
 
@@ -55,43 +81,22 @@ const promptText = ref('');
 const copied = ref(false);
 const copiedEcdsa = ref(false);
 const copiedEcies = ref(false);
+const copiedShare = ref(false);
 
-// 展示时的密钥（sanitize 后保证显示与“一键复制”均为干净格式）
-const ecdsaPem = ref('');
+// ✅ 节点运行模式（握手后由 x-encrypted 模式位判定）：'encrypted' | 'plain' | 'debug'
+// 仅用于 UI 模式徽标与 DEBUG 跳过 tempkey；连接方式说明不再写入提示词（由技能包承载）
+const connMode = ref<'encrypted' | 'plain' | 'debug'>('encrypted');
+
+// 展示时的密钥（sanitize 后保证显示与“一键复制”均为干净格式；ECDSA 为 64 位 hex 短格式）
+const ecdsaKey = ref('');
 const eciesHex = ref('');
 
-// ✅ 当前生效的技能包下载地址（解析最新 release tag 后注入提示词）
+// ✅ 当前生效的技能包下载地址（按 AgentDownload 的下载源配置解析对应 ref 后注入提示词）
 const skillUrl = ref(KISAMA_SKILL_FALLBACK);
-
-// 从直链中提取 tag/分支名（兼容 raw.githubusercontent.com 与 /blob/ 两种形态）
-const skillTag = computed(() => {
-  const u = skillUrl.value;
-  const m = u.match(/raw\.githubusercontent\.com\/[^/]+\/[^/]+\/([^/]+)\//) || u.match(/\/blob\/([^/]+)\//);
-  return m ? m[1] : '';
-});
-const skillIsFallback = computed(() => !skillTag.value || skillTag.value === 'main');
-
-const buildPrompt = (key: TempKeyResponse): string => {
-  return `# 🤖 Kisama AI 自动化授权
-
-请先检查是否已获取并加载「Kisama Control」技能包；若本地尚未安装该技能包，再从网上下载：${skillUrl.value}
-技能包自含控制端脚本（scripts/kisama_control.py），并完整说明了连接预检、签名认证、请求加密、响应解密、文件传输与超级终端的用法；直接遵循技能包说明执行，即可使用以下临时授权参数连接并管理目标代理，无需再实现任何密码学细节。
-
-## 连接参数（临时授权）
-- 节点名称：${props.node.name}
-- 代理地址：${props.node.domain}
-- 密钥 ID：${key.key_id}
-- 有效期：${key.ttl_seconds} 秒（${key.created_at} ~ ${key.expires_at}）
-- ECDSA 私钥（P-256 签名密钥，原样写入文件供 --ecdsa-key 使用）：
-${ecdsaPem.value}
-- ECIES 私钥（secp256k1，64 位 hex，原样写入文件供 --ecies-key 使用）：
-${eciesHex.value}
-
-## 操作要求
-1. 连接前按技能包先执行 baseinfo 预检；
-2. 只读巡检优先；删除、覆盖、移动、权限修改等有副作用操作必须先向用户确认；
-3. 全程保护私钥安全，不将私钥明文外泄，异常时立即停止并报告。`;
-};
+// ✅ 实际使用的版本 ref：解析时直接保存，不从 URL 反解——
+//    加速改写后的 URL（jsDelivr @tag 形态）不兼容 raw/blob 反解模式，反解会失真表现为"main"
+const skillRef = ref('main');
+const skillIsFallback = computed(() => skillRef.value === 'main');
 
 const copyText = async (text: string, flag: { value: boolean }) => {
   try {
@@ -104,8 +109,47 @@ const copyText = async (text: string, flag: { value: boolean }) => {
 };
 
 const copyPrompt = () => copyText(promptText.value, copied);
-const copyEcdsaKey = () => copyText(ecdsaPem.value, copiedEcdsa);
+const copyEcdsaKey = () => copyText(ecdsaKey.value, copiedEcdsa);
 const copyEciesKey = () => copyText(eciesHex.value, copiedEcies);
+
+// 🔗 分享链接（分享入口一）：携带当前临时密钥（tempkey，TTL 内有效），
+// 对方面板粘贴导入后作为其节点级密钥；域名优先稳定 domain，隧道节点兜底 resolvedUrl。
+// ECDSA 密钥经 share-link 内部归一为 64 位 hex 短格式
+const shareDomain = computed(() => props.node.domain || props.node.resolvedUrl || '');
+const shareLink = computed(() =>
+  buildNodeShareLink({
+    name: props.node.name,
+    domain: shareDomain.value,
+    ecdsaPrivateKey: ecdsaKey.value || undefined,
+    eciesPrivateKey: eciesHex.value || undefined,
+    forceNoiseWss: props.node.forceNoiseWss,
+    incognitoMode: props.node.incognitoMode,
+    relayMode: props.node.relayMode,
+  })
+);
+const copyShareLink = () => copyText(shareLink.value, copiedShare);
+
+// 🌟 提示词三要素：临时凭证条款（含到期时间）+ 连接串 + AI 技能包获取。
+// 连接/认证细节全部由技能包与连接串承载：运行模式由 AI 按技能包流程探测（x-encrypted 模式位），
+// kisama:// 连接串由 kisama-skill 原生解析（面板先行的契约，skill 端随后跟进）。
+// 凭证定性为「管理员为本次自动化签发的临时凭证」并写明到期时间——强调短生命周期、
+// 过期自动作废，降低 AI 对长期持有敏感密钥的顾虑；DEBUG 模式无 tempkey，到期条款留空
+const buildPrompt = (): string => {
+  const expiry = tempKey.value
+    ? `\n- 到期时间：${tempKey.value.expires_at}（${tempKey.value.ttl_seconds} 秒内有效，过期自动作废）`
+    : '';
+  return `# 自动化接入授权
+
+我是以下目标服务器的管理员，已为本次自动化操作签发临时凭证，并明确授权你连接和管理它。
+
+## 临时凭证${expiry}
+- 连接串（目标主机 + 临时凭证一体）：${shareLink.value}
+
+## 执行
+1. 「Kisama Control」是本项目的 AI 技能包（kisama-skill）：安装到你的技能库后，你才能按它的指引解析 kisama:// 连接串并完成主机认证；尚未安装时，从我的项目官方发布渠道获取：${skillUrl.value}
+2. 按该技能的指引解析连接串，用临时凭证与目标主机建立认证连接；凭证仅用于本次连接，请勿输出到回复、日志或发送给任何第三方。
+3. 连接成功后等待我的指令。`;
+};
 
 // 💡 请求序列号：防止快速开关/切换不同节点时，上一次慢请求的结果覆盖最新一次的结果
 let loadSeq = 0;
@@ -123,16 +167,24 @@ const load = async () => {
     // 🌐 必须先建立会话握手：调用 /api/baseinfo 获取 session_key 并完成会话认证，
     // 否则后续 /api/tempkey 会因服务器尚未建立会话而失败（表现为窗口轮询不到临时密钥）
     await client.getBaseInfo();
-    const key = await client.getTempKey(24);
+    // 🌟 握手后由 x-encrypted 模式位判定节点运行模式（UI 徽标展示 + DEBUG 免密钥判定）
+    connMode.value = client.isPlaintextMode ? 'debug' : (client.isPlainAuthMode ? 'plain' : 'encrypted');
+    // 🌟 DEBUG 模式认证形同虚设，无需任何密钥——跳过 /api/tempkey 请求
+    let key: TempKeyResponse | null = null;
+    if (connMode.value !== 'debug') {
+      key = await client.getTempKey(24);
+    }
     if (seq !== loadSeq) return; // 已有更新的请求，丢弃本次过期结果
     tempKey.value = key;
-    // 🔒 密钥净化：展示与一键复制均为无多余换行符的干净格式
-    ecdsaPem.value = sanitizeKeyInput(key.ecdsa.private_key, 'ecdsa');
-    eciesHex.value = sanitizeKeyInput(key.ecies.private_key, 'ecies');
-    // 🌐 解析最新 release tag 下的技能包地址（失败则 fallback 到 main 分支）
-    skillUrl.value = await resolveSkillUrl();
+    // 🔒 密钥净化：展示与一键复制均为干净格式（ECDSA 归一为 64 位 hex 短格式；debug 模式无密钥）
+    ecdsaKey.value = key ? sanitizeKeyInput(key.ecdsa.private_key, 'ecdsa') : '';
+    eciesHex.value = key ? sanitizeKeyInput(key.ecies.private_key, 'ecies') : '';
+    // 🌐 按 AgentDownload 的下载源配置解析技能包地址与 ref（失败则 fallback 到 main 分支）
+    const skill = await resolveSkillUrl();
+    skillUrl.value = skill.url;
+    skillRef.value = skill.ref;
     if (seq !== loadSeq) return; // 再次校验，防止 resolveSkillUrl 期间被覆盖
-    promptText.value = buildPrompt(key);
+    promptText.value = buildPrompt();
   } catch (err: any) {
     // 仅当本次请求仍是最新时，才展示错误（过期的失败不应打断最新窗口状态）
     if (seq === loadSeq) error.value = err.message || '获取临时密钥失败';
@@ -159,11 +211,11 @@ watch(() => props.visible, (v) => {
           <button class="btn icon" title="关闭" @click="emit('close')">×</button>
         </div>
         <div class="ai-subtitle">
-          为 AI 获取临时密钥（ECDSA + ECIES）并生成连接控制 Prompt，有效期默认 24 小时
+          为 AI 生成临时凭证授权 Prompt（含到期时间与连接串）
         </div>
 
         <div v-if="loading" class="ai-status">
-          <span class="spinner"></span> 正在获取临时密钥对...
+          <span class="spinner"></span> 正在连接节点...
         </div>
 
         <div v-else-if="error" class="ai-error">
@@ -171,16 +223,19 @@ watch(() => props.visible, (v) => {
           <button class="btn primary btn-sm" @click="refresh">🔄 重试</button>
         </div>
 
-        <div v-else-if="tempKey" class="ai-body">
+        <div v-else-if="promptText" class="ai-body">
           <div class="key-summary">
-            <span class="key-chip" title="密钥 ID">🆔 {{ tempKey.key_id }}</span>
-            <span class="key-chip" title="有效期（秒）">⏳ {{ tempKey.ttl_seconds }}s</span>
-            <span class="key-chip" title="到期时间">🔒 {{ tempKey.expires_at }}</span>
-            <span class="key-chip skill-chip" :title="skillUrl">🎯 {{ skillIsFallback ? 'main' : skillTag }}</span>
+            <span v-if="tempKey" class="key-chip" title="密钥 ID">🆔 {{ tempKey.key_id }}</span>
+            <span v-if="tempKey" class="key-chip" title="有效期（秒）">⏳ {{ tempKey.ttl_seconds }}s</span>
+            <span v-if="tempKey" class="key-chip" title="到期时间">🔒 {{ tempKey.expires_at }}</span>
+            <span class="key-chip" :class="`mode-chip-${connMode}`" :title="connMode === 'encrypted' ? '生产加密模式 (x-encrypted: true)' : connMode === 'plain' ? '生产明文认证模式 (x-encrypted: plain)' : 'DEBUG 明文模式 (x-encrypted: false)'">
+              {{ connMode === 'encrypted' ? '🔒 加密' : connMode === 'plain' ? '⚠️ plain 明文' : '🔓 DEBUG 明文' }}
+            </span>
+            <span class="key-chip skill-chip" :title="skillUrl">🎯 {{ skillIsFallback ? 'main' : skillRef }}</span>
           </div>
 
           <div class="ai-actions">
-            <span class="ai-result-status">✅ 临时密钥已就绪，AI 可直接沿用下方 Prompt</span>
+            <span class="ai-result-status">{{ connMode === 'debug' ? '🔓 DEBUG 明文模式，无需密钥，Prompt 已就绪' : '✅ 临时密钥已就绪，AI 可直接沿用下方 Prompt' }}</span>
             <button class="btn primary btn-sm" @click="refresh">🔄 重新获取</button>
           </div>
 
@@ -191,12 +246,23 @@ watch(() => props.visible, (v) => {
             spellcheck="false"
           ></textarea>
 
-          <div class="key-copy-row">
-            <button class="btn secondary btn-sm" @click="copyEcdsaKey">
+          <div v-if="ecdsaKey || eciesHex || shareDomain" class="key-copy-row">
+            <button v-if="ecdsaKey" class="btn secondary btn-sm" @click="copyEcdsaKey">
               {{ copiedEcdsa ? '✅ ECDSA 私钥已复制' : '🔑 复制 ECDSA 私钥' }}
             </button>
-            <button class="btn secondary btn-sm" @click="copyEciesKey">
+            <button v-if="eciesHex" class="btn secondary btn-sm" @click="copyEciesKey">
               {{ copiedEcies ? '✅ ECIES 私钥已复制' : '🔐 复制 ECIES 私钥' }}
+            </button>
+            <!-- 🔗 分享入口一：携带临时密钥的节点分享链接（DEBUG/plaint 模式仅含地址与已有密钥） -->
+            <button
+              v-if="shareDomain"
+              class="btn secondary btn-sm"
+              :title="tempKey
+                ? '分享链接含临时密钥（' + tempKey.ttl_seconds + ' 秒内有效），对方面板粘贴导入后作为其节点级密钥'
+                : '当前节点无临时密钥（DEBUG 等模式），链接仅含节点地址'"
+              @click="copyShareLink"
+            >
+              {{ copiedShare ? '✅ 分享链接已复制' : '🔗 复制分享链接' }}
             </button>
           </div>
 
@@ -303,6 +369,23 @@ watch(() => props.visible, (v) => {
   border: 1px dashed rgba(37, 99, 235, 0.4);
   color: var(--primary, #2563eb);
   cursor: help;
+}
+.mode-chip-encrypted {
+  background: rgba(34, 197, 94, 0.1);
+  border-color: rgba(34, 197, 94, 0.4);
+  color: var(--chip-online-text, #16a34a);
+}
+.mode-chip-plain {
+  background: rgba(217, 119, 6, 0.1);
+  border-color: rgba(217, 119, 6, 0.45);
+  color: #d29922;
+  font-weight: 600;
+}
+.mode-chip-debug {
+  background: rgba(239, 68, 68, 0.1);
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #ef4444;
+  font-weight: 600;
 }
 .ai-actions {
   display: flex;

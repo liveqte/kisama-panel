@@ -46,7 +46,15 @@ function collectFromObject(obj: any, out: Set<string>) {
 }
 
 /** 从 localStorage 收集本机全部密钥串（全局/节点私钥、WebDAV 密码、状态页 Token、AI Key） */
+// 💡 TTL 缓存：AI 工具循环每轮请求都调 sanitizeOutbound，原先每轮全量 JSON.parse
+//    整个 localStorage（含大会话历史）；密钥集短时间内不变，10s 内直接复用
+let _secretsCache: { at: number; secrets: string[] } | null = null;
+const SECRETS_CACHE_TTL_MS = 10_000;
+
 function collectSecrets(): string[] {
+  if (_secretsCache && Date.now() - _secretsCache.at < SECRETS_CACHE_TTL_MS) {
+    return _secretsCache.secrets;
+  }
   const out = new Set<string>();
   try {
     for (let i = 0; i < localStorage.length; i++) {
@@ -63,7 +71,9 @@ function collectSecrets(): string[] {
       }
     }
   } catch { /* localStorage 不可用时跳过精确替换，仍有模式兜底 */ }
-  return [...out];
+  const secrets = [...out];
+  _secretsCache = { at: Date.now(), secrets };
+  return secrets;
 }
 
 /** 出站请求体脱敏：精确替换本地密钥 + PEM / 64位Hex 模式替换 */
@@ -215,6 +225,23 @@ async function postChat(
 
 type AiRequestMode = 'direct' | 'auto' | 'relay';
 
+/** OpenAI 兼容响应 → 统一 AiChatResponse（chat 与流式降级路径共用） */
+function mapChatResponse(json: any): AiChatResponse {
+  const msg = json?.choices?.[0]?.message;
+  const tcs: AiToolCall[] = Array.isArray(msg?.tool_calls)
+    ? msg.tool_calls.map((tc: any) => ({
+        id: String(tc?.id || `call_${Math.random().toString(36).slice(2)}`),
+        name: String(tc?.function?.name || ''),
+        args: String(tc?.function?.arguments || '{}'),
+      }))
+    : [];
+  return {
+    content: typeof msg?.content === 'string' ? msg.content : null,
+    toolCalls: tcs,
+    finished: json?.choices?.[0]?.finish_reason === 'stop' && tcs.length === 0,
+  };
+}
+
 /** 发起一次对话补全（支持 tools），返回 content + tool_calls。 */
 export async function chat(
   messages: AiChatMessage[],
@@ -236,20 +263,223 @@ export async function chat(
     body.tools = opts.tools;
     body.tool_choice = 'auto';
   }
-  const json = await postChat(body, cfg, signal);
-  const msg = json?.choices?.[0]?.message;
-  const tcs: AiToolCall[] = Array.isArray(msg?.tool_calls)
-    ? msg.tool_calls.map((tc: any) => ({
-        id: String(tc?.id || `call_${Math.random().toString(36).slice(2)}`),
-        name: String(tc?.function?.name || ''),
-        args: String(tc?.function?.arguments || '{}'),
-      }))
-    : [];
-  return {
-    content: typeof msg?.content === 'string' ? msg.content : null,
-    toolCalls: tcs,
-    finished: json?.choices?.[0]?.finish_reason === 'stop' && tcs.length === 0,
+  return mapChatResponse(await postChat(body, cfg, signal));
+}
+
+// ==================== 流式输出（SSE 逐字） ====================
+
+export interface ChatStreamOptions {
+  tools?: AiToolSchema[];
+  maxTokens?: number;
+  /** 每收到内容增量时回调，参数为累计全文（UI 直接整体替换渲染） */
+  onDelta?: (fullText: string) => void;
+}
+
+/**
+ * 内存级降级标记：接口/中转对 stream:true 给出非 SSE 响应（网关整体缓冲）时置位，
+ * 本页面会话内不再反复尝试流式（直接走 chat 非流式）。网络类瞬时故障不置位。
+ */
+let streamUnavailable = false;
+
+/**
+ * SSE 行缓冲解析器：字节流解码后的文本块 → 按 data: 行回调。
+ * 独立纯函数便于边界测试（CRLF / 裸 CR / 跨块断行 / 无换行结尾）。
+ */
+export function createSseLineParser(onData: (data: string) => void): { push(chunk: string): void; flush(): void } {
+  let buf = '';
+  const processLine = (line: string) => {
+    const t = line.trim();
+    if (!t || t.startsWith(':')) return; // 空行（事件分隔）/ 心跳注释行
+    if (t.startsWith('data:')) onData(t.slice(5).trimStart());
   };
+  return {
+    push(chunk: string) {
+      buf += chunk;
+      const parts = buf.split(/\r\n|\r|\n/);
+      buf = parts.pop() ?? ''; // 末段可能是断行，留缓冲
+      for (const line of parts) processLine(line);
+    },
+    flush() {
+      if (buf) { processLine(buf); buf = ''; }
+    },
+  };
+}
+
+/** 工具调用增量组装：流式协议按 index 分片传 id/name/arguments，需拼回完整调用 */
+function assembleStreamToolCalls(acc: Map<number, { id: string; name: string; args: string }>): AiToolCall[] {
+  return [...acc.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, a]) => ({
+      id: a.id || `call_${Math.random().toString(36).slice(2)}`,
+      name: a.name,
+      args: a.args || '{}',
+    }));
+}
+
+/** 消费 SSE 响应体：增量回调 onDelta，结束后返回与 chat() 相同结构的 AiChatResponse */
+async function consumeSseStream(res: Response, onDelta: (full: string) => void): Promise<AiChatResponse> {
+  const reader = res.body?.getReader();
+  if (!reader) throw new Error('AI 流式响应不可读（response.body 为空）');
+  const decoder = new TextDecoder('utf-8');
+  let content = '';
+  let finishReason: string | null = null;
+  let doneSent = false;
+  let interrupted: string | null = null;
+  const toolAcc = new Map<number, { id: string; name: string; args: string }>();
+
+  const handleData = (data: string) => {
+    if (data === '[DONE]') { doneSent = true; return; }
+    let json: any;
+    try { json = JSON.parse(data); } catch { return; } // 个别网关注入的非 JSON 心跳行
+    const choice = json?.choices?.[0];
+    if (!choice) return;
+    const delta = choice.delta ?? {};
+    if (typeof delta.content === 'string' && delta.content.length) {
+      content += delta.content;
+      onDelta(content);
+    }
+    if (Array.isArray(delta.tool_calls)) {
+      for (const d of delta.tool_calls) {
+        const idx = typeof d?.index === 'number' ? d.index : toolAcc.size;
+        let acc = toolAcc.get(idx);
+        if (!acc) { acc = { id: '', name: '', args: '' }; toolAcc.set(idx, acc); }
+        if (d.id) acc.id = String(d.id);
+        if (typeof d.function?.name === 'string') acc.name += d.function.name;
+        if (typeof d.function?.arguments === 'string') acc.args += d.function.arguments;
+      }
+    }
+    if (choice.finish_reason) finishReason = String(choice.finish_reason);
+  };
+
+  const parser = createSseLineParser(handleData);
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parser.push(decoder.decode(value, { stream: true }));
+    }
+    parser.push(decoder.decode()); // flush 多字节残尾
+    parser.flush();
+  } catch (e: any) {
+    try { reader.cancel(); } catch { /* 已断开 */ }
+    if (e?.name === 'AbortError' || /abort/i.test(e?.message || '')) throw e;
+    interrupted = e?.message || String(e);
+  } finally {
+    try { reader.releaseLock(); } catch { /* 已释放 */ }
+  }
+
+  const toolCalls = assembleStreamToolCalls(toolAcc);
+  // 断流且什么都没收到 → 报错走降级；已收到部分内容 → 尽力返回（部分服务商不发 [DONE] 直接关流，等同正常结束）
+  if (!doneSent && !finishReason && !content && toolCalls.length === 0) {
+    throw new Error(`AI 流式响应中断${interrupted ? `：${interrupted}` : '（连接提前关闭）'}`);
+  }
+  if (interrupted) console.warn('[ai] SSE 中断，返回已接收部分内容:', interrupted);
+  return {
+    content: content || null,
+    toolCalls,
+    finished: finishReason === 'stop' && toolCalls.length === 0,
+  };
+}
+
+/** 流式请求链路：与 postChat 相同的 direct / auto / relay 语义，逐块回调 onDelta */
+async function postStream(
+  body: Record<string, any>,
+  cfg: { baseURL: string; apiKey: string; requestMode: AiRequestMode },
+  signal: AbortSignal | undefined,
+  onDelta: (full: string) => void
+): Promise<AiChatResponse> {
+  const url = `${joinBase(cfg.baseURL)}/chat/completions`;
+  const payload = sanitizeOutbound(JSON.stringify(body));
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (cfg.apiKey) headers['Authorization'] = `Bearer ${cfg.apiKey}`;
+
+  const streamOnce = async (target: string): Promise<AiChatResponse> => {
+    const res = await fetch(target, { method: 'POST', headers, body: payload, signal });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(`AI 接口返回 HTTP ${res.status}: ${text.slice(0, 200)}`);
+    }
+    const ctype = String(res.headers.get('content-type') || '');
+    if (!/text\/event-stream/i.test(ctype)) {
+      // 200 但不是 SSE：网关/中转整体缓冲了响应 → 按普通 JSON 解析（本次成功，仅标记后续不再流式）
+      streamUnavailable = true;
+      const text = await res.text();
+      let json: any;
+      try { json = JSON.parse(text); } catch {
+        throw new Error(`AI 接口响应不是 JSON: ${text.slice(0, 150)}`);
+      }
+      if (!json?.choices?.[0]?.message) {
+        throw new Error(`AI 接口响应格式异常: ${text.slice(0, 150)}`);
+      }
+      const resp = mapChatResponse(json);
+      if (resp.content) onDelta(resp.content);
+      return resp;
+    }
+    return consumeSseStream(res, onDelta);
+  };
+
+  if (cfg.requestMode === 'direct') return streamOnce(url);
+
+  const relay = pickRelayBase();
+  if (cfg.requestMode === 'relay') {
+    if (!relay) throw new Error('请求模式为"强制中转"，但中转站点池未配置或未启用（设置→通用设置）');
+    return streamOnce(`${relay}/kisamaproxy/${url}`);
+  }
+
+  // auto：先直连；网络层失败（CORS 典型症状）且有中转 → 走中转重试一次（语义同 postChat）
+  try {
+    return await streamOnce(url);
+  } catch (e: any) {
+    if (signal?.aborted) throw e;
+    if (e instanceof Error && /AI 接口返回 HTTP/.test(e.message)) throw e; // 业务错误无需中转
+    if (!relay) throw networkErrorHint(e, false);
+    try {
+      return await streamOnce(`${relay}/kisamaproxy/${url}`);
+    } catch (e2: any) {
+      if (signal?.aborted) throw e2;
+      throw networkErrorHint(e2, true);
+    }
+  }
+}
+
+/** 发起一次流式对话补全（支持 tools），逐字回调，返回值与 chat() 同构。失败自动降级非流式。 */
+export async function chatStream(
+  messages: AiChatMessage[],
+  signal?: AbortSignal,
+  opts?: ChatStreamOptions
+): Promise<AiChatResponse> {
+  const cfg = loadAiConfig();
+  if (!cfg) {
+    throw new Error('尚未配置 AI 接口：点击助手面板右上角 ⚙️ 填写接口地址、API Key 与模型名');
+  }
+  // 已知不支持流式 / 无增量回调需求 → 直接走非流式老路
+  if (streamUnavailable || !opts?.onDelta) {
+    return chat(messages, signal, opts);
+  }
+  const body: Record<string, any> = {
+    model: cfg.model,
+    messages: messages.map(m => ({ role: m.role, content: m.content, ...(m.tool_calls ? { tool_calls: m.tool_calls } : {}), ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}) })),
+    temperature: 0.2,
+    max_tokens: opts?.maxTokens ?? 6000,
+    stream: true,
+  };
+  if (opts?.tools?.length) {
+    body.tools = opts.tools;
+    body.tool_choice = 'auto';
+  }
+  try {
+    return await postStream(body, cfg, signal, opts.onDelta);
+  } catch (e: any) {
+    if (signal?.aborted || e?.name === 'AbortError') throw e;
+    // 流式失败且未产出内容 → 降级非流式重试一次（最坏情况 = 原一次性体验）
+    const resp = await chat(messages, signal, { tools: opts.tools, maxTokens: opts.maxTokens });
+    // HTTP/协议类失败说明该接口/网关不适配流式 → 本会话不再尝试；纯网络抖动不标记
+    if (e instanceof Error && /AI 接口返回 HTTP|响应不是 JSON|响应格式异常|流式响应/.test(e.message)) {
+      streamUnavailable = true;
+    }
+    if (resp.content) opts.onDelta(resp.content);
+    return resp;
+  }
 }
 
 // ==================== 计划解析（COMPAT 兼容模式：不支持 tools 的模型走 JSON 计划协议） ====================

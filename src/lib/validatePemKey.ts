@@ -1,7 +1,7 @@
 /**
  * 校验私钥是否合法
- * @param key 私钥字符串 (PEM 格式 或 Hex 格式)
- * @param type 密钥类型：'ecdsa' (PEM) 或 'ecies' (Hex)
+ * @param key 私钥字符串 (ECDSA: 64 位 hex 短格式 或 PKCS#8 PEM；ECIES: Hex 格式)
+ * @param type 密钥类型：'ecdsa' 或 'ecies'
  * @returns { valid: boolean, error?: string }
  */
 export function validatePemKey(
@@ -51,16 +51,31 @@ export function validatePemKey(
   }
 
   // ─────────────────────────────────────
-  // 🔹 ECDSA 类型：校验 PKCS#8 PEM 格式
+  // 🔹 ECDSA 类型：64 位 hex 短格式（tempkey?format=short，API.MD 第十四节）或 PKCS#8 PEM
   // ─────────────────────────────────────
   if (type === 'ecdsa') {
+    // 短格式分支：64 位 hex 标量（32 字节），校验非全零且小于 P-256 阶
+    const noPrefix = trimmed.replace(/^0x/i, '');
+    if (/^[0-9a-fA-F]{64}$/.test(noPrefix)) {
+      const upperHex = noPrefix.toUpperCase();
+      // P-256 阶: 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+      if (upperHex === '0000000000000000000000000000000000000000000000000000000000000000') {
+        return { valid: false, error: '私钥不能为全 0' };
+      }
+      if (upperHex > 'FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551') {
+        return { valid: false, error: '私钥超出 P-256 曲线有效范围' };
+      }
+      return { valid: true };
+    }
+
+    // PEM 分支：PKCS#8 格式
     const header = '-----BEGIN PRIVATE KEY-----';
     const footer = '-----END PRIVATE KEY-----';
   
     if (!trimmed.includes(header)) {
-      return { 
-        valid: false, 
-        error: `私钥必须以 "${header}" 开头（仅支持 PKCS#8 格式）` 
+      return {
+        valid: false,
+        error: `私钥必须为 64 位 hex 短格式，或以 "${header}" 开头（PKCS#8 格式）`
       };
     }
   

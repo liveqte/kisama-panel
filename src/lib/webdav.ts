@@ -237,25 +237,44 @@ export class WebDavClient {
 
   /** 下载文本内容（UTF-8）；404 返回 null */
   async downloadText(remotePath: string): Promise<string | null> {
+    const { text } = await this.downloadTextWithEtag(remotePath);
+    return text;
+  }
+
+  /**
+   * 下载文本并附带响应 ETag（服务器未提供时为 undefined）。
+   * ETag 供 configsync 做乐观并发：PUT 带 If-Match，两台机器同时推送时
+   * 后写者收到 412 并重拉重合并，杜绝互相覆盖；服务器/中转不支持时
+   * 自动降级为无条件 PUT，行为与从前一致。
+   */
+  async downloadTextWithEtag(remotePath: string): Promise<{ text: string | null; etag?: string }> {
     const res = await this.request('GET', remotePath);
-    if (res.status === 404) return null;
+    if (res.status === 404) return { text: null };
     this.assertOk(res, 'GET', remotePath);
-    return String(res.data);
+    return { text: String(res.data), etag: res.headers['etag'] || undefined };
   }
 
   /** 上传文本内容，默认自动创建父级目录 */
-  async uploadText(remotePath: string, content: string, options: { ensureParents?: boolean } = {}): Promise<void> {
+  async uploadText(remotePath: string, content: string, options: { ensureParents?: boolean; ifMatch?: string; ifNoneMatch?: string } = {}): Promise<void> {
     await this.uploadBinary(remotePath, new TextEncoder().encode(content), options);
   }
 
-  /** 上传二进制内容，默认自动创建父级目录 */
-  async uploadBinary(remotePath: string, content: Uint8Array, options: { ensureParents?: boolean } = {}): Promise<void> {
+  /**
+   * 上传二进制内容，默认自动创建父级目录。
+   * @param options.ifMatch 携带 If-Match 条件头：远端 ETag 不匹配（已被他机更新）时
+   *        服务器返回 412，由调用方重拉重合并
+   * @param options.ifNoneMatch 传 '*' 表示仅当远端不存在时才创建（防并发新建互相覆盖）
+   */
+  async uploadBinary(remotePath: string, content: Uint8Array, options: { ensureParents?: boolean; ifMatch?: string; ifNoneMatch?: string } = {}): Promise<void> {
     if (options.ensureParents !== false) {
       const idx = remotePath.lastIndexOf('/');
       if (idx > 0) await this.mkdirp(remotePath.slice(0, idx));
     }
+    const conditionalHeaders: Record<string, string> = {};
+    if (options.ifMatch) conditionalHeaders['If-Match'] = options.ifMatch;
+    if (options.ifNoneMatch) conditionalHeaders['If-None-Match'] = options.ifNoneMatch;
     const res = await this.request('PUT', remotePath, {
-      headers: { 'Content-Type': 'application/octet-stream' },
+      headers: { 'Content-Type': 'application/octet-stream', ...conditionalHeaders },
       body: content as unknown as BodyInit,
     });
     this.assertOk(res, 'PUT', remotePath);

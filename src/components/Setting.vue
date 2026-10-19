@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue';
-import { generateProxyKeys, deriveEcdsaPublicKey, deriveEciesPublicKey } from '../lib/generate_key';
-import { strToU8, zip } from 'fflate';
+// 💡 密钥引擎（@noble/curves）与 ZIP 压缩（fflate）体量大且仅在生成密钥/导出配置包时需要：
+//    使用处动态 import 惰性加载，移出首屏主 chunk
+let keyLib: Promise<typeof import('../lib/generate_key')> | null = null;
+const loadKeyLib = () => (keyLib ??= import('../lib/generate_key'));
 import { validatePemKey } from "../lib/validatePemKey";
 import { sanitizeKeyInput } from '../lib/key-normalize';
 // 💡 ✨ 引入刚才升级好的安保网络层单例
@@ -182,6 +184,7 @@ const handleGenerateAllKeys = async () => { //
   if (!(await confirmDialog({ title: '生成新密钥对', message: '确定要生成新的密钥对吗？生成后旧密钥将失效，已部署的探针需要同步更新公钥。', danger: true }))) return; //
   isGenerating.value = true; //
   try { //
+    const { generateProxyKeys } = await loadKeyLib();
     const keys = await generateProxyKeys(); //
     globalForm.value = { ecdsaPrivateKey: keys.controlEcdsaPrivate, ecdsaPublicKey: keys.agentEcdsaPublic, eciesPrivateKey: keys.controlEciesPrivate, eciesPublicKey: keys.agentEciesPublic }; //
     showToast('密钥已成功生成', 'success'); //
@@ -195,9 +198,10 @@ const downloadSingleFile = (content: string, fileName: string) => { //
   const a = document.createElement('a'); a.href = url; a.download = fileName; a.click(); URL.revokeObjectURL(url); //
 }; //
  //
-const handleDownloadBundle = () => { //
+const handleDownloadBundle = async () => { //
   const { ecdsaPublicKey, eciesPublicKey } = globalForm.value; //
   if (!ecdsaPublicKey || !eciesPublicKey) return showToast('未找到已生成的公钥', 'error'); //
+  const { strToU8, zip } = await import('fflate');
   zip({ "agent_ecdsa_pub.pem": strToU8(ecdsaPublicKey), "agent_ecies_pub.b64": strToU8(eciesPublicKey) }, (err, data) => { //
     if (err) return showToast('打包失败', 'error'); //
     const url = URL.createObjectURL(new Blob([data as any], { type: 'application/zip' })); //
@@ -284,33 +288,50 @@ const handleSaveSettings = () => { //
 
 
 // 💡 ✨【核心新增】：监听手动填入的 ECDSA 私钥，合法时自动反向衍生公钥
-watch(() => globalForm.value.ecdsaPrivateKey, async (newVal) => {
+// 💡 300ms 防抖 + 代序号防乱序：粘贴长 PEM/连续输入时每击键跑一次 WebCrypto 派生太重，
+//    且异步回写可能晚于后续输入落地（旧结果覆盖新结果）
+let ecdsaDeriveSeq = 0;
+let ecdsaDeriveTimer: ReturnType<typeof setTimeout> | null = null;
+watch(() => globalForm.value.ecdsaPrivateKey, (newVal) => {
   globalErrors.value.ecdsa = '';
   const trimmed = newVal ? sanitizeKeyInput(newVal, 'ecdsa') : '';
   // 🔒 反向回写：把粘贴时混入的多余换行符/空白清理掉，保证显示与落盘完全一致
   if (newVal && newVal !== trimmed) globalForm.value.ecdsaPrivateKey = trimmed;
-  
+
   if (!trimmed) {
     globalForm.value.ecdsaPublicKey = '';
     return;
   }
 
-  // 校验 PEM 格式合法性
+  // 校验 PEM 格式合法性（同步轻量校验不防抖，错误即时反馈）
   const res = validatePemKey(trimmed, 'ecdsa');
-  if (res.valid) {
+  if (!res.valid) {
+    globalForm.value.ecdsaPublicKey = '';
+    return;
+  }
+
+  if (ecdsaDeriveTimer) clearTimeout(ecdsaDeriveTimer);
+  const seq = ++ecdsaDeriveSeq;
+  ecdsaDeriveTimer = setTimeout(async () => {
+    ecdsaDeriveTimer = null;
+    if (seq !== ecdsaDeriveSeq) return;
     try {
       // 像素级对齐：调用底层密码学引擎，从私钥中流式提取出公钥
-      globalForm.value.ecdsaPublicKey = await deriveEcdsaPublicKey(trimmed);
+      const { deriveEcdsaPublicKey } = await loadKeyLib();
+      const pub = await deriveEcdsaPublicKey(trimmed);
+      if (seq !== ecdsaDeriveSeq) return; // 防抖窗口内有更新的输入，丢弃过期结果
+      globalForm.value.ecdsaPublicKey = pub;
     } catch (err: any) {
+      if (seq !== ecdsaDeriveSeq) return;
       globalErrors.value.ecdsa = '公钥衍生失败: ' + err.message;
     }
-  } else {
-    globalForm.value.ecdsaPublicKey = '';
-  }
+  }, 300);
 });
 
-// 💡 ✨【核心新增】：监听手动填入的 ECIES 私钥，合法时自动反向衍生公钥
-watch(() => globalForm.value.eciesPrivateKey, async (newVal) => {
+// 💡 ✨【核心新增】：监听手动填入的 ECIES 私钥，合法时自动反向衍生公钥（同 ECDSA：防抖 + 代序号）
+let eciesDeriveSeq = 0;
+let eciesDeriveTimer: ReturnType<typeof setTimeout> | null = null;
+watch(() => globalForm.value.eciesPrivateKey, (newVal) => {
   globalErrors.value.ecies = '';
   const trimmed = newVal ? sanitizeKeyInput(newVal, 'ecies') : '';
   // 🔒 反向回写：剔除粘贴时混入的空格/换行等无关空白，保证 64 位 hex 纯净
@@ -321,18 +342,29 @@ watch(() => globalForm.value.eciesPrivateKey, async (newVal) => {
     return;
   }
 
-  // 校验 Hex 格式合法性
+  // 校验 Hex 格式合法性（同步轻量校验不防抖，错误即时反馈）
   const res = validatePemKey(trimmed, 'ecies');
-  if (res.valid) {
+  if (!res.valid) {
+    globalForm.value.eciesPublicKey = '';
+    return;
+  }
+
+  if (eciesDeriveTimer) clearTimeout(eciesDeriveTimer);
+  const seq = ++eciesDeriveSeq;
+  eciesDeriveTimer = setTimeout(async () => {
+    eciesDeriveTimer = null;
+    if (seq !== eciesDeriveSeq) return;
     try {
       // 像素级对齐：调用底层密码学引擎，从 32 字节 Hex 中换算出压缩公钥 Base64
-      globalForm.value.eciesPublicKey = await deriveEciesPublicKey(trimmed);
+      const { deriveEciesPublicKey } = await loadKeyLib();
+      const pub = await deriveEciesPublicKey(trimmed);
+      if (seq !== eciesDeriveSeq) return;
+      globalForm.value.eciesPublicKey = pub;
     } catch (err: any) {
+      if (seq !== eciesDeriveSeq) return;
       globalErrors.value.ecies = '公钥衍生失败: ' + err.message;
     }
-  } else {
-    globalForm.value.eciesPublicKey = '';
-  }
+  }, 300);
 });
 </script>
 
@@ -341,15 +373,19 @@ watch(() => globalForm.value.eciesPrivateKey, async (newVal) => {
     <div v-if="visible" class="modal-overlay" @click.self="emit('update:visible', false)">
       <div class="modal-content" :class="{ 'editor-mode': activeTab === 'styles' || activeTab === 'scripts' }" style="max-width: 720px;">
         
-        <div class="tabs-nav">
-            <button class="tab-btn" data-ai-id="ai-setting-tab-keys" :class="{ active: activeTab === 'keys' }" @click="activeTab = 'keys'">🔐 密钥设置</button>
-            <button class="tab-btn" data-ai-id="ai-setting-tab-general" :class="{ active: activeTab === 'general' }" @click="activeTab = 'general'">⚙️ 通用设置</button>
-            <button class="tab-btn" data-ai-id="ai-setting-tab-styles" :class="{ active: activeTab === 'styles' }" @click="activeTab = 'styles'">🎨 样式美化</button>
-            <button class="tab-btn" data-ai-id="ai-setting-tab-scripts" :class="{ active: activeTab === 'scripts' }" @click="activeTab = 'scripts'">⚡ 脚本注入</button>
+        <div class="modal-header-tabs">
+          <div class="tabs-nav">
+              <button class="tab-btn" data-ai-id="ai-setting-tab-keys" :class="{ active: activeTab === 'keys' }" @click="activeTab = 'keys'">🔐 密钥设置</button>
+              <button class="tab-btn" data-ai-id="ai-setting-tab-general" :class="{ active: activeTab === 'general' }" @click="activeTab = 'general'">⚙️ 通用设置</button>
+              <button class="tab-btn" data-ai-id="ai-setting-tab-styles" :class="{ active: activeTab === 'styles' }" @click="activeTab = 'styles'">🎨 样式美化</button>
+              <button class="tab-btn" data-ai-id="ai-setting-tab-scripts" :class="{ active: activeTab === 'scripts' }" @click="activeTab = 'scripts'">⚡ 脚本注入</button>
+          </div>
+          <!-- 📱 桌面通用：关闭按钮固定 tabs 行右端（此前设置弹窗只能点遮罩关闭） -->
+          <button class="setting-close-btn" data-ai-id="ai-setting-close" title="关闭设置" @click="emit('update:visible', false)">✕</button>
         </div>
 
         <div class="modal-body">
-          <div v-if="activeTab === 'keys'" class="tab-pane animate-fade">
+          <div v-if="activeTab === 'keys'" class="tab-pane keys-pane animate-fade">
             <div class="quick-header">
               <span class="hint">全局默认连接及加密私钥（手动填入或向导生成）</span>
               <button class="btn secondary btn-sm" @click="handleGenerateAllKeys" :disabled="isGenerating">🪄 重新生成</button>
@@ -363,7 +399,7 @@ watch(() => globalForm.value.eciesPrivateKey, async (newVal) => {
                 <h4>🔐 签名认证 (ECDSA P-256)</h4>
                 <div class="form-group">
                   <label>控制端私钥</label>
-                  <textarea v-model="globalForm.ecdsaPrivateKey" data-ai-id="ai-setting-ecdsa-priv" :class="{'input-error': globalErrors.ecdsa}" rows="3" placeholder="-----BEGIN PRIVATE KEY-----"></textarea>
+                  <textarea v-model="globalForm.ecdsaPrivateKey" data-ai-id="ai-setting-ecdsa-priv" class="key-input" :class="{'input-error': globalErrors.ecdsa}" rows="2" placeholder="64 位 hex 短格式（粘贴 PKCS#8 PEM 自动转换）"></textarea>
                   <p v-if="globalErrors.ecdsa" class="error-message">{{ globalErrors.ecdsa }}</p>
                 </div>
                 <div class="toggle-link" v-if="globalForm.ecdsaPublicKey" @click="showEcdsaPub = !showEcdsaPub">{{ showEcdsaPub ? '▼ 收起代理端公钥' : '▶ 显示代理端公钥' }}</div>
@@ -380,7 +416,7 @@ watch(() => globalForm.value.eciesPrivateKey, async (newVal) => {
                 <h4>📦 数据加密 (ECIES secp256k1)</h4>
                 <div class="form-group">
                   <label>控制端私钥</label>
-                  <textarea v-model="globalForm.eciesPrivateKey" data-ai-id="ai-setting-ecies-priv" :class="{'input-error': globalErrors.ecies}" rows="2" placeholder="32字节 Hex 字符串"></textarea>
+                  <textarea v-model="globalForm.eciesPrivateKey" data-ai-id="ai-setting-ecies-priv" class="key-input key-input-short" :class="{'input-error': globalErrors.ecies}" rows="2" placeholder="32字节 Hex 字符串"></textarea>
                   <p v-if="globalErrors.ecies" class="error-message">{{ globalErrors.ecies }}</p>
                 </div>
                 <div class="toggle-link" v-if="globalForm.eciesPublicKey" @click="showEciesPub = !showEciesPub">{{ showEciesPub ? '▼ 收起代理端公钥' : '▶ 显示代理端公钥' }}</div>
@@ -508,14 +544,41 @@ watch(() => globalForm.value.eciesPrivateKey, async (newVal) => {
 </template>
 
 <style scoped>
-.modal-header-tabs { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); margin-bottom: 20px; padding-bottom: 4px; }
-.tabs-nav { display: flex; gap: 8px; }
-.tab-btn { padding: 10px 20px; background: transparent; border: none; font-size: 1.05rem; font-weight: 600; color: var(--muted); cursor: pointer; position: relative; transition: color 0.2s; }
+.modal-header-tabs { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); margin-bottom: 12px; padding-bottom: 4px; gap: 8px; }
+/* 📱 窄屏 tab 溢出时横向滚动（隐藏滚动条，滑动即切换）；flex:1 占据剩余宽，让关闭按钮恒贴右端 */
+.tabs-nav { display: flex; gap: 8px; min-width: 0; overflow-x: auto; scrollbar-width: none; flex: 1; }
+.tabs-nav::-webkit-scrollbar { display: none; }
+.tab-btn { padding: 10px 20px; background: transparent; border: none; font-size: 1.05rem; font-weight: 600; color: var(--muted); cursor: pointer; position: relative; transition: color 0.2s; white-space: nowrap; flex: none; }
+.setting-close-btn {
+  background: none;
+  border: none;
+  cursor: pointer;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 8px;
+  font-size: 1.15rem;
+  line-height: 1;
+  flex-shrink: 0;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+.setting-close-btn:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+@media (max-width: 768px) {
+  .tab-btn { padding: 10px 14px; font-size: 0.95rem; }
+  /* 📱 触控目标放大 */
+  .setting-close-btn { width: 40px; height: 40px; }
+}
 .tab-btn:hover { color: var(--text); }
 .tab-btn.active { color: var(--primary); }
 .tab-btn.active::after { content: ''; position: absolute; bottom: -5px; left: 0; width: 100%; height: 3px; background: var(--primary); border-radius: 2px; }
-.close-tab-btn { font-size: 1.4rem; padding: 4px 8px; }
-.quick-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px; }
+.quick-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
 .code-editor { display: flex; align-items: stretch; overflow: hidden; }
 .line-gutter { flex: none; box-sizing: border-box; padding: 16px 10px 16px 14px; text-align: right; color: var(--muted); background: var(--surface-3); border: 2px solid var(--border); border-right: none; border-radius: var(--radius-sm) 0 0 var(--radius-sm); font-family: 'SF Mono', 'Consolas', 'Menlo', monospace; font-size: 0.9rem; line-height: 1.6; white-space: pre; user-select: none; overflow: hidden; }
 .css-code-editor, .script-code-editor { flex: 1; min-width: 0; font-family: 'SF Mono', 'Consolas', 'Menlo', monospace !important; background-color: var(--surface-2) !important; color: var(--text) !important; padding: 16px !important; border-radius: 0 var(--radius-sm) var(--radius-sm) 0 !important; border: 2px solid var(--border) !important; line-height: 1.6 !important; font-size: 0.9rem !important; resize: vertical; }
@@ -526,6 +589,15 @@ watch(() => globalForm.value.eciesPrivateKey, async (newVal) => {
 .animate-fade { animation: fadeIn 0.25s ease-in-out; }
 @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
 .modal-body { min-height: 320px; }
+/* 🔑 密钥页紧凑化：默认（公钥收起）时整页高度收敛，常规窗口高度下不出现滚动条 */
+.keys-pane .grid-form { gap: 12px; }
+.keys-pane .quick-actions { margin-bottom: 10px; }
+.keys-pane .form-section h4 { margin-bottom: 8px; }
+.keys-pane .form-group { margin-bottom: 8px; }
+.keys-pane .form-group textarea { min-height: 0; padding: 10px 12px; }
+.keys-pane textarea.key-input { min-height: 84px; }
+.keys-pane textarea.key-input-short { min-height: 54px; }
+.modal-footer { margin-top: 14px; padding-top: 10px; }
 /* 编辑器模式（样式美化/脚本注入 tab）：容器不滚动，编辑器填满剩余高度，滚动全部收敛到 textarea 内部（含横向），杜绝双滚动条 */
 .modal-content.editor-mode { display: flex; flex-direction: column; height: min(82vh, 760px); overflow: hidden; }
 .modal-content.editor-mode .modal-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }

@@ -2,6 +2,8 @@
 import type { AgentNode } from '../types';
 import { formatBytes } from '../lib/format';
 import { showPreview } from '../composables/usePreview';
+// 📱 触屏设备整体禁用悬浮预览（纯 hover 交互，触屏上 tap 会误触且无法 hover 离开）
+import { isTouch } from '../composables/useViewport';
 
 defineProps<{
   node: AgentNode | null;
@@ -26,7 +28,7 @@ const formatDate = (timestamp?: number): string => {
 
 <template>
   <Transition name="preview-slide">
-    <div v-if="showPreview && node && node.baseinfo" class="node-preview">
+    <div v-if="!isTouch && showPreview && node && node.baseinfo" class="node-preview">
       <div class="preview-header">
         <h4>{{ node.name }}</h4>
         <span class="version-badge">v{{ node.baseinfo.version }}</span>
@@ -61,6 +63,10 @@ const formatDate = (timestamp?: number): string => {
           <span class="label">创建时间</span>
           <span class="value">{{ formatDate(node.createdAt) }}</span>
         </div>
+        <div class="info-row" v-if="node.updatedAt">
+          <span class="label">修改时间</span>
+          <span class="value">{{ formatDate(node.updatedAt) }}</span>
+        </div>
         <div class="info-row" v-if="node.baseinfo.ipv4">
           <span class="label">IPv4</span>
           <span class="value ip-text">{{ node.baseinfo.ipv4 }}</span>
@@ -80,6 +86,8 @@ const formatDate = (timestamp?: number): string => {
   bottom: 24px;
   right: 24px;
   width: 320px;
+  /* 📱 窄屏兜底：不超出视口 */
+  max-width: calc(100vw - 32px);
   background: var(--card);
   backdrop-filter: blur(10px);
   border: 1px solid var(--border);

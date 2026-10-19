@@ -11,6 +11,8 @@
  * 合法性判据：页面内容含 trycloudflare.com 即认为合法。
  * 提取两步走（带协议形式 → 裸域名兜底），统一规范为 https://<host> 返回
  * （trycloudflare 仅支持 HTTPS，getTerminalWsUrl 亦依赖 https 前缀推导 wss）。
+ * 抓取绕过一切 HTTP 缓存（no-store + 时间戳 query），发布页域名支持
+ * 裸写（shz.al/~xxx）与带协议两种形式，路径一律保留。
  */
 import { normalizeProxyHost } from './agent-client';
 
@@ -31,17 +33,25 @@ const BARE_HOST_RE = /(?:^|[^a-z0-9-])((?:[a-z0-9-]+\.)+trycloudflare\.com)/i;
  * 由调用方（syncNodeBaseInfo）决定保留旧地址退回还是置离线。
  */
 export async function resolveShzTarget(domain: string, timeoutMs = 8000): Promise<string> {
-  const host = normalizeProxyHost(domain);
+  const raw = String(domain || '').trim().replace(/\/+$/, '');
+  const host = normalizeProxyHost(raw);
   if (!host) throw new Error('shz.al 域名为空，无法解析隧道地址');
 
-  // 用户带协议则尊重其输入，否则默认 https（shz.al 发布页为 HTTPS 服务）
-  const url = /^https?:\/\//i.test(domain) ? domain.replace(/\/+$/, '') : `https://${host}`;
+  // 用户带协议则尊重其输入，否则默认 https（shz.al 发布页为 HTTPS 服务）。
+  // 裸域名输入必须按原文保留路径：shz.al/~xxx 的 ~xxx 是发布页路径，
+  // normalizeProxyHost 只剩主机名，直接拼 host 会错抓 shz.al 首页
+  const url = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   let text: string;
   try {
-    const res = await fetch(url, { signal: controller.signal, redirect: 'follow' });
+    // 🚫 双保险绕缓存：shz.al 发布页响应头为 Cache-Control: public, max-age=7200，
+    //    默认缓存策略会让浏览器在隧道轮换后最长 2 小时命中本地缓存拿到旧隧道地址；
+    //    no-store 禁读禁写浏览器缓存，时间戳 query（缓存键含 query）再绕过 CDN 边缘缓存，
+    //    保证每轮同步抓到的都是发布页实时内容
+    const bustUrl = `${url}${url.includes('?') ? '&' : '?'}_=${Date.now()}`;
+    const res = await fetch(bustUrl, { signal: controller.signal, redirect: 'follow', cache: 'no-store' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     text = await res.text();
   } catch (e: any) {

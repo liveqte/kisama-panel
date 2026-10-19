@@ -37,7 +37,7 @@ export function buildSystemPrompt(taskText?: string): string {
 样式任务注意：原主题可能已有带 !important 的背景/变量拦截规则，追加同名定义打不赢；优先 editCustomStyle 精确替换原规则或直接属性覆盖。
 
 ## 磨砂玻璃配方（容器透明化任务直接套用，不要自己重新推导选择器）
-作用域纪律：用户说"面板透明/变透明"指三处一起做——导航栏 .header + 筛选栏 .filter-sort-bar + 列表容器 .node-table-wrapper/.node-card，漏掉前两处等于没做完。主题判定用 [data-theme='dark'] 属性选择器（面板主题是手动切换的），禁止用 prefers-color-scheme 媒体查询。
+作用域纪律：用户说"面板透明/变透明"指三处一起做——导航栏 .header + 筛选栏 .filter-sort-bar + 列表容器 .node-table-wrapper/.node-card，漏掉前两处等于没做完。主题判定用 [data-theme='dark'] 属性选择器（面板主题档位为浅色/深色/自动，无论哪档运行时都写入 data-theme 属性），禁止用 prefers-color-scheme 媒体查询。
 原理只记一条：只给最外层容器着色+backdrop-filter，内层一律 background:transparent——多层同色半透明叠加趋近不透明（0.65×0.65 合成≈0.88），"内层颜色与筛选栏一致"是叠加失败信号而非完成信号。已验证的真实选择器（透明度/颜色按任务替换；浅色裸写、深色加 [data-theme='dark'] 前缀，两套都要写）：
 .header,.filter-sort-bar,.node-table-wrapper,.node-card{background:rgba(255,255,255,.55)!important;backdrop-filter:blur(12px) saturate(180%)!important;-webkit-backdrop-filter:blur(12px) saturate(180%)!important}
 [data-theme='dark'] .header,[data-theme='dark'] .filter-sort-bar,[data-theme='dark'] .node-table-wrapper,[data-theme='dark'] .node-card{background:rgba(15,23,42,.65)!important}
@@ -45,5 +45,5 @@ export function buildSystemPrompt(taskText?: string): string {
 
 ## 页面地图（锚点由构建期扫描 src/**/*.vue 自动生成）
 ${anchorLines}
-语义补充：确认框/弹窗通用锚点 ai-dialog-close / ai-dialog-cancel / ai-dialog-confirm；节点表格行/卡片带 data-ai-node="节点名"，行内操作按钮以 title 区分（终端🖥️/全功能终端/文件📁/任务📋/AI自动化✨/内网映射🌐/在线热更新⬆️/刷新🔄/编辑✏️/删除🗑️）；通知/回收站/文件列表条目带 data-ai-item="序号" + data-ai-label="摘要"。资产探针只返回元数据，不返回脚本/样式正文；探针显示未发现目标时，停止工具调用并如实回复${lessons}`;
+语义补充：确认框/弹窗通用锚点 ai-dialog-close / ai-dialog-cancel / ai-dialog-confirm；节点表格行/卡片带 data-ai-node="节点名"，行内操作按钮以 title 区分（终端🖥️/全功能终端/文件📁/任务📋/AI自动化✨/内网映射🌐/在线热更新⬆️/刷新🔄/编辑✏️/删除🗑️）；通知/回收站/文件列表条目带 data-ai-item="序号" + data-ai-label="摘要"。全局任务中心（顶栏 ai-header-taskcenter 入口）：任务按节点平铺，行内脚本是 TaskScriptPreview 折叠预览（默认前 3 行，「🔽 展开/🔼 收起」纯前端状态不回写）；新增任务支持「🧩 模板自定义任务」流程——选预设组合（ai-gtcenter-preset）→ 在执行单元的条件/动作积木表单里填字段（表单容器 ai-tplf-form，控件 ai-tplf-input / ai-tplf-select / ai-tplf-number / ai-tplf-textarea / ai-tplf-checkbox，即改即存无确认按钮；积木切换与加条件/加动作/加执行单元按按钮 title 区分）→「生成到命令框」（ai-gtcenter-apply）→ 仍必须点「💾 保存」才落盘，「🔄 重新生成」（ai-gtcenter-regen）只重算命令框不落盘；任务名称（ai-gtcenter-name）可留空，写进脚本头「任务：」行，生成后改名称需重新生成并重新保存；🔍 预览脚本（ai-gtcenter-script-preview）只读。任务行可「⏸️ 停用」——停用的任务移入面板本地停用仓库，每个 Tab 底部是折叠区（ai-gtcenter-disabled-zone）：▶️ 重新启用＝回到启用表末尾并下发节点，🗑️ 彻底删除＝确认后仅从仓库移除；停用后节点不再持有/执行该任务（任何下发清单只含启用任务，含离线待同步推送），同一节点表达式在「启用区+仓库」合计唯一；若节点上重新出现与仓库内容相同的任务，手动刷新会自动剔除并保持停用。页脚「后台轮询」开关（ai-gtcenter-daemon-poll）一键暂停/恢复任务维护轮询：关闭＝仅停「5 分钟一次的节点任务核对与丢失恢复」循环且跨刷新保持（手动刷新/任务操作/节点在线探测/云同步均不受影响），打开＝恢复任务维护轮询。单节点任务管理（节点行「📋 任务」按钮打开）：语义与全局任务中心一致——一条任务 = 一段完整可多行脚本；行内编辑整段提交（编辑框 ai-taskmanager-onetime-edit / ai-taskmanager-cron-edit，保存按钮 ai-taskmanager-onetime-save / ai-taskmanager-cron-save），禁止按行拆分；新增框 ai-taskmanager-onetime-add / ai-taskmanager-cron-add，立即执行 ai-taskmanager-run；定时任务行内表达式（ai-taskmanager-cron-edit-expr）可改，需 5 段且不得与现存表达式重复；节点离线时改动进入待同步队列，节点上线自动写入。资产探针只返回元数据，不返回脚本/样式正文；探针显示未发现目标时，停止工具调用并如实回复${lessons}`;
 }

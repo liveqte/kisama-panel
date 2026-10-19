@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue';
 import { WebDavClient, loadWebDavConfig, saveWebDavConfig, clearWebDavConfig } from '../lib/webdav';
+import { runConfigSync } from '../lib/configsync';
 import { readProxyConfig } from '../lib/proxy-health';
+import { buildWebDavShareLink, parseWebDavShareLink } from '../lib/share-link';
 import { useToast } from '../composables/useToast';
 
 const { showToast } = useToast();
@@ -134,6 +136,72 @@ const handleLogout = () => {
   emit('changed');
   showToast('已退出登录并清除本地保存的 WebDAV 配置', 'info');
 };
+
+// ☁️ 立即同步：怀疑双机配置分叉时的人工一键收敛入口
+// （平时靠变更即触发/定时轮询，此按钮用于"我现在就要对齐"的场景）
+const syncingNow = ref(false);
+const handleSyncNow = async () => {
+  if (syncingNow.value) return;
+  syncingNow.value = true;
+  try {
+    const outcome = await runConfigSync({ notify: (message, type) => showToast(message, type ?? 'info') });
+    if (outcome === 'in-sync') showToast('✓ 云端与本机配置已一致', 'success');
+    else if (outcome === 'busy') showToast('⏳ 上一轮同步尚未结束，请稍后再试', 'info');
+    emit('changed'); // 同步结果会更新链路健康状态，刷新头部按钮展示
+  } finally {
+    syncingNow.value = false;
+  }
+};
+
+// 🔗 分享链接导入：粘贴 kisama://dav?... 链接自动填充表单，后续仍走「测试连接 → 登录」校验链路
+const davImportText = ref('');
+
+const applyDavShareLink = (text: string): boolean => {
+  const parsed = parseWebDavShareLink(text);
+  if (!parsed) return false;
+  form.value.serverUrl = parsed.serverUrl;
+  form.value.username = parsed.username || '';
+  form.value.password = parsed.password || '';
+  form.value.basePath = parsed.basePath || '';
+  form.value.proxyDomain = parsed.proxyDomain || '';
+  if (parsed.proxyDomain) showAdvanced.value = true;
+  testPassedAt.value = 0;
+  showToast('已从分享链接填充，请测试连接后登录', 'success');
+  return true;
+};
+
+const handleDavImport = () => {
+  const text = davImportText.value.trim();
+  if (!text) return; // 空输入直接忽略（避免重复触发时误报“无法识别”）
+  if (applyDavShareLink(text)) {
+    davImportText.value = '';
+  } else {
+    showToast('无法识别的 WebDAV 分享链接', 'error');
+  }
+};
+
+const handleDavImportPaste = (e: ClipboardEvent) => {
+  const text = e.clipboardData?.getData('text') || '';
+  if (!text) return;
+  if (applyDavShareLink(text)) {
+    davImportText.value = '';
+    e.preventDefault();
+  }
+  // 解析失败不拦截粘贴：原文留在输入框，用户可手动点「解析」或核对内容
+};
+
+// 🔗 分享：把已登录保存的 WebDAV 配置生成分享链接复制（含账号密码明文）
+const handleCopyDavShareLink = async () => {
+  const saved = loadWebDavConfig();
+  if (!saved) return;
+  const link = buildWebDavShareLink(saved);
+  try {
+    await navigator.clipboard.writeText(link);
+    showToast('分享链接已复制（含账号密码明文，请妥善保管）', 'success');
+  } catch {
+    showToast('复制失败，请检查浏览器剪贴板权限', 'error');
+  }
+};
 </script>
 
 <template>
@@ -147,10 +215,32 @@ const handleLogout = () => {
 
         <div class="quick-actions" v-if="loggedIn">
           <span>✅ 已登录：{{ loggedInServer }}</span>
-          <button class="btn secondary btn-sm" @click="handleLogout">退出登录</button>
+          <div class="quick-actions-btns">
+            <!-- 🔗 分享：已登录配置生成 kisama:// WebDAV 分享链接 -->
+            <button class="btn secondary btn-sm" title="复制含账号密码的分享链接，对方面板可直接粘贴导入" @click="handleCopyDavShareLink">
+              🔗 分享链接
+            </button>
+            <!-- ☁️ 立即同步：人工一键收敛（怀疑双机配置分叉时使用） -->
+            <button class="btn secondary btn-sm" :disabled="syncingNow" title="立即与云端核对并合并配置" @click="handleSyncNow">
+              {{ syncingNow ? '⏳ 同步中...' : '☁️ 立即同步' }}
+            </button>
+            <button class="btn secondary btn-sm" @click="handleLogout">退出登录</button>
+          </div>
         </div>
 
         <p class="hint">用于配置文件的云端备份与同步。账号与密码仅保存在本机浏览器中，不会上传到任何第三方。</p>
+
+        <!-- 🔗 分享链接导入：粘贴 kisama:// WebDAV 链接自动填充表单 -->
+        <div class="share-import">
+          <input
+            v-model="davImportText"
+            type="text"
+            placeholder="粘贴 kisama:// WebDAV 分享链接，自动填充下方表单"
+            @paste="handleDavImportPaste"
+            @keyup.enter="handleDavImport"
+          />
+          <button class="btn secondary" @click="handleDavImport">解析</button>
+        </div>
 
         <div class="grid-form">
           <!-- 第一行：服务器地址 + 远端目录 -->
@@ -221,6 +311,37 @@ const handleLogout = () => {
 </template>
 
 <style scoped>
+/* 已登录横幅右侧按钮组：分享 + 退出登录 */
+.quick-actions-btns {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* 🔗 分享链接导入行 */
+.share-import {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.share-import input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px dashed var(--border-strong, #d8e0ea);
+  border-radius: var(--radius-sm, 8px);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 0.85rem;
+}
+
+.share-import input:focus {
+  outline: none;
+  border-color: var(--primary);
+  border-style: solid;
+}
+
 /* 双列行布局：同一行的表单项平分宽度 */
 .form-row {
   display: flex;

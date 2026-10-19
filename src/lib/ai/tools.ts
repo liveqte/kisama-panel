@@ -82,9 +82,9 @@ const uiTools: AiToolSchema[] = [
     type: 'function',
     function: {
       name: 'theme',
-      description: '切换页面主题（浅色/深色）。',
+      description: '切换页面主题（浅色/深色/自动，自动档=白天浅色、18:00–06:00 深色）。',
       parameters: S('切换主题', ['mode'], {
-        mode: { type: 'string', enum: ['light', 'dark'] },
+        mode: { type: 'string', enum: ['light', 'dark', 'auto'] },
       }),
     },
   },
@@ -332,6 +332,23 @@ export const MUTATION_TOOLS = new Set([
 /** 工具名 → 是否内容型读取（观察不截断） */
 export const CONTENT_READ_TOOLS = new Set(['getCustomStyle', 'getCustomScript']);
 
+/**
+ * 工具名 → 结构化清单/批量结果类：观察随节点规模线性增长，必须全文回传（12000 字符档）。
+ * 300 字符档会把名单截掉尾巴且截断是确定性的——模型重读 N 次拿到的都是同一段，
+ * 永远看不到其余条目（实测 36 节点 getNodeList 全文 1341 字符被截到 300，离线名单
+ * 只露出前 5 个，模型按工具规约"先查准确名单再调用"反复重读 → 证据相同零写入 →
+ * 收敛防线提前停止，任务失败）。批量工具单次 ≤10 个仍可能带长名单/失败明细，同档处理。
+ */
+export const LIST_RESULT_TOOLS = new Set([
+  'getNodeList', 'listNodes', 'listRecycleBin', 'listProxies',
+  'probeIpInfo', 'addNodes', 'updateNodes', 'removeNodes', 'restoreNodes', 'updateProxyPool',
+]);
+
+/** 工具观察回传上限：内容读取/清单类 12000，其余 300 */
+export function observCap(toolName: string): number {
+  return CONTENT_READ_TOOLS.has(toolName) || LIST_RESULT_TOOLS.has(toolName) ? 12_000 : 300;
+}
+
 /** 删除/清理自定义资产时必须先调用的轻量探针 */
 export const ASSET_PROBE_TOOL = 'inspectCustomAssets';
 
@@ -353,7 +370,7 @@ export function describeTool(name: string, args: Record<string, any>): string {
       if (args.panel === 'settings') return `打开设置${args.tab ? ` → ${args.tab}` : ''}`;
       return `打开 ${args.panel}`;
     }
-    case 'theme': return `切换到${args.mode === 'dark' ? '深色' : '浅色'}模式`;
+    case 'theme': return `切换到${args.mode === 'dark' ? '深色' : args.mode === 'auto' ? '自动' : '浅色'}模式`;
     case 'wait': return `等待 ${args.ms ?? 600}ms`;
     case 'answer': return '💬 回复用户';
     case 'removeNodes': return `移入回收站 ${(Array.isArray(args.nodes) ? args.nodes : []).join('、')}`;

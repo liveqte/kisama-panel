@@ -35,7 +35,15 @@ export function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-/** UTF-8 文本 → base64（TextEncoder 方案，替代已废弃的 unescape(encodeURIComponent())） */
-export function textToBase64(text: string): string {
-  return bytesToB64(new TextEncoder().encode(text));
+/** hex → Uint8Array（容忍 0x 前缀与空白符；长度为奇数或含非 hex 字符时抛错） */
+export function hexToBytes(hex: string): Uint8Array {
+  const clean = hex.trim().replace(/^0x/i, '').replace(/\s/g, '');
+  if (clean.length === 0 || clean.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(clean)) {
+    throw new Error(`非法 hex 字符串，长度: ${clean.length}`);
+  }
+  const bytes = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
 }

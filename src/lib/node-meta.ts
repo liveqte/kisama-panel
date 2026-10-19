@@ -2,18 +2,21 @@
 // 🏷️ 节点元信息展示与版本特性开关（NodeCard / NodeTable 两种视图共用，
 //    原先 8 组函数在两个组件里逐行复制，现统一收敛于此）
 import { isVersionAtLeast, isGoVersion } from './version';
-import { isLegacyAgentVersion } from './proto-detect';
 import type { AgentNode } from '../types';
+
+/** 面板支持的最低 Agent 版本（0.4.8 V2 五段签名协议代际；更早版本无法连接，角标提示手动升级） */
+export const MIN_SUPPORTED_AGENT_VERSION = '0.4.8';
 
 /** 通过版本特征刚性判定当前是否为 PHP 探针节点 */
 export const isPhpNode = (node: AgentNode): boolean => {
   return !!node.baseinfo?.version?.toLowerCase().includes('php');
 };
 
-/** ⚠️ LEGACY_AGENT_SUPPORT（0.6.0 移除）：旧版 agent（<0.4.8）提示角标。
+/** 旧版 agent（<0.4.8）提示角标：面板已停止支持该代际协议，无法连接，仅供手动升级指引。
  *  不排除 PHP 探针节点 —— 其同样走旧 2 段签名协议，纯按版本号判定。 */
 export const isLegacyAgent = (node: AgentNode): boolean => {
-  return isLegacyAgentVersion(node.baseinfo?.version);
+  const version = node.baseinfo?.version;
+  return !!version && !isVersionAtLeast(version, MIN_SUPPORTED_AGENT_VERSION);
 };
 
 /** 🤖 AI 自动化按钮需要代理版本 >= 0.4.3 才支持（临时密钥模块），PHP 版本同样开放 */

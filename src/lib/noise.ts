@@ -22,27 +22,28 @@ const base64ToUint8Array = (base64: string): Uint8Array => {
 };
 
 // ============ 单例加载 WASM 模块 ============
-let noiseLibCache: any = null;
+// 💡 缓存 in-flight Promise 而非仅缓存结果：并发 Noise.create（如连续开两个终端）时
+//    不会重复解码 213KB base64 并重复实例化 WASM
+let noiseLibPromise: Promise<any> | null = null;
 const initNoiseLib = (): Promise<any> => {
-    return new Promise((resolve, reject) => {
-      if (noiseLibCache) {
-        return resolve(noiseLibCache);
-      }
-      
-      try {
-        loadWasmBytes().then((wasmBytes) => {
-          createNoise({ wasmBinary: wasmBytes }, (instance: any) => {
-            noiseLibCache = instance;
-            resolve(instance);
-          });
-        }).catch(reject);
-        
-      } catch (err) {
-        console.error('[Noise] WASM 模块加载彻底失败:', err);
+  noiseLibPromise ??= new Promise((resolve, reject) => {
+    try {
+      loadWasmBytes().then((wasmBytes) => {
+        createNoise({ wasmBinary: wasmBytes }, (instance: any) => {
+          resolve(instance);
+        });
+      }).catch((err) => {
+        noiseLibPromise = null; // 失败允许下次重试
         reject(err);
-      }
-    });
-  };
+      });
+    } catch (err) {
+      noiseLibPromise = null;
+      console.error('[Noise] WASM 模块加载彻底失败:', err);
+      reject(err);
+    }
+  });
+  return noiseLibPromise;
+};
 
 // ============ Noise 加密封装类 ============
 export class Noise {

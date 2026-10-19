@@ -1,7 +1,7 @@
 // src/main.ts
 import { createApp } from 'vue';
-import './style.css';  // 脚手架全局样式先加载，确保 App.vue 的主题变量在层叠中胜出
 import App from './App.vue';
+// 全局样式统一收敛在 App.vue 非 scoped <style>（主题变量/移动端基底层），无独立全局 css 文件
 
 const app = createApp(App);
 
@@ -16,5 +16,4 @@ if (!el) {
   console.error('❌ #app element not found!');
 } else {
   app.mount('#app');
-  console.log('✅ Vue app mounted');
 }

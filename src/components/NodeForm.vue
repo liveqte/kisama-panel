@@ -4,6 +4,8 @@ import { ref, computed, watch } from 'vue'
 import { validatePemKey } from '../lib/validatePemKey'
 import { isShzDomain } from '../lib/shz-resolver'
 import { useToast } from '../composables/useToast'
+import { sanitizeKeyInput } from '../lib/key-normalize'
+import { buildNodeShareLink, parseNodeShareLink } from '../lib/share-link'
 
 const { showToast } = useToast()
 import type { NodeFormData, NodeRelayMode } from '../types' // [新增] 引入刚刚定义的公共类型
@@ -12,6 +14,8 @@ const props = defineProps<{
   // [修改] 直接复用 NodeFormData，并补充 id (因为编辑时可能需要)
   modelValue?: NodeFormData
   isEdit?: boolean
+  // [新增] 全局密钥配置：分享链接导入时比对密钥去重、编辑模式生成分享链接时兜底
+  globalConfig?: { ecdsaPrivateKey?: string; eciesPrivateKey?: string }
 }>()
 
 const emit = defineEmits<{
@@ -101,10 +105,122 @@ const handleSubmit = () => {
     relayMode: form.value.relayMode === 'auto' ? undefined : form.value.relayMode
   })
 }
+
+// 🔗 分享链接导入（仅添加模式）：粘贴 kisama://node?... 链接自动填充表单
+const shareImportText = ref('')
+
+const applyShareLink = (text: string): boolean => {
+  const parsed = parseNodeShareLink(text)
+  if (!parsed) return false
+  form.value.name = parsed.name || form.value.name
+  form.value.domain = parsed.domain
+  // 密钥逐把与全局比对：与全局一致的钥匙不写入节点级字段（沿用全局密钥，避免冗余的两套密钥）
+  const globalHit: string[] = []
+  let wroteAdvanced = false
+  if (parsed.ecdsaPrivateKey) {
+    if (
+      props.globalConfig?.ecdsaPrivateKey &&
+      sanitizeKeyInput(parsed.ecdsaPrivateKey, 'ecdsa') === sanitizeKeyInput(props.globalConfig.ecdsaPrivateKey, 'ecdsa')
+    ) {
+      globalHit.push('ECDSA')
+    } else {
+      form.value.ecdsaPrivateKey = parsed.ecdsaPrivateKey
+      wroteAdvanced = true
+    }
+  }
+  if (parsed.eciesPrivateKey) {
+    if (
+      props.globalConfig?.eciesPrivateKey &&
+      sanitizeKeyInput(parsed.eciesPrivateKey, 'ecies') === sanitizeKeyInput(props.globalConfig.eciesPrivateKey, 'ecies')
+    ) {
+      globalHit.push('ECIES')
+    } else {
+      form.value.eciesPrivateKey = parsed.eciesPrivateKey
+      wroteAdvanced = true
+    }
+  }
+  if (parsed.forceNoiseWss !== undefined) {
+    form.value.forceNoiseWss = parsed.forceNoiseWss
+    wroteAdvanced = true
+  }
+  if (parsed.incognitoMode !== undefined) form.value.incognitoMode = parsed.incognitoMode
+  if (parsed.relayMode !== undefined) {
+    form.value.relayMode = parsed.relayMode
+    wroteAdvanced = true
+  }
+  // 仅当实际写入了高级字段（密钥/开关/中转）才展开高级设置
+  if (wroteAdvanced) showAdvanced.value = true
+  showToast(
+    globalHit.length
+      ? `已填充；${globalHit.join('/')}密钥与全局密钥一致，将沿用全局密钥`
+      : '已从分享链接填充表单',
+    'success'
+  )
+  return true
+}
+
+const handleImportInput = () => {
+  const text = shareImportText.value.trim()
+  if (!text) return // 空输入直接忽略（避免重复触发时误报“无法识别”）
+  if (applyShareLink(text)) {
+    shareImportText.value = ''
+  } else {
+    showToast('无法识别的节点分享链接', 'error')
+  }
+}
+
+const handleImportPaste = (e: ClipboardEvent) => {
+  const text = e.clipboardData?.getData('text') || ''
+  if (!text) return
+  if (applyShareLink(text)) {
+    shareImportText.value = ''
+    e.preventDefault()
+  }
+  // 解析失败不拦截粘贴：原文留在输入框，用户可手动点「解析」或核对内容
+}
+
+// 🔗 编辑模式：按「节点自身优先、全局兜底」的密钥优先级生成分享链接并复制
+const handleCopyShareLink = async () => {
+  const ecdsaRaw = form.value.ecdsaPrivateKey?.trim() || props.globalConfig?.ecdsaPrivateKey || ''
+  const eciesRaw = form.value.eciesPrivateKey?.trim() || props.globalConfig?.eciesPrivateKey || ''
+  const link = buildNodeShareLink({
+    name: form.value.name,
+    domain: form.value.domain,
+    ecdsaPrivateKey: ecdsaRaw ? sanitizeKeyInput(ecdsaRaw, 'ecdsa') : undefined,
+    eciesPrivateKey: eciesRaw ? sanitizeKeyInput(eciesRaw, 'ecies') : undefined,
+    forceNoiseWss: form.value.forceNoiseWss,
+    incognitoMode: form.value.incognitoMode,
+    relayMode: form.value.relayMode
+  })
+  try {
+    await navigator.clipboard.writeText(link)
+    showToast(
+      ecdsaRaw || eciesRaw
+        ? '分享链接已复制（含节点私钥，请妥善保管）'
+        : '分享链接已复制（节点与全局均未配置私钥，链接仅含地址）',
+      'success'
+    )
+  } catch {
+    showToast('复制失败，请检查浏览器剪贴板权限', 'error')
+  }
+}
 </script>
 
 <template>
   <form @submit.prevent="handleSubmit" class="node-form">
+    <!-- 🔗 分享链接导入（仅添加模式）：粘贴 kisama:// 链接自动填充表单 -->
+    <div v-if="!isEdit" class="share-import">
+      <input
+        v-model="shareImportText"
+        type="text"
+        data-ai-id="ai-nodeform-share-import"
+        placeholder="粘贴 kisama:// 节点分享链接，自动填充下方表单"
+        @paste="handleImportPaste"
+        @keyup.enter="handleImportInput"
+      />
+      <button type="button" class="btn secondary" data-ai-id="ai-nodeform-share-parse" @click="handleImportInput">解析</button>
+    </div>
+
     <!-- 基础字段 -->
     <div class="form-grid">
       <div class="form-group">
@@ -163,12 +279,12 @@ const handleSubmit = () => {
         </div>
 
         <div class="form-group">
-          <label>ECDSA 私钥 <span class="optional">(签名认证，支持 PKCS#8)</span></label>
+          <label>ECDSA 私钥 <span class="optional">(签名认证，64 位 hex 短格式 / PKCS#8)</span></label>
           <textarea
             v-model="form.ecdsaPrivateKey"
             data-ai-id="ai-nodeform-ecdsa"
-            placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"
-            rows="4"
+            placeholder="64 位 hex 短格式（tempkey?format=short 下发，粘贴 PEM 自动转换）"
+            rows="2"
             :class="{ 'input-error': errors.ecdsa }"
           ></textarea>
           <span v-if="errors.ecdsa" class="error-message">{{ errors.ecdsa }}</span>
@@ -189,6 +305,10 @@ const handleSubmit = () => {
     </Transition>
 
     <div class="form-actions">
+      <!-- 🔗 编辑模式：按节点自身优先、全局兜底生成分享链接 -->
+      <button v-if="isEdit" type="button" class="btn secondary share-btn" data-ai-id="ai-nodeform-share" @click="handleCopyShareLink">
+        🔗 复制分享链接
+      </button>
       <button type="button" class="btn secondary" data-ai-id="ai-nodeform-cancel" @click="$emit('cancel')">取消</button>
       <button type="submit" class="btn primary" data-ai-id="ai-nodeform-submit">
         {{ isEdit ? '保存修改' : '添加节点' }}
@@ -220,6 +340,35 @@ const handleSubmit = () => {
 
 .form-group {
   margin-bottom: 0;
+}
+
+/* 🔗 分享链接导入行（仅添加模式） */
+.share-import {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.share-import input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px dashed var(--border-strong, #d8e0ea);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 0.85rem;
+}
+
+.share-import input:focus {
+  outline: none;
+  border-color: var(--primary);
+  border-style: solid;
+}
+
+/* 编辑模式分享按钮靠左，与右侧取消/保存分隔 */
+.share-btn {
+  margin-right: auto;
 }
 
 .required {
@@ -412,9 +561,13 @@ const handleSubmit = () => {
   display: flex;
   justify-content: flex-end;
   gap: 12px;
-  margin: 24px -24px -24px; /* 负外边距横向铺满弹窗、纵向盖住弹窗内边距，滚动时内容不会从按钮下方穿出 */
+  margin: 24px -24px 0; /* 负外边距横向铺满弹窗；纵向交给下方阴影补齐，避免负边距收缩粘性约束盒留缝 */
   padding: 16px 24px 24px;
   border-top: 1px solid var(--border);
   background: var(--card);
+  /* 实心阴影向下延伸 30px：无论粘性钉住还是滚动到底，都盖住弹窗底部内边距
+     （粘性元素不能越过表单底边，钉住时距弹窗内底边约有 25px 缝隙），
+     杜绝表单文字从按钮条下方穿出显示 */
+  box-shadow: 0 30px 0 0 var(--card);
 }
 </style>

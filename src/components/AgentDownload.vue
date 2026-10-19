@@ -6,59 +6,110 @@ import { b64ToBytes, bytesToB64, bytesToHex } from '../lib/b64';
 import { useToast } from '../composables/useToast';
 import {
   AGENT_REPO,
-  fetchLatestReleaseTagOrMain,
+  fetchReleaseList,
+  applyAccelerator,
+  GH_ACCELERATORS,
+  SOURCE_STORAGE_KEY,
+  readAgentSourceConfig,
   PY_PLACEHOLDER_REGEX,
   JS_PLACEHOLDER_REGEX,
-  toPythonUnicodeEscape
+  toPythonUnicodeEscape,
+  type AgentReleaseChannel,
+  type AgentReleaseInfo
 } from '../lib/agent-source';
 
 // ============ 配置区域 ============
-const GITHUB_CONFIG = ref({
-  repo: AGENT_REPO,
-  branch: 'refs/tags/0.5.0', // 默认版本
+// 版本渠道 + GitHub 加速前缀（均可持久化，见 localStorage: kisama_agent_source_config）
+const FALLBACK_TAG = '0.5.0';
+
+const versionChannel = ref<AgentReleaseChannel>('latest');
+const customRef = ref('');            // 渠道=custom 时的 tag 或分支名
+const releases = ref<AgentReleaseInfo[]>([]);
+const releasesLoading = ref(false);
+const releasesFailed = ref(false);
+
+const useCdn = ref(false);
+const cdnNodeId = ref<string>(GH_ACCELERATORS[0].id);
+const cdnCustomBase = ref('');
+
+/** 实际生效的加速节点；未启用或自定义前缀为空 → null（直连） */
+const activeAccelerator = computed(() => {
+  if (!useCdn.value) return null;
+  const found = GH_ACCELERATORS.find(a => a.id === cdnNodeId.value);
+  if (!found) return null;
+  const base = found.id === 'custom' ? cdnCustomBase.value.trim() : found.base;
+  return base ? { ...found, base } : null;
 });
 
-// 文件路径映射
-const REMOTE_PATHS = ref({
-  pyScript: '',
-  requirements: '',
-  jsScript: '',
-  packageJson: '',
-  goBinary: '', // Go 二进制路径
-  javaJar: '', // Java 17 jar包路径
-  java11Jar: '' // Java 11 jar包路径
+const activeTag = computed(() => {
+  if (versionChannel.value === 'custom') return customRef.value.trim();
+  if (versionChannel.value === 'prerelease') return releases.value[0]?.tag ?? '';
+  return releases.value.find(r => !r.prerelease)?.tag ?? '';
 });
-// 2. 将异步逻辑包装在函数中
-async function initVersion() {
+/** raw 地址使用的 ref；custom 渠道可填分支名，其余渠道一律 tag 短名 */
+const versionRef = computed(() => activeTag.value || FALLBACK_TAG);
+/** 未取到 releases 且用户尚未手填时，界面提示正在使用兜底版本 */
+const usingFallbackTag = computed(() => !activeTag.value);
+// 自选渠道留空 / 自定义加速前缀留空：都属于配置未完成，禁止据此打包下载
+const sourceInvalid = computed(() =>
+  (versionChannel.value === 'custom' && !customRef.value.trim())
+  || (useCdn.value && cdnNodeId.value === 'custom' && !cdnCustomBase.value.trim())
+);
+
+const REMOTE_PATHS = computed(() => {
+  const rawBase = `https://raw.githubusercontent.com/${AGENT_REPO}/${versionRef.value}`;
+  const acc = activeAccelerator.value;
+  const resolve = (sub: string) => applyAccelerator(`${rawBase}${sub}`, acc);
+  return {
+    pyScript: resolve('/py/agent_obs.py'),
+    requirements: resolve('/py/requirements.txt'),
+    jsScript: resolve('/js/agent_obs.js'),
+    packageJson: resolve('/js/package.json'),
+    goBinary: resolve('/go/agent'), // 动态拼接 Go 二进制地址（Linux amd64）
+    goWinBinary: resolve('/go/agent-windows-amd64.exe'), // Go Windows x64 二进制（同 ref、同加速）
+    goServiceScript: resolve('/go/kisama_service.sh'), // Go 服务管理脚本（与 agent 本体同 ref、同加速）
+    goServiceScriptWin: resolve('/go/kisama_service.ps1'), // Go Windows 服务脚本（PowerShell，同 ref、同加速）
+    javaJar: resolve('/java/target/kisama-agent-java-0.1.0-obfuscated.jar'), // Java 17 混淆包
+    java11Jar: resolve('/java11/target/kisama-agent-java-0.1.0-obfuscated.jar') // Java 11 混淆包
+  };
+});
+
+async function loadReleases() {
+  releasesLoading.value = true;
   try {
-    const latestTag = await fetchLatestReleaseTagOrMain(GITHUB_CONFIG.value.repo);
-    
-    // 更新响应式数据
-    GITHUB_CONFIG.value.branch = `refs/tags/${latestTag}`;
-    const rawBase = `https://raw.githubusercontent.com/${GITHUB_CONFIG.value.repo}/${GITHUB_CONFIG.value.branch}`;
-    const rawPy = `${rawBase}/py`;
-    const rawJs = `${rawBase}/js`;
-    const rawGo = `${rawBase}/go`;
-    const rawJava = `${rawBase}/java/target`;
-    REMOTE_PATHS.value = {
-      pyScript: `${rawPy}/agent_obs.py`,
-      requirements: `${rawPy}/requirements.txt`,
-      jsScript: `${rawJs}/agent_obs.js`,
-      packageJson: `${rawJs}/package.json`,
-      goBinary: `${rawGo}/agent`, // 动态拼接 Go 二进制地址
-      javaJar: `${rawJava}/kisama-agent-java-0.1.0-obfuscated.jar`, // Java 17 混淆包相对路径
-      java11Jar: `${rawBase}/java11/target/kisama-agent-java-0.1.0-obfuscated.jar` // Java 11 混淆包相对路径
-    };
-    console.log("[DEBUG] 版本初始化成功:", latestTag);
+    releases.value = await fetchReleaseList(AGENT_REPO);
+    releasesFailed.value = false;
   } catch (e) {
-    console.error("初始化版本失败", e);
+    console.error('获取 Agent 版本列表失败', e);
+    releasesFailed.value = true;
+  } finally {
+    releasesLoading.value = false;
   }
 }
 
-// 3. 在挂载后执行，这样 setup 函数本身是同步的
+function restoreSourceConfig() {
+  const cfg = readAgentSourceConfig();
+  versionChannel.value = cfg.versionChannel;
+  customRef.value = cfg.customRef;
+  useCdn.value = cfg.useCdn;
+  cdnNodeId.value = cfg.cdnNodeId;
+  cdnCustomBase.value = cfg.cdnCustomBase;
+}
+
+watch([versionChannel, customRef, useCdn, cdnNodeId, cdnCustomBase], () => {
+  localStorage.setItem(SOURCE_STORAGE_KEY, JSON.stringify({
+    versionChannel: versionChannel.value,
+    customRef: customRef.value,
+    useCdn: useCdn.value,
+    cdnNodeId: cdnNodeId.value,
+    cdnCustomBase: cdnCustomBase.value
+  }));
+});
+
 onMounted(() => {
   restoreKmodeConfig();
-  initVersion();
+  restoreSourceConfig();
+  loadReleases();
 });
 
 // ============ 占位符正则与 Python 转义已收编至 src/lib/agent-source.ts ============
@@ -157,6 +208,14 @@ const activeTab = ref('nodejs');
 const javaSubTab = ref('17');
 const activeJavaJar = computed(() => javaSubTab.value === '11' ? REMOTE_PATHS.value.java11Jar : REMOTE_PATHS.value.javaJar);
 
+// Go 子平台标签：Linux x64 / Windows x64——仅影响方式一定制包；
+// 远端产物名与 zip 内文件名是两回事：远端为 go/agent（Linux）与 go/agent-windows-amd64.exe（Windows，
+// 与 build.sh 产物同名，见 REMOTE_PATHS.goBinary/goWinBinary），zip 内则统一解包为 agent / agent.exe
+// （方式二服务脚本仅适用 Linux，随子页签切换为 kisama_service.ps1 的 PowerShell 命令）
+const goSubTab = ref<'linux' | 'win64'>('linux');
+const activeGoBinary = computed(() => goSubTab.value === 'win64' ? REMOTE_PATHS.value.goWinBinary : REMOTE_PATHS.value.goBinary);
+const activeGoEntryName = computed(() => goSubTab.value === 'win64' ? 'agent.exe' : 'agent');
+
 const props = defineProps<{
   globalConfig: {
     ecdsaPublicKey?: string;
@@ -207,44 +266,72 @@ const compressedEcdsaB64 = computed(() => {
 
 // ============ 🚀 部署命令计算属性配置区 ============
 
-// 🟢 Node.js 方式二：npx 动态执行
+// 🟢 KMODE 附加导出行（方式二 / 方式四 shell 命令共用）：KMODE=0 或校验失败时为空串，命令与旧版一致
+// 引号策略：KNAME / KNAME_KEY 单引号（KNAME 字符集含 $ 等符号，禁止 shell 展开；KNAME_KEY 用 '\'' 转义防任意密码注入）；
+// KPATH 双引号（允许 $HOME 展开）；KMODE 裸值。键序沿用 kmodeEnvEntries（KMODE → KPATH / KNAME → KNAME_KEY）
+const kmodeExportLines = computed((): string => {
+  const shQuoted = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
+  return kmodeEnvEntries.value
+    .map(({ key, value }) =>
+      key === 'KNAME' || key === 'KNAME_KEY'
+        ? `export ${key}=${shQuoted(value)}`
+        : key === 'KPATH'
+          ? `export ${key}="${value}"`
+          : `export ${key}=${value}`
+    )
+    .join('\n');
+});
+
+// 🟢 KMODE 嵌入对象属性行（方式三 require 代码共用）：条件与上同；JS 字符串统一转义 \ 与 '
+const kmodeObjectLines = computed((): string => {
+  const jsStr = (v: string) => `'${v.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+  return kmodeEnvEntries.value.map(({ key, value }) => `  ${key}: ${jsStr(value)}`).join(',\n');
+});
+
+// 🟢 KMODE 嵌入 os.environ 行（Python 方式三代码共用）：条件与上同；Python 字符串统一转义 \ 与 "
+const kmodePyEnvLines = computed((): string => {
+  const pyStr = (v: string) => `"${v.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  return kmodeEnvEntries.value.map(({ key, value }) => `os.environ[${pyStr(key)}] = ${pyStr(value)}`).join('\n');
+});
+
+// 🟢 Node.js 方式二：npx 动态执行（KMODE 已配置时附加导出对应环境变量）
 const nodeNpxCmd = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '/* 请先在设置中配置 ECDSA 公钥 */';
   const ecies = props.globalConfig.eciesPublicKey || '/* 请先在设置中配置 ECIES 公钥 */';
-  return `export ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000\nnpx kisama-agent`;
+  return `export ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000${kmodeExportLines.value ? `\n${kmodeExportLines.value}` : ''}\nnpx kisama-agent`;
 });
 const nodeNpxCopyCmd = computed(() => {
-  return `export ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000\nnpx kisama-agent`;
+  return `export ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000${kmodeExportLines.value ? `\n${kmodeExportLines.value}` : ''}\nnpx kisama-agent`;
 });
 
-// 🟢 Node.js 方式三：独立模块嵌入代码
+// 🟢 Node.js 方式三：独立模块嵌入代码（KMODE 已配置时合并进 Options 对象）
 const nodeEmbedCode = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '/* 请在设置中配置 ECDSA 公钥 */';
   const ecies = props.globalConfig.eciesPublicKey || '/* 请先在设置中配置 ECIES 公钥 */';
-  return `const { main } = require('kisama-agent'); \nconst Options = { \n  PORT: 8000, \n  ECDSA_PUBLIC_KEY_PEM: '${ecdsa}', \n  ECIES_PUBLIC_KEY_PEM: '${ecies}' \n}; \nmain(Options).catch(err => console.error("kisama exit by:", err));`;
+  return `const { main } = require('kisama-agent'); \nconst Options = { \n  PORT: 8000, \n  ECDSA_PUBLIC_KEY_PEM: '${ecdsa}', \n  ECIES_PUBLIC_KEY_PEM: '${ecies}'${kmodeObjectLines.value ? `,\n${kmodeObjectLines.value}` : ''} \n}; \nmain(Options).catch(err => console.error("kisama exit by:", err));`;
 });
 
-// 🟢 Node.js 方式四：原一键命令与源码离线下载
+// 🟢 Node.js 方式四：原一键命令与源码离线下载（KMODE 已配置时附加导出对应环境变量）
 const nodeDeployCmd = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '/* 请先在设置中配置 ECDSA 公钥 */';
   const ecies = props.globalConfig.eciesPublicKey || '/* 请先在设置中配置 ECIES 公钥 */';
-  return `curl -Lo index.js ${REMOTE_PATHS.value.jsScript}\ncurl -Lo package.json ${REMOTE_PATHS.value.packageJson}\nexport ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000\nnpm install && node index.js`;
+  return `curl -Lo index.js ${REMOTE_PATHS.value.jsScript}\ncurl -Lo package.json ${REMOTE_PATHS.value.packageJson}\nexport ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000${kmodeExportLines.value ? `\n${kmodeExportLines.value}` : ''}\nnpm install && node index.js`;
 });
 const nodeCopyCmd = computed(() => {
-  return `curl -Lo index.js ${REMOTE_PATHS.value.jsScript}\ncurl -Lo package.json ${REMOTE_PATHS.value.packageJson}\nexport ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000\nnpm install && node index.js`;
+  return `curl -Lo index.js ${REMOTE_PATHS.value.jsScript}\ncurl -Lo package.json ${REMOTE_PATHS.value.packageJson}\nexport ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000${kmodeExportLines.value ? `\n${kmodeExportLines.value}` : ''}\nnpm install && node index.js`;
 });
 
-// 🐍 Python 方式二：环境变量与 pip 包部署
+// 🐍 Python 方式二：环境变量与 pip 包部署（KMODE 已配置时附加导出对应环境变量）
 const pyPipCmd = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '# 请先在设置中配置 ECDSA 公钥';
   const ecies = props.globalConfig.eciesPublicKey || '# 请先在设置中配置 ECIES 公钥';
-  return `export ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000\npip install kisama-agent\nkisama-agent`;
+  return `export ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000${kmodeExportLines.value ? `\n${kmodeExportLines.value}` : ''}\npip install kisama-agent\nkisama-agent`;
 });
 const pyPipCopyCmd = computed(() => {
-  return `export ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000\npip install kisama-agent\nkisama-agent`;
+  return `export ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000${kmodeExportLines.value ? `\n${kmodeExportLines.value}` : ''}\npip install kisama-agent\nkisama-agent`;
 });
 
-// 🐍 Python 方式三：作为依赖模块嵌入 (对应Node.js逻辑)
+// 🐍 Python 方式三：作为依赖模块嵌入 (对应Node.js逻辑；KMODE 已配置时追加 os.environ 赋值)
 const pyEmbedCode = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '# 请在设置中配置 ECDSA 公钥';
   const ecies = props.globalConfig.eciesPublicKey || '# 请先在设置中配置 ECIES 公钥';
@@ -258,39 +345,50 @@ import time
 import kisama_agent.agent
 os.environ["KPORT"] = "8000"
 os.environ["ECDSA_PUBKEY"] = "${ecdsa}"
-os.environ["ECIES_PUBKEY"] = "${ecies}"
+os.environ["ECIES_PUBKEY"] = "${ecies}"${kmodePyEnvLines.value ? `\n${kmodePyEnvLines.value}` : ''}
 kisama_agent.agent.main()
 `;
 });
 
-// 🐍 Python 方式四：原一键命令与源码离线下载
+// 🐍 Python 方式四：原一键命令与源码离线下载（KMODE 已配置时附加导出对应环境变量）
 const pyDeployCmd = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '/* 请先在设置中配置 ECDSA 公钥 */';
   const ecies = props.globalConfig.eciesPublicKey || '/* 请先在设置中配置 ECIES 公钥 */';
-  return `curl -Lo main.py ${REMOTE_PATHS.value.pyScript}\ncurl -Lo requirements.txt ${REMOTE_PATHS.value.requirements}\nexport ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000\npip install -r requirements.txt && python main.py`;
+  return `curl -Lo main.py ${REMOTE_PATHS.value.pyScript}\ncurl -Lo requirements.txt ${REMOTE_PATHS.value.requirements}\nexport ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000${kmodeExportLines.value ? `\n${kmodeExportLines.value}` : ''}\npip install -r requirements.txt && python main.py`;
 });
 const pyCopyCmd = computed(() => {
-  return `curl -Lo main.py ${REMOTE_PATHS.value.pyScript}\ncurl -Lo requirements.txt ${REMOTE_PATHS.value.requirements}\nexport ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000\npip install -r requirements.txt && python main.py`;
+  return `curl -Lo main.py ${REMOTE_PATHS.value.pyScript}\ncurl -Lo requirements.txt ${REMOTE_PATHS.value.requirements}\nexport ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000${kmodeExportLines.value ? `\n${kmodeExportLines.value}` : ''}\npip install -r requirements.txt && python main.py`;
 });
 
-// 🐹 Go 方式二：加入 KPORT 变量
+// 🐹 Go 方式二：仅注入公钥/端口环境变量，agent 的下载与启动全部交由仓库服务脚本 kisama_service.sh
 const goDeployCmd = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '/* 请先在设置中配置 ECDSA 公钥 */';
   const ecies = props.globalConfig.eciesPublicKey || '/* 请先在设置中配置 ECIES 公钥 */';
-  return `curl -Lo agent ${REMOTE_PATHS.value.goBinary}\nexport ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000\nchmod +x agent && ./agent`;
+  return `export ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000\ncurl -Ls ${REMOTE_PATHS.value.goServiceScript} | bash -s start`;
 });
 const goCopyCmd = computed(() => {
-  return `curl -Lo agent ${REMOTE_PATHS.value.goBinary}\nexport ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000\nchmod +x agent && ./agent`;
+  return `export ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000\ncurl -Ls ${REMOTE_PATHS.value.goServiceScript} | bash -s start`;
 });
 
-// ☕ Java 方式二：加入 KPORT 变量
+// 🐹 Go 方式二（Windows x64 子页签）：PowerShell 版——ps1 服务脚本落盘后以 start 子命令执行；
+// 用 curl.exe 全名规避 PowerShell 的 curl 别名（Invoke-WebRequest）；-ExecutionPolicy Bypass 防脚本执行策略拦截
+const goDeployCmdPs = computed(() => {
+  const ecdsa = compressedEcdsaB64.value || '/* 请先在设置中配置 ECDSA 公钥 */';
+  const ecies = props.globalConfig.eciesPublicKey || '/* 请先在设置中配置 ECIES 公钥 */';
+  return `$env:ECDSA_PUBKEY = "${ecdsa}"\n$env:ECIES_PUBKEY = "${ecies}"\n$env:KPORT = "8000"\ncurl.exe -Ls ${REMOTE_PATHS.value.goServiceScriptWin} -o kisama_service.ps1\npowershell -ExecutionPolicy Bypass -File kisama_service.ps1 start`;
+});
+const goCopyCmdPs = computed(() => {
+  return `$env:ECDSA_PUBKEY = "${compressedEcdsaB64.value || ''}"\n$env:ECIES_PUBKEY = "${props.globalConfig.eciesPublicKey || ''}"\n$env:KPORT = "8000"\ncurl.exe -Ls ${REMOTE_PATHS.value.goServiceScriptWin} -o kisama_service.ps1\npowershell -ExecutionPolicy Bypass -File kisama_service.ps1 start`;
+});
+
+// ☕ Java 方式二：加入 KPORT 变量（KMODE 已配置时附加导出，与方式一 .env 同格式）
 const javaDeployCmd = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '/* 请先在设置中配置 ECDSA 公钥 */';
   const ecies = props.globalConfig.eciesPublicKey || '/* 请先在设置中配置 ECIES 公钥 */';
-  return `curl -Lo server.jar ${activeJavaJar.value}\nexport ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000\njava -jar server.jar`;
+  return `curl -Lo server.jar ${activeJavaJar.value}\nexport ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000${kmodeExportLines.value ? `\n${kmodeExportLines.value}` : ''}\njava -jar server.jar`;
 });
 const javaCopyCmd = computed(() => {
-  return `curl -Lo server.jar ${activeJavaJar.value}\nexport ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000\njava -jar server.jar`;
+  return `curl -Lo server.jar ${activeJavaJar.value}\nexport ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000${kmodeExportLines.value ? `\n${kmodeExportLines.value}` : ''}\njava -jar server.jar`;
 });
 
 // 🐳 Docker 方式一：一键命令模板
@@ -402,26 +500,28 @@ const handleDownloadGo = async () => {
   }
   showNotification('🔄 正在生成定制版 Go 代理包...', 'info');
   try {
-    const goRes = await fetch(REMOTE_PATHS.value.goBinary);
-    if (!goRes.ok) throw new Error(`Go 二进制程序获取失败: ${goRes.status}`);
+    // 🎯 仅跟随下载设置解析的 ref 单点下载（不向低版本/预发布回退探测，避免产生大量无效请求）：
+    // 远端产物 Linux 为 go/agent、Windows x64 为 go/agent-windows-amd64.exe（与 build.sh 产物同名，
+    // 见 activeGoBinary / REMOTE_PATHS）；zip 内文件名则分别为 agent / agent.exe（activeGoEntryName）
+    const goRes = await fetch(activeGoBinary.value);
+    if (!goRes.ok) throw new Error(`Go 二进制程序获取失败: ${goRes.status}（${activeGoBinary.value}）`);
 
-    const goBuffer = await goRes.arrayBuffer();
-    const goBinaryUint8 = new Uint8Array(goBuffer);
+    const goBinaryUint8 = new Uint8Array(await goRes.arrayBuffer());
 
     const zipData = {
-      'agent': goBinaryUint8, 
+      [activeGoEntryName.value]: goBinaryUint8, 
       'keys/agent_ecdsa_pub.pem': strToU8(ecdsaPublicKey),
       'keys/agent_ecies_pub.b64': strToU8(eciesPublicKey)
     };
 
     const zipped = zipSync(zipData);
     const blob = new Blob([zipped as any], { type: 'application/zip' });
-    downloadBlob('kisama_agent_go.zip', blob);
+    downloadBlob(goSubTab.value === 'win64' ? 'kisama_agent_go_windows.zip' : 'kisama_agent_go.zip', blob);
     
-    showNotification('✅ Go 定制版配置压缩包下载成功！', 'success');
-  } catch (err) {
+    showNotification(`✅ Go 定制版配置压缩包（${goSubTab.value === 'win64' ? 'Windows x64' : 'Linux x64'}）下载成功！`, 'success');
+  } catch (err: any) {
     console.error('Go 下载打包失败:', err);
-    showNotification('❌ 获取远程二进制文件或打包失败', 'error');
+    showNotification('❌ ' + (err.message || '获取远程二进制文件或打包失败'), 'error');
   }
 };
 
@@ -471,13 +571,15 @@ const copyCommand = (cmd: string) => {
 <template>
   <Transition name="modal">
     <div class="modal-overlay" @click.self="emit('close')">
-      <div class="modal-content" style="max-width: 650px;">
+      <div class="modal-content" style="max-width: 900px;">
         <div class="modal-header">
           <div>
             <h3>⬇️ Agent探针下载</h3>
             <p class="hint">
-              当前版本: <code>{{ GITHUB_CONFIG.branch.replace('refs/tags/', '') }}</code> 
-              | <a :href="`https://github.com/${GITHUB_CONFIG.repo}/releases`" target="_blank" class="link">查看更新</a>
+              当前版本: <code>{{ versionRef }}</code>
+              <span v-if="usingFallbackTag" class="text-error">（未解析到版本，暂用兜底值）</span>
+              <span v-if="activeAccelerator" class="cdn-badge">已走加速</span>
+              | <a :href="`https://github.com/${AGENT_REPO}/releases`" target="_blank" class="link">查看更新</a>
             </p>
           </div>
           <button class="btn icon" data-ai-id="ai-download-close" @click="emit('close')">×</button>
@@ -523,6 +625,14 @@ const copyCommand = (cmd: string) => {
             @click="activeTab = 'docker'"
           >
             🐳 Docker 版
+          </button>
+          <button 
+            class="tab-btn" 
+            data-ai-id="ai-download-tab-settings"
+            :class="{ active: activeTab === 'settings' }" 
+            @click="activeTab = 'settings'"
+          >
+            ⚙️ 下载设置
           </button>
         </div>
 
@@ -593,7 +703,7 @@ const copyCommand = (cmd: string) => {
                 class="btn primary full-width" 
                 data-ai-id="ai-download-generate-nodejs"
                 @click="handleDownloadNodejs"
-                :disabled="!props.globalConfig.ecdsaPublicKey || !props.globalConfig.eciesPublicKey || kmodeInvalid"
+                :disabled="!props.globalConfig.ecdsaPublicKey || !props.globalConfig.eciesPublicKey || kmodeInvalid || sourceInvalid"
               >
                 📥 生成并下载 Node.js 定制包 (.zip)
               </button>
@@ -604,7 +714,7 @@ const copyCommand = (cmd: string) => {
             <div class="download-section">
               <div class="section-header">
                 <h4>⚡ 方式二：使用 npx 极其轻量部署 (无需下载脚本)</h4>
-                <p class="desc">利用 npm 全局免安装缓存特征，通过环境变量动态转义注入参数并拉起最新探针。</p>
+                <p class="desc">利用 npm 全局免安装缓存特征，通过环境变量动态转义注入参数并拉起最新探针；已配置 KMODE 时自动附加导出对应环境变量。</p>
               </div>
               <div class="code-block">
                 <code class="command-text">{{ nodeNpxCmd }}</code>
@@ -618,7 +728,7 @@ const copyCommand = (cmd: string) => {
               <div class="section-header">
                 <h4>🔌 方式三：作为依赖嵌入现有微服务项目</h4>
                 <p class="desc">
-                  ⚠️ 提示：请先确保在您既有项目的 <code>package.json</code> 依赖中手动添加并执行 <code>"kisama-agent": "latest"</code> 安装。
+                  ⚠️ 提示：请先确保在您既有项目的 <code>package.json</code> 依赖中手动添加并执行 <code>"kisama-agent": "latest"</code> 安装；已配置 KMODE 时，对应参数会合并进 Options 对象。
                 </p>
               </div>
               <div class="code-block">
@@ -632,7 +742,7 @@ const copyCommand = (cmd: string) => {
             <div class="download-section">
               <div class="section-header">
                 <h4>🐧 方式四：一键命令与环境变量离线部署 (源码模式)</h4>
-                <p class="desc">一键下载原始核心脚本，并通过 Linux 环境变量无感注入公钥特征与服务端口。</p>
+                <p class="desc">一键下载原始核心脚本，并通过 Linux 环境变量无感注入公钥特征与服务端口；已配置 KMODE 时自动附加导出对应环境变量。</p>
               </div>
               <div class="code-block">
                 <code class="command-text">{{ nodeDeployCmd }}</code>
@@ -670,7 +780,7 @@ const copyCommand = (cmd: string) => {
                 class="btn primary full-width" 
                 data-ai-id="ai-download-generate-python"
                 @click="handleDownloadPython"
-                :disabled="!props.globalConfig.ecdsaPublicKey || !props.globalConfig.eciesPublicKey || kmodeInvalid"
+                :disabled="!props.globalConfig.ecdsaPublicKey || !props.globalConfig.eciesPublicKey || kmodeInvalid || sourceInvalid"
               >
                 📥 生成并下载 Python 定制包 (.zip)
               </button>
@@ -681,7 +791,7 @@ const copyCommand = (cmd: string) => {
             <div class="download-section">
               <div class="section-header">
                 <h4>🚀 方式二：使用 pip 安装并一键启动</h4>
-                <p class="desc">基于官方 PyPI 托管分发，通过标准全局指令与系统环境变量无感映射注册。</p>
+                <p class="desc">基于官方 PyPI 托管分发，通过标准全局指令与系统环境变量无感映射注册；已配置 KMODE 时自动附加导出对应环境变量。</p>
               </div>
               <div class="code-block">
                 <code class="command-text">{{ pyPipCmd }}</code>
@@ -696,7 +806,7 @@ const copyCommand = (cmd: string) => {
                 <h4>🔌 方式三：作为依赖模块嵌入现有 Python 项目</h4>
                 <p class="desc">
                   在既有 Python 项目中通过模块方式引用，利用内部作用域注入上下文并调用入口主函数。
-                  <br />⚠️ 提示：请先在既有项目的 <code>requirements.txt</code> 中增加 <code>kisama-agent</code> 依赖，并执行 <code>pip install -r requirements.txt</code> 安装。
+                  <br />⚠️ 提示：请先在既有项目的 <code>requirements.txt</code> 中增加 <code>kisama-agent</code> 依赖，并执行 <code>pip install -r requirements.txt</code> 安装；已配置 KMODE 时自动追加对应 <code>os.environ</code> 赋值。
                 </p>
               </div>
               <div class="code-block">
@@ -710,7 +820,7 @@ const copyCommand = (cmd: string) => {
             <div class="download-section">
               <div class="section-header">
                 <h4>🐧 方式四：一键命令与环境变量离线部署 (源码模式)</h4>
-                <p class="desc">从仓库拉取环境和原始主脚本，直接通过标准 Linux 环境变量在运行时动态转义注入公钥与端口。</p>
+                <p class="desc">从仓库拉取环境和原始主脚本，直接通过标准 Linux 环境变量在运行时动态转义注入公钥与端口；已配置 KMODE 时自动附加导出对应环境变量。</p>
               </div>
               <div class="code-block">
                 <code class="command-text">{{ pyDeployCmd }}</code>
@@ -726,11 +836,6 @@ const copyCommand = (cmd: string) => {
                 <p class="desc">下载解压或给二进制赋予可执行权限后，直接运行启动服务即可。</p>
                 <p class="desc">ℹ️ Go 版暂不支持 KMODE 隧道启动模式，设置不产生任何效果。</p>
               </div>
-              <div class="flex-actions">
-                <div class="code-inline" style="text-align: center;">
-                  <code>chmod +x agent && ./agent</code>
-                </div>
-              </div>
             </div>
 
             <hr class="divider" />
@@ -738,9 +843,14 @@ const copyCommand = (cmd: string) => {
             <div class="download-section">
               <div class="section-header">
                 <h4>📦 方式一：下载定制版压缩包 (推荐)</h4>
-                <p class="desc">自动打包远程编译核心，并建立 <code>keys/</code> 专属公钥目录结构，直接运行无感绑定。</p>
+                <p class="desc">自动打包远程编译核心（支持 Linux x64 与 Windows x64），并建立 <code>keys/</code> 专属公钥目录结构，直接运行无感绑定。</p>
               </div>
-              
+
+              <div class="subtabs-nav">
+                <button class="subtab-btn" data-ai-id="ai-download-subtab-go-linux" :class="{ active: goSubTab === 'linux' }" @click="goSubTab = 'linux'">Linux x64</button>
+                <button class="subtab-btn" data-ai-id="ai-download-subtab-go-win64" :class="{ active: goSubTab === 'win64' }" @click="goSubTab = 'win64'">Windows x64</button>
+              </div>
+
               <div class="key-status">
                 <div class="status-item">
                   <span>ECDSA / ECIES 公钥:</span>
@@ -754,7 +864,7 @@ const copyCommand = (cmd: string) => {
                 class="btn primary full-width" 
                 data-ai-id="ai-download-generate-go"
                 @click="handleDownloadGo"
-                :disabled="!props.globalConfig.ecdsaPublicKey || !props.globalConfig.eciesPublicKey"
+                :disabled="!props.globalConfig.ecdsaPublicKey || !props.globalConfig.eciesPublicKey || sourceInvalid"
               >
                 📥 生成并下载 Go 定制包 (.zip)
               </button>
@@ -765,11 +875,11 @@ const copyCommand = (cmd: string) => {
             <div class="download-section">
               <div class="section-header">
                 <h4>🐧 方式二：一键命令与环境变量部署</h4>
-                <p class="desc">从仓库拉取最新核心程序，并直接通过环境变量注入公钥（🚀 Go 版本已全面同步变更为标准 33字节 压缩 Base64 格式）。</p>
+                <p class="desc">直接通过环境变量注入公钥（🚀 Go 版本已全面同步变更为标准 33字节 压缩 Base64 格式）；agent 核心的下载与启动全部交由仓库内置服务脚本（与 agent 本体同 ref、同加速）：Linux 为 <code>kisama_service.sh</code>（<code>bash -s start</code>），Windows x64 子页签为 <code>kisama_service.ps1</code>（PowerShell 落盘后以 <code>start</code> 执行）。</p>
               </div>
               <div class="code-block">
-                <code class="command-text">{{ goDeployCmd }}</code>
-                <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-go-deploy" @click="copyCommand(goCopyCmd)">复制全部</button>
+                <code class="command-text">{{ goSubTab === 'win64' ? goDeployCmdPs : goDeployCmd }}</code>
+                <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-go-deploy" @click="copyCommand(goSubTab === 'win64' ? goCopyCmdPs : goCopyCmd)">复制全部</button>
               </div>
             </div>
           </div>
@@ -812,7 +922,7 @@ const copyCommand = (cmd: string) => {
                 class="btn primary full-width" 
                 data-ai-id="ai-download-generate-java"
                 @click="handleDownloadJava"
-                :disabled="!props.globalConfig.ecdsaPublicKey || !props.globalConfig.eciesPublicKey || kmodeInvalid"
+                :disabled="!props.globalConfig.ecdsaPublicKey || !props.globalConfig.eciesPublicKey || kmodeInvalid || sourceInvalid"
               >
                 📥 生成并下载 Java 定制包 (.zip)
               </button>
@@ -823,7 +933,7 @@ const copyCommand = (cmd: string) => {
             <div class="download-section">
               <div class="section-header">
                 <h4>🐧 方式二：一键命令与环境变量部署</h4>
-                <p class="desc">直接拉取原始核心包，并在 Linux 环境中通过一键组合命令和环境变量注入公钥。</p>
+                <p class="desc">直接拉取原始核心包，并在 Linux 环境中通过一键组合命令和环境变量注入公钥；已配置 KMODE 时自动附加导出（与方式一 .env 同格式）。</p>
               </div>
               
               <div class="code-block">
@@ -851,6 +961,54 @@ const copyCommand = (cmd: string) => {
               <div class="code-block">
                 <code class="command-text">{{ dockerDeployCmd }}</code>
                 <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-docker" @click="copyCommand(dockerCopyCmd)">复制全部</button>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="activeTab === 'settings'" class="tab-pane">
+            <div class="download-section">
+              <div class="section-header">
+                <h4>🌐 版本来源与下载加速</h4>
+                <p class="desc">决定各语言轨道「方式一 定制包」与「方式四 一键命令」拉取的 GitHub 源文件；配置会自动记住。Docker 镜像与 npx / pip 渠道不受影响。</p>
+              </div>
+
+              <div class="source-list">
+                <div class="source-item">
+                  <span class="source-label">版本渠道:</span>
+                  <div class="source-radios">
+                    <label class="kmode-option"><input type="radio" data-ai-id="ai-download-channel-latest" value="latest" v-model="versionChannel" /> 最新正式版</label>
+                    <label class="kmode-option"><input type="radio" data-ai-id="ai-download-channel-prerelease" value="prerelease" v-model="versionChannel" /> 最新 Pre-release</label>
+                    <label class="kmode-option"><input type="radio" data-ai-id="ai-download-channel-custom" value="custom" v-model="versionChannel" /> 自选 tag / 分支</label>
+                  </div>
+                  <input v-if="versionChannel === 'custom'" type="text" data-ai-id="ai-download-custom-ref" v-model="customRef"
+                    list="kisama-agent-tags" placeholder="如 0.5.6 或 main" spellcheck="false" class="source-input" />
+                  <datalist id="kisama-agent-tags">
+                    <option v-for="r in releases" :key="r.tag" :value="r.tag">{{ r.name }}{{ r.prerelease ? ' (预发布)' : '' }}</option>
+                  </datalist>
+                  <p v-if="versionChannel === 'custom' && !customRef.trim()" class="kmode-error">❌ 请填写 tag 或分支名，否则无法确定下载版本</p>
+                  <p v-if="versionChannel !== 'custom'" class="source-resolved">
+                    解析为 <code>{{ activeTag || '—' }}</code>
+                    <span v-if="versionChannel === 'prerelease' && releases.length && !releases[0].prerelease" class="hint-soft">（仓库暂无预发布版本，等同最新正式版）</span>
+                  </p>
+                  <p v-if="releasesLoading" class="hint-soft">正在获取版本列表…</p>
+                  <p v-else-if="releasesFailed" class="kmode-error">❌ 版本列表获取失败（GitHub API 不可达），可切到「自选 tag / 分支」手动填写，或
+                    <button class="btn secondary btn-sm" data-ai-id="ai-download-reload-releases" @click="loadReleases">重试</button>
+                  </p>
+                </div>
+
+                <div class="source-item">
+                  <span class="source-label">GitHub 加速:</span>
+                  <label class="kmode-option"><input type="checkbox" data-ai-id="ai-download-use-cdn" v-model="useCdn" /> 通过加速节点拉取源文件</label>
+                  <template v-if="useCdn">
+                    <select data-ai-id="ai-download-cdn-node" v-model="cdnNodeId" class="source-input">
+                      <option v-for="a in GH_ACCELERATORS" :key="a.id" :value="a.id">{{ a.label }}</option>
+                    </select>
+                    <input v-if="cdnNodeId === 'custom'" type="text" data-ai-id="ai-download-cdn-custom" v-model="cdnCustomBase"
+                      placeholder="https://your-proxy.example/" spellcheck="false" class="source-input" />
+                    <p v-if="!activeAccelerator" class="kmode-error">❌ 自定义加速前缀不能为空，否则等同直连</p>
+                  </template>
+                  <p class="hint-soft">ghproxy 前缀式与 jsDelivr 改写式均可用；第三方节点可用性会变动，失败时切回直连。</p>
+                </div>
               </div>
             </div>
           </div>
@@ -912,33 +1070,41 @@ const copyCommand = (cmd: string) => {
 }
 @media (max-width: 480px) {
   .code-block {
-    flex-direction: column; 
+    flex-direction: column;
     align-items: stretch;
   }
   .copy-btn {
-    align-self: flex-end; 
+    align-self: flex-end;
     margin-top: 8px;
+  }
+  /* 📱 窄屏只压缩标签内边距与字号，单行滑动行为与桌面一致 */
+  .tab-btn {
+    padding: 12px 12px;
+    font-size: 0.8rem;
   }
 }
 .tabs-nav {
   display: flex;
+  flex-wrap: nowrap;   /* 始终一行：放不下的标签横向滑出，绝不折行 */
+  overflow-x: auto;    /* 配合 flex-shrink:0，溢出部分滑动查看而非挤压叠字 */
+  scrollbar-width: none;
   gap: 0;              /* 移除间隙，确保无缝平分 */
   padding: 0;          /* 移除左右内边距，占据所有横向空间 */
   border-bottom: 1px solid var(--border);
   background: var(--surface-2);
   width: 100%;         /* 确保容器宽度 100% */
 }
+.tabs-nav::-webkit-scrollbar { display: none; }
 
 .tab-btn {
-  flex: 1;             /* 核心：5个按钮平分空间 */
-  min-width: 0;        /* 防止文字过长挤压其他 Tab */
+  flex: 1 0 auto;      /* 按文字自然宽度起算，多余空间再平分；shrink:0 保证文字不被挤出按钮框叠压 */
   text-align: center;  
   white-space: nowrap; 
-  padding: 14px 4px;   /* 增加上下高度，减少左右内边距 */
+  padding: 14px 12px;  /* 左右留足内边距，相邻标签文字不会贴在一起 */
   border: none;
   background: none;
   cursor: pointer;
-  font-size: 0.9rem;   /* 稍微调小一点字号，确保在小屏幕不换行 */
+  font-size: 0.9rem;
   color: var(--muted);
   border-bottom: 2px solid transparent;
   transition: all 0.2s;
@@ -988,67 +1154,8 @@ const copyCommand = (cmd: string) => {
   background: var(--btn-bg);
 }
 
-/* --- 其他原有样式 --- */
-.download-section { margin-bottom: 24px; }
-.section-header h4 { margin: 0 0 4px 0; color: var(--text); }
-.desc { font-size: 0.85rem; color: var(--muted); margin-bottom: 12px; }
-.key-status {
-  background: var(--chip-online-bg);
-  padding: 10px 14px;
-  border-radius: 6px;
-  margin-bottom: 12px;
-  border: 1px solid var(--chip-online-border);
-}
-.status-item {
-  display: flex;
-  justify-content: space-between;
-  font-size: 0.9rem;
-  margin-bottom: 4px;
-}
-.text-success { color: #16a34a; font-weight: 600; }
-.text-error { color: #dc2626; font-weight: 600; }
-.full-width { width: 100%; justify-content: center; padding: 12px; font-weight: 600; }
-.code-block {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  background: var(--surface-2);
-  color: var(--text);
-  padding: 12px;
-  border-radius: 6px;
-  gap: 12px;
-  border: 1px solid var(--border);
-}
-.code-block code { user-select: text; }
-.code-block code.command-text { color: var(--text-strong); }
-.btn-sm { padding: 4px 10px; font-size: 0.8rem; }
-.divider { border: 0; border-top: 1px dashed var(--border); margin: 20px 0; }
-.command-text {
-  flex: 1;
-  word-break: break-all;
-  white-space: pre-wrap;
-  font-size: 0.85rem;
-  line-height: 1.6;
-}
-.copy-btn {
-  flex-shrink: 0; 
-  padding: 4px 10px;
-  font-size: 0.8rem;
-  white-space: nowrap; 
-  margin-top: 2px;
-}
-@media (max-width: 480px) {
-  .code-block {
-    flex-direction: column; 
-    align-items: stretch;
-  }
-  .copy-btn {
-    align-self: flex-end; 
-    margin-top: 8px;
-  }
-  /* 移动端如果太挤，可以微调字号 */
-  .tab-btn { font-size: 0.8rem; padding: 12px 2px; }
-}
+/* 💡 原 991-1063 行为整块复制残留（"其他原有样式"与上方 864-922 逐条重复，
+   仅 .tabs-nav/.tab-btn 移动端规则独有，已合并进上方 480px 媒体查询） */
 .flex-actions { display: flex; align-items: center; gap: 12px; margin-top: 8px; }
 /* --- KMODE 隧道配置区 --- */
 .kmode-section {
@@ -1102,6 +1209,35 @@ const copyCommand = (cmd: string) => {
 }
 .kmode-url-row .link { word-break: break-all; font-family: monospace; }
 .kmode-url-hint { font-size: 0.75rem; color: var(--muted); margin: 6px 0 0; }
+/* --- 下载设置：版本来源与加速（纵向排列） --- */
+.source-list { display: flex; flex-direction: column; gap: 18px; }
+.source-item { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.source-label { font-size: 0.8rem; color: var(--muted); font-weight: 600; }
+.source-radios { display: flex; flex-direction: column; gap: 4px; }
+.source-input {
+  width: 100%;
+  max-width: 420px;
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  padding: 6px 8px;
+  font-size: 0.85rem;
+  font-family: monospace;
+}
+.source-input:focus { outline: none; border-color: var(--primary); }
+.source-resolved { font-size: 0.78rem; color: var(--muted); margin: 0; word-break: break-all; }
+.hint-soft { font-size: 0.75rem; color: var(--muted); margin: 0; }
+.cdn-badge {
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--primary);
+  border: 1px solid var(--primary);
+  border-radius: 4px;
+  padding: 1px 6px;
+  margin-left: 4px;
+  vertical-align: middle;
+}
 @media (max-width: 480px) {
   .kmode-section { margin: 12px 8px 0; }
   .kmode-options { flex-direction: column; gap: 6px; }

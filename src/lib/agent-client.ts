@@ -3,16 +3,14 @@
  * Agent Client SDK (Crypto + Auth Enabled)
  * 支持：AES-256-GCM 请求加密、ECIES 响应解密、ECDSA 请求签名认证
  */
-import { decrypt } from 'eciesjs';
-import { Buffer } from 'buffer';
 import { p256 } from '@noble/curves/nist.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { hmac } from '@noble/hashes/hmac.js';
 import { gcm } from '@noble/ciphers/aes';
-import type { AgentProtoScheme } from './proto-detect';
-import { getProtoScheme, saveProtoScheme, clearProtoScheme } from './proto-detect';
 import { readProxyConfig } from './proxy-health';
-import { b64ToBytes, bytesToB64, bytesToHex } from './b64';
+import { isVersionAtLeast } from './version';
+import { MIN_SUPPORTED_AGENT_VERSION } from './node-meta';
+import { b64ToBytes, bytesToB64, bytesToHex, hexToBytes } from './b64';
 import type { AgentNode, NodeRelayMode } from '../types';
 
 // ==================== 中转选路共享调度 ====================
@@ -142,8 +140,6 @@ export interface FileListResponse { status: string; count: number; files: any[];
 export interface FileAuthQueryResponse { status: string; files: any[]; }
 export interface FileAuthSetResponse { status: string; total: number; success: number; results: any[]; }
 export interface FileCatResponse { status: string; path: string; content: string; encoding: string; is_binary: boolean; size: number; }
-export interface FileUploadRequest { path: string; filename: string; content: string; chunk_id?: number; total_chunks?: number; }
-export interface FileUploadResponse { status: string; path: string; message?: string; }
 export interface FileDownloadResponse { headers: Record<string, string>; body: string; }
 export interface FileDeleteResponse { status: string; results: any[]; }
 export interface FileMoveResponse { status: string; total: number; success: number; results: any[]; }
@@ -275,9 +271,13 @@ function getSignPath(url: string): string {
 }
 
 /**
- * 从签名私钥 PEM/DER 中提取 P-256 原始私钥字节（兼容 PKCS#8 PEM、裸 Base64、Hex 等历史格式）
+ * 从签名私钥中提取 P-256 原始私钥字节（兼容 64 位 hex 短格式、PKCS#8 PEM、裸 Base64 DER）
  */
 function extractP256PrivBytes(ecdsaSkPem: string): Uint8Array {
+  // 短格式直取：64 位 hex 标量（tempkey?format=short，agent 0.5.8+）。
+  // 必须先于 Base64 判定——hex 字符均为合法 base64 字符，误入 Base64 路径会解码成垃圾
+  const noPrefix = ecdsaSkPem.trim().replace(/^0x/i, '');
+  if (/^[0-9a-fA-F]{64}$/.test(noPrefix)) return hexToBytes(noPrefix);
   const pemHeader = "-----BEGIN PRIVATE KEY-----";
   const pemFooter = "-----END PRIVATE KEY-----";
   const pemContent = ecdsaSkPem.includes(pemHeader) ? ecdsaSkPem : `${pemHeader}\n${ecdsaSkPem}\n${pemFooter}`;
@@ -300,34 +300,23 @@ function extractP256PrivBytes(ecdsaSkPem: string): Uint8Array {
 }
 
 /**
- * 组装认证签名头。
- *
- * - v2（agent ≥ 0.4.8，默认）：五段消息
+ * 组装认证签名头（v2，agent ≥ 0.4.8）：五段消息
  *     message = METHOD + "\n" + PATH(不含 query) + "\n" + SHA256_HEX(bodyBytes) + "\n" + nonce + "\n" + timestamp
- *   bodyBytes 必须是**实际发送的网络字节**：AES 加密请求签加密后的密文（先加密、后签名），
- *   无体请求传空（签名固定为 sha256("")），/api/fileraw 裸流按约定签空 body。
- * - v1-legacy（agent ≤ 0.4.7）：旧两段消息 message = nonce + timestamp，bodyBytes 不参与签名。
- *
- * ⚠️ LEGACY_AGENT_SUPPORT：v1-legacy 分支为旧版 agent 兼容保留，面板 0.6.0 移除。
+ * bodyBytes 必须是**实际发送的网络字节**：AES 加密请求签加密后的密文（先加密、后签名），
+ * 无体请求传空（签名固定为 sha256("")），/api/fileraw 裸流按约定签空 body。
  */
 async function generateAuthHeaders(
   ecdsaSkPem: string,
   method: string,
   path: string,
-  bodyBytes: Uint8Array,
-  scheme: AgentProtoScheme = 'v2'
+  bodyBytes: Uint8Array
 ): Promise<Record<string, string>> {
   try {
     const nonce = generateNonce();
     const timestamp = getTimestamp();
-    let message: string;
-    if (scheme === 'v1-legacy') {
-      message = `${nonce}${timestamp}`;
-    } else {
-      const hasBody = bodyBytes && bodyBytes.length > 0;
-      const bodyHash = hasBody ? sha256Hex(bodyBytes) : EMPTY_BODY_SHA256;
-      message = [method.toUpperCase(), path, bodyHash, nonce, timestamp].join('\n');
-    }
+    const hasBody = bodyBytes && bodyBytes.length > 0;
+    const bodyHash = hasBody ? sha256Hex(bodyBytes) : EMPTY_BODY_SHA256;
+    const message = [method.toUpperCase(), path, bodyHash, nonce, timestamp].join('\n');
     const privKeyBytes = extractP256PrivBytes(ecdsaSkPem);
     const msgHash = sha256(new TextEncoder().encode(message));
     const sigObject = p256.sign(msgHash, privKeyBytes);
@@ -365,6 +354,52 @@ async function aesGcmEncrypt(plaintext: string, keyBytes: Uint8Array): Promise<s
   return btoa(JSON.stringify({ nonce: bytesToB64(nonce), tag: bytesToB64(tag), ciphertext: bytesToB64(data) }));
 }
 
+// ==================== 0.5.6 session_key 响应解密（docs/API.MD 十二） ====================
+
+/**
+ * agent ≥ 0.5.6 起响应加密协议分流的版本门槛：
+ * /api/baseinfo 恒为 ECIES（密钥分发握手），其余认证端点改用 baseinfo 下发的
+ * session_key 做 AES-256-GCM 对称加密（省去每响应的非对称密钥建立）。
+ */
+const AGENT_SESSION_AES_VERSION = '0.5.6';
+
+/** 解析 AES 密文容器：Base64(JSON{nonce, tag, ciphertext})，兼容直接回传 JSON 文本的实现 */
+function parseAesContainerText(text: string): { nonce: string; tag: string; ciphertext: string } | null {
+  try {
+    let jsonText = text.trim();
+    if (!jsonText.startsWith('{')) {
+      jsonText = new TextDecoder().decode(b64ToBytes(jsonText.replace(/[\s\n\r]/g, '')));
+    }
+    if (!jsonText.startsWith('{')) return null;
+    const obj = JSON.parse(jsonText);
+    if (!obj || typeof obj !== 'object') return null;
+    const { nonce, tag, ciphertext } = obj;
+    if (typeof nonce !== 'string' || typeof tag !== 'string' || typeof ciphertext !== 'string') return null;
+    return { nonce, tag, ciphertext };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 使用 session_key（baseinfo 下发的 32 字节原始密钥）解密 0.5.6+ 认证端点响应体。
+ * 容器 Base64(JSON{nonce, tag, ciphertext})，nonce 每响应随机 12 字节；
+ * 服务端（PyCryptodome）ciphertext 与 tag 分离交付，@noble gcm.decrypt 期望两者拼接。
+ */
+export async function aesGcmDecryptResponse(base64Payload: string, keyBytes: Uint8Array): Promise<string> {
+  const container = parseAesContainerText(base64Payload);
+  if (!container) throw new Error('响应体不是 session_key AES 密文容器');
+  const nonce = b64ToBytes(container.nonce);
+  const tag = b64ToBytes(container.tag);
+  const ciphertext = b64ToBytes(container.ciphertext);
+  if (!nonce.length || !tag.length || !ciphertext.length) throw new Error('AES 密文容器字段缺失');
+  const combined = new Uint8Array(ciphertext.length + tag.length);
+  combined.set(ciphertext);
+  combined.set(tag, ciphertext.length);
+  const plainBytes = gcm(keyBytes, nonce).decrypt(combined);
+  return new TextDecoder().decode(plainBytes);
+}
+
 export async function eciesDecryptResponse(base64Payload: string, privateKeyHex: string, debug = false) {
   try {
     let rawB64 = base64Payload.trim().replace(/[\s\n\r]/g, '');
@@ -372,6 +407,9 @@ export async function eciesDecryptResponse(base64Payload: string, privateKeyHex:
       const obj = JSON.parse(rawB64);
       rawB64 = (obj._encrypted || obj.encrypted || obj.data || rawB64).replace(/[\s\n\r]/g, '');
     }
+    // 💡 eciesjs（含完整 secp256k1 实现）+ Buffer polyfill 体量大且仅加密响应解密这一
+    //    低频路径需要：动态 import 惰性加载（loader 自带模块缓存），移出首屏主 chunk
+    const [{ decrypt }, { Buffer }] = await Promise.all([import('eciesjs'), import('buffer')]);
     const decryptedBuffer = decrypt(privateKeyHex, Buffer.from(rawB64, 'base64'));
     let result = (decryptedBuffer as any).toString('utf8');
     if (/^[\d,]+$/.test(result)) {
@@ -394,13 +432,6 @@ export interface AgentClientOptions {
   timeout?: number;
   fetch?: typeof globalThis.fetch;
   Encryption?: boolean;
-  /**
-   * 强制使用旧版 agent 签名协议（≤ 0.4.7）。
-   * ⚠️ LEGACY_AGENT_SUPPORT：面板 0.6.0 移除
-   */
-  forceLegacy?: boolean;
-  /** 协议探测落定回调（401 降级探测成功后触发一次），调用方可持久化结果 */
-  onProtocolResolved?: (scheme: AgentProtoScheme) => void;
   /**
    * 🔧 指定中转站点（如 AI 助手"用第二个中转刷新该节点"场景）：
    * 跳过随机调度直接使用该中转；仍受 PHP 反代节点直连与"自中转剔除"约束
@@ -428,16 +459,8 @@ export class AgentClient {
   private readonly timeout: number;
   readonly Encryption: boolean;
   private sessionKey?: Uint8Array;
-  /**
-   * 当前签名协议版本：'v2' = 0.4.8 五段签名（默认）；'v1-legacy' = ≤0.4.7 两段签名。
-   * ⚠️ LEGACY_AGENT_SUPPORT：v1-legacy 探测/回退逻辑整体于面板 0.6.0 移除。
-   */
-  private protoScheme: AgentProtoScheme;
-  /** 协议是否已探测落定（落定后不再做 401 新旧互换探测） */
-  private protoSchemeConfirmed: boolean = false;
   /** 密钥轮换恢复：本轮是否已重拉过 baseinfo（成功请求后复位），防循环 */
   private keyRefreshedInFlight: boolean = false;
-  private readonly onProtocolResolved?: (scheme: AgentProtoScheme) => void;
   /**
    * 节点 DEBUG 模式：当节点回应包携带 x-encrypted: false 时置位
    * (docs/API.MD 第十节 x-encrypted 模式位规范：false 仅属于 DEBUG 模式)。
@@ -447,8 +470,9 @@ export class AgentClient {
 
   /**
    * 生产明文认证模式（PHP 独有，docs/API.MD 第十节 x-encrypted: plain）：
-   * 节点验签照常、请求方向仍接收 AES 加密 body（面板请求路径零改动），
-   * 仅响应 body 为明文。识别后照常签名 + AES 加密请求，响应按明文解析。
+   * 节点验签照常（ECDSA 签名头强制），但服务端恒不下发 session_key，
+   * 因此请求体改发明文 JSON（不再 AES 加密、不设 X-AES-Encrypted），响应 body 明文直出。
+   * 识别后照常签名，请求/响应均按明文处理（与 DEBUG 的 plaintextMode 不同：签名仍生效）。
    */
   private plainAuthMode: boolean = false;
 
@@ -468,11 +492,6 @@ export class AgentClient {
   /** 是否 PHP 代理：PHP 独有路由（如 POST /api/file/delete）的判定依据 */
   get isPhpAgent(): boolean {
     return !!this.agentVersion && this.agentVersion.toLowerCase().includes('php');
-  }
-
-  /** 当前生效的签名协议版本（探测过程中可能变化） */
-  get protocolScheme(): AgentProtoScheme {
-    return this.protoScheme;
   }
 
   constructor(options: AgentClientOptions) {
@@ -500,12 +519,6 @@ export class AgentClient {
     this.defaultHeaders = { "Content-Type": "application/json", ...options.headers };
     if (tHost) this.defaultHeaders["x-target-host"] = tHost;
     this.Encryption = options.Encryption ?? true;
-    // ⚠️ LEGACY_AGENT_SUPPORT：优先取 forceLegacy，其次取按节点持久化的探测结果，缺省 v2
-    this.protoScheme = options.forceLegacy
-      ? 'v1-legacy'
-      : (getProtoScheme(options.domain) ?? 'v2');
-    if (options.forceLegacy) this.protoSchemeConfirmed = true;
-    this.onProtocolResolved = options.onProtocolResolved;
   }
 
   /**
@@ -554,24 +567,65 @@ export class AgentClient {
     }
   }
 
-  /** 协议探测落定：记忆并通知调用方持久化 */
-  private confirmScheme(scheme: AgentProtoScheme): void {
-    this.protoScheme = scheme;
-    this.protoSchemeConfirmed = true;
-    try { saveProtoScheme(this.baseURL, scheme); } catch { /* 忽略 */ }
-    this.onProtocolResolved?.(scheme);
+  /**
+   * 认证 JSON 响应体解密路由（docs/API.MD 十二，按端点与代理版本自适应）：
+   * - /api/baseinfo：恒为 ECIES（密钥分发握手；静态签名→静态公钥 / 临时签名→临时公钥）
+   * - agent ≥ 0.5.6 其余端点：AES-256-GCM(session_key)，容器 Base64(JSON{nonce,tag,ciphertext})
+   * - agent < 0.5.6 其余端点：ECIES（旧代理行为不变）
+   * 版本未知时优先尝试 AES（session_key 在手 + 容器结构嗅探），失败回落 ECIES；
+   * 已知 0.5.6+ 且响应声明加密但 session_key 缺失/解密失败时，给出"版本需成对升级/会话刷新"明确提示。
+   */
+  private async decryptEncryptedJson(
+    rawText: string,
+    opts: { isEncryptedHeader: boolean; isBaseInfoEndpoint: boolean }
+  ): Promise<string> {
+    if (this.plaintextMode) return rawText;
+    // 防御自愈特征嗅探：明文不以 { 开头且形似标准 Base64 密文（CORS 隐藏响应体场景）
+    const looksLikeCipher = /^[A-Za-z0-9+/=]{100,}$/.test(rawText.trim()) && !rawText.trim().startsWith('{');
+    if (!opts.isEncryptedHeader && !looksLikeCipher) return rawText;
+
+    const versionAtLeastSessionAes = !this.agentVersion || isVersionAtLeast(this.agentVersion, AGENT_SESSION_AES_VERSION);
+    const knownSessionAesAgent = !!this.agentVersion && isVersionAtLeast(this.agentVersion, AGENT_SESSION_AES_VERSION);
+    const sessionAesHint = 'session_key 解密失败：该节点为 0.5.6+，响应使用 baseinfo 下发的 session_key 加密。'
+      + '可能原因：会话密钥已被服务端轮换（临时密钥过期）或面板与 Agent 版本未成对升级，请重连节点刷新会话。';
+
+    // 已知 0.5.6+ 节点且响应已加密，但当前会话没有 session_key：直接给出明确指引，不误入 ECIES 报错
+    if (!opts.isBaseInfoEndpoint && knownSessionAesAgent && opts.isEncryptedHeader && !this.sessionKey) {
+      throw new Error('节点为 0.5.6+ 且响应已加密，但当前会话缺少 session_key：请重连节点完成 baseinfo 握手后再操作');
+    }
+
+    // 0.5.6+ 主路径（baseinfo 除外）：AES-256-GCM(session_key)
+    if (!opts.isBaseInfoEndpoint && this.sessionKey && versionAtLeastSessionAes) {
+      try {
+        return await aesGcmDecryptResponse(rawText, this.sessionKey);
+      } catch (aesErr) {
+        if (knownSessionAesAgent && opts.isEncryptedHeader) throw new Error(sessionAesHint);
+        // 版本未知 / 盲测误判：回落 ECIES 继续尝试
+      }
+    }
+
+    // ECIES 路径（baseinfo 握手 / < 0.5.6 旧代理 / 版本未知的回落）
+    if (this.eciesSkPem) {
+      try {
+        return await eciesDecryptResponse(rawText, this.eciesSkPem);
+      } catch (decryptErr) {
+        // 仅当 Header 明确声明加密却解密失败时才抛出异常；如果是盲测误判，则保持原样输出
+        if (opts.isEncryptedHeader) throw decryptErr;
+      }
+    }
+    return rawText;
   }
 
-  /** 按指定签名协议执行一次请求（组装字节顺序：先 AES 加密、后签名实际发送的字节） */
+  /** 按签名协议执行一次请求（组装字节顺序：先 AES 加密、后签名实际发送的字节） */
   private async doFetch(
     url: string,
-    options: RequestInit & { responseType?: 'text' | 'blob' },
-    scheme: AgentProtoScheme
+    options: RequestInit & { responseType?: 'text' | 'blob' }
   ): Promise<{ res: Response; data: any }> {
     const headers: Record<string, string> = { ...this.defaultHeaders, ...(options.headers as Record<string, string>) };
     let body = options.body;
-    // 1. 先加密：AES 体加密必须在签名之前完成，签名针对实际发送的密文字节
-    if (body && this.sessionKey && this.Encryption && !this.plaintextMode) {
+    // 1. 先加密：AES 体加密必须在签名之前完成，签名针对实际发送的密文字节。
+    //    生产明文认证模式（plainAuthMode）与服务端一致：恒无 session_key，请求体明文直发
+    if (body && this.sessionKey && this.Encryption && !this.plaintextMode && !this.plainAuthMode) {
       body = await aesGcmEncrypt(body as string, this.sessionKey);
       headers["x-aes-encrypted"] = "true";
     }
@@ -579,7 +633,7 @@ export class AgentClient {
     if (!this.plaintextMode && this.ecdsaSkPem) {
       const bodyBytes = typeof body === 'string' ? new TextEncoder().encode(body) : new Uint8Array(0);
       Object.assign(headers, await generateAuthHeaders(
-        this.ecdsaSkPem, (options.method ?? 'GET').toUpperCase(), getSignPath(url), bodyBytes, scheme
+        this.ecdsaSkPem, (options.method ?? 'GET').toUpperCase(), getSignPath(url), bodyBytes
       ));
     }
 
@@ -599,19 +653,19 @@ export class AgentClient {
       let rawText = await res.text();
 
       // 0. 节点运行模式嗅探（docs/API.MD 第十节 x-encrypted 模式位规范）：
-      //    x-encrypted: false ⇒ 节点处于 DEBUG 模式（认证形同虚设），永久切换为明文直连模式
-      // ⚠️ LEGACY_AGENT_SUPPORT（0.6.0 移除该条件）：旧版 agent（≤0.4.7）在 baseinfo 白名单上验签失败
-      // 会匿名放行，同样返回 200 + x-encrypted: false —— 协议未落定前该信号不可信，
-      // 交由 safeFetch 的静默验签失败探测处理，此处不得抢先置位 DEBUG 模式。
+      //    x-encrypted: false ⇒ 节点处于 DEBUG 模式（认证形同虚设），永久切换为明文直连模式。
+      //    规范下 false 仅属于 DEBUG（生产模式任何响应都不得发送 false），首个响应即可信，
+      //    无需等待签名协议落定 —— DEBUG 节点 baseinfo 可能缺失 session_key，若等协议落定
+      //    才置位明文模式，会被调用方的 session_key 门禁误判为验签失败（死锁）。
       const rawEncryptedHeader = res.headers.get("x-encrypted") || res.headers.get("X-Encrypted");
-      if (rawEncryptedHeader === "false" && this.protoSchemeConfirmed) {
+      if (rawEncryptedHeader === "false") {
         this.plaintextMode = true;
         console.info(`[AgentClient] 节点 ${this.baseURL} 处于 DEBUG 模式 (x-encrypted: false)，后续通信切换为明文模式（不再签名/加密）`);
       }
-      // 🌟 生产明文认证模式（PHP 独有）：验签照常、请求 AES 不变，仅响应明文——识别记录，响应按明文解析
+      // 🌟 生产明文认证模式（PHP 独有）：服务端恒不下发 session_key，请求体明文直发
       if (rawEncryptedHeader === "plain") {
         this.plainAuthMode = true;
-        console.info(`[AgentClient] 节点 ${this.baseURL} 处于生产明文认证模式 (x-encrypted: plain)：签名/AES 请求保持，响应明文解析`);
+        console.info(`[AgentClient] 节点 ${this.baseURL} 处于生产明文认证模式 (x-encrypted: plain)：签名保持，请求/响应均明文直发（无 session_key，不 AES 加密）`);
       }
       // 记录代理端版本（PHP 无条件发送该头，其余版本加密响应携带），供 PHP 独有路由判定
       const agentVersionHeader = res.headers.get("x-agent-version") || res.headers.get("X-Agent-Version");
@@ -622,17 +676,12 @@ export class AgentClient {
       // 1. 标准判定：从 Header 读取
       const isEncryptedHeader = rawEncryptedHeader === "true";
 
-      // 2. 防御自愈特征嗅探：如果明文不是以 { 开头，且长度很长，符合标准的 Base64 格式，判定为被 CORS 隐藏的密文
-      const looksLikeBase64Cipher = !this.plaintextMode && /^[A-Za-z0-9+/=]{100,}$/.test(rawText.trim()) && !rawText.trim().startsWith('{');
-
-      // 只要满足任意一条，且配置了解密私钥，就强行启动 ECIES 解密内核（明文模式下彻底跳过）
-      if (!this.plaintextMode && (isEncryptedHeader || looksLikeBase64Cipher) && this.eciesSkPem) {
-        try {
-          rawText = await eciesDecryptResponse(rawText, this.eciesSkPem);
-        } catch (decryptErr) {
-          // 仅当 Header 明确声明加密却解密失败时才抛出异常；如果是盲测误判，则保持原样输出
-          if (isEncryptedHeader) throw decryptErr;
-        }
+      // 2. 响应解密路由（docs/API.MD 十二）：按端点与代理版本在 ECIES 与 AES(session_key) 间自适应
+      if (!this.plaintextMode && (isEncryptedHeader || this.eciesSkPem || this.sessionKey)) {
+        rawText = await this.decryptEncryptedJson(rawText, {
+          isEncryptedHeader,
+          isBaseInfoEndpoint: getSignPath(url).endsWith('/api/baseinfo'),
+        });
       }
 
       return { res, data: rawText };
@@ -648,75 +697,72 @@ export class AgentClient {
     url: string,
     options: RequestInit & { responseType?: 'text' | 'blob' } = {}
   ): Promise<{ res: Response; data: any }> {
-    // baseinfo 自身请求不触发密钥轮换恢复（避免嵌套刷新循环），但保留签名协议探测
+    // baseinfo 自身请求不触发密钥轮换恢复（避免嵌套刷新循环）
     const isBaseInfoCall = (() => { try { return new URL(url).pathname.endsWith('/api/baseinfo'); } catch { return false; } })();
-    const canProbe = !this.plaintextMode && !!this.ecdsaSkPem;
+    const canSign = !this.plaintextMode && !!this.ecdsaSkPem;
 
-    let { res, data } = await this.doFetch(url, options, this.protoScheme);
+    let { res, data } = await this.doFetch(url, options);
     if (res.ok) this.keyRefreshedInFlight = false;
 
-    const tryParseJson = (t: any): any => {
-      try { return typeof t === 'string' ? JSON.parse(t) : null; } catch { return null; }
-    };
-
-    // ── 签名协议探测（⚠️ LEGACY_AGENT_SUPPORT，0.6.0 移除）──
-    if (res.status === 401 && canProbe && !this.protoSchemeConfirmed) {
-      // 首次请求 401 且协议未落定时，新旧两套签名各试一次，成功的一套记忆持久化。
-      const flipped: AgentProtoScheme = this.protoScheme === 'v2' ? 'v1-legacy' : 'v2';
-      const retry = await this.doFetch(url, options, flipped);
-      if (retry.res.ok) {
-        this.confirmScheme(flipped);
-        console.info(`[AgentClient] 节点 ${this.baseURL} 协议探测落定: ${flipped === 'v1-legacy' ? '旧版两段签名 (≤0.4.7，0.6.0 起面板不再支持)' : 'v2 五段签名 (≥0.4.8)'}`);
-        return retry;
-      }
-      // 两套签名都被拒：以最后一次响应为准（多为密钥不匹配的真实错误）
-      res = retry.res; data = retry.data;
-    } else if (res.ok && canProbe && !this.protoSchemeConfirmed) {
-      // ── 旧版 agent baseinfo 白名单"静默验签失败"探测 ──
-      // ≤0.4.7 agent 的 /api/baseinfo 是验签失败匿名放行白名单：签名无效时也返回 HTTP 200，
-      // 但响应是明文且剔除了 session_key 等动态密钥（非 401！401 探测分支捕获不到）。
-      // 特征：请求带签名 + 200 + baseinfo 形状 + 缺 session_key → 视同验签失败，flip 协议重试。
-      const parsed = tryParseJson(data);
+    // ── 旧版 agent 识别（≤0.4.7 白名单"静默验签失败"）──
+    // 旧版 /api/baseinfo 是验签失败匿名放行白名单：签名无效时也返回 HTTP 200，但响应
+    // 明文且剔除 session_key 等动态密钥（非 401，401 分支捕获不到）。面板 0.6.0 起不再
+    // 兼容旧协议，此处不做降级重试，直接给出升级指引。
+    // （canSign 在 doFetch 前计算，此处必须复核 !this.plaintextMode：DEBUG 节点首个响应
+    //   已携带 x-encrypted: false 置位明文模式，缺 session_key 属正常，不得误入本分支）
+    if (res.ok && canSign && !this.plaintextMode && isBaseInfoCall) {
+      let parsed: any = null;
+      try { parsed = typeof data === 'string' ? JSON.parse(data) : null; } catch { parsed = null; }
       const isBaseInfoShape = !!parsed && typeof parsed === 'object' && ('arch' in parsed || 'os' in parsed);
-      if (isBaseInfoCall && isBaseInfoShape && !parsed.session_key) {
-        const flipped: AgentProtoScheme = this.protoScheme === 'v2' ? 'v1-legacy' : 'v2';
-        const retry = await this.doFetch(url, options, flipped);
-        const retryParsed = tryParseJson(retry.data);
-        if (retry.res.ok && !!retryParsed && typeof retryParsed === 'object' && !!retryParsed.session_key) {
-          this.confirmScheme(flipped);
-          console.info(`[AgentClient] 节点 ${this.baseURL} 检测到旧版 agent 白名单静默验签失败，协议探测落定: ${flipped === 'v1-legacy' ? '旧版两段签名 (≤0.4.7，0.6.0 起面板不再支持)' : 'v2 五段签名 (≥0.4.8)'}`);
-          return retry;
+      if (isBaseInfoShape && !parsed.session_key) {
+        // 🌟 生产明文认证模式（x-encrypted: plain，PHP 独有）：服务端恒不下发 session_key
+        //（docs/API.MD 第十节），缺 session_key 属正常；plain 头本身即"已认证"（验签通过才回 plain）。
+        if (this.plainAuthMode) return { res, data };
+        // 现行 agent ECDSA 密钥配置错误时同样表现为 200 无 session_key，按版本号区分两种原因：
+        const ver = typeof parsed.version === 'string' ? parsed.version : '';
+        if (ver && !isVersionAtLeast(ver, MIN_SUPPORTED_AGENT_VERSION)) {
+          throw new Error(`该节点运行旧版 Agent（${ver}），面板 0.6.0 起已停止支持且无法连接，请手动升级 Agent 至 ${MIN_SUPPORTED_AGENT_VERSION} 以上`);
         }
         // 按模式位规范：带签名请求拿不到 session_key 且响应头未声明 DEBUG（false）
         // → 生产模式验签未通过（ECDSA 被拒 / 密钥不匹配），绝不置位明文模式（防误降级）。
-        // 若响应头为 false 则属旧版违规实现（规范下 DEBUG 必带 session_key），同样按验签失败上报。
-        const retryHeader = retry.res.headers.get("x-encrypted") || retry.res.headers.get("X-Encrypted");
-        if (retryHeader !== "false") {
-          console.warn(`[AgentClient] 节点 ${this.baseURL} 两套协议均验签失败（baseinfo 无 session_key 且未声明 DEBUG）：请检查 ECDSA/ECIES 密钥配置`);
-        } else {
+        const resHeader = res.headers.get("x-encrypted") || res.headers.get("X-Encrypted");
+        if (resHeader === "false") {
           console.warn(`[AgentClient] 节点 ${this.baseURL} 返回 x-encrypted: false 却缺失 session_key：旧版违规实现，请升级代理端`);
+        } else {
+          console.warn(`[AgentClient] 节点 ${this.baseURL} 签名被拒绝（baseinfo 匿名放行且无 session_key）：请检查 ECDSA/ECIES 密钥配置，或 Agent 版本过旧（≤0.4.7）`);
         }
         // 保持原响应返回（匿名 baseinfo 数据仍可供 UI 展示基础信息，session_key 门禁交由调用方把关）
-      } else if (!isBaseInfoCall || (isBaseInfoShape && !!parsed.session_key)) {
-        // 落定当前协议：
-        // - 非白名单请求首发即成功 → 当前协议必然正确；
-        // - baseinfo 拿到含 session_key 的完整响应 → 验签确定通过（白名单匿名响应无 session_key）。
-        // （baseinfo/status 是旧版 agent 的验签失败匿名放行白名单，无密钥的 200 不能证明验签通过）
-        this.confirmScheme(this.protoScheme);
       }
     }
 
     // ── 密钥轮换恢复（agent 0.4.8：tempkey 过期会轮换 session_key）──
-    // 协议已落定仍遇 401 且此前启用过 AES 体加密时，作废缓存 session_key、
+    // 遇 401 且此前启用过 AES 体加密（缓存有 session_key）时，作废缓存 session_key、
     // 重拉 baseinfo 取新密钥后重试一次（每轮仅一次，防循环）。
     if (
-      res.status === 401 && canProbe && !isBaseInfoCall &&
-      !this.keyRefreshedInFlight && this.protoSchemeConfirmed && this.sessionKey
+      res.status === 401 && canSign && !isBaseInfoCall &&
+      !this.keyRefreshedInFlight && this.sessionKey
     ) {
       this.keyRefreshedInFlight = true;
       this.sessionKey = undefined;
       try { await this.getBaseInfo(); } catch { /* 刷新失败则按原错误返回 */ }
-      const retry = await this.doFetch(url, options, this.protoScheme);
+      const retry = await this.doFetch(url, options);
+      if (retry.res.ok) this.keyRefreshedInFlight = false;
+      return retry;
+    }
+
+    // ── 0.5.6 session_key 轮换恢复（docs/API.MD 十二）──
+    // 签名与 session_key 无关：服务端轮换后签名仍验通过，但请求体 AES 解密失败，
+    // agent 返回 400 "AES Decrypt failed"（非 401）。作废缓存 session_key、重拉
+    // baseinfo 取新密钥后重试一次（doFetch 会对重试请求体用新密钥重新加密）。
+    if (
+      res.status === 400 && canSign && !isBaseInfoCall &&
+      !this.keyRefreshedInFlight && this.sessionKey &&
+      typeof data === 'string' && data.includes('AES Decrypt failed')
+    ) {
+      this.keyRefreshedInFlight = true;
+      this.sessionKey = undefined;
+      try { await this.getBaseInfo(); } catch { /* 刷新失败则按原错误返回 */ }
+      const retry = await this.doFetch(url, options);
       if (retry.res.ok) this.keyRefreshedInFlight = false;
       return retry;
     }
@@ -749,15 +795,18 @@ export class AgentClient {
 
     try {
       return JSON.parse(data) as T;
-    } catch (parseErr: any) { 
+    } catch (parseErr: any) {
       // 💡 ✨【核心新增：解密成果动态嗅探器】：如果能走到这里，说明 safeFetch 没有报错，密文已经成功解开了！
-      console.group('%c🔍 [ECIES 响应体解密成果嗅探]', 'color: #ec4899; font-weight: bold; font-size: 12px;');
-      console.log('%c1. 解密出来的文本原文 (Raw Text):', 'color: #2563eb; font-weight: bold;', data);
-      console.log('%c2. 文本长度 (Length):', 'color: #7c3aed;', data?.length);
-      console.error('❌ 3. JSON 格式化崩溃原因:', parseErr?.message);
-      console.groupEnd();
+      // 💡 仅开发环境输出：完整响应原文含业务数据，生产环境打 console 还有序列化与内存驻留开销
+      if (import.meta.env.DEV) {
+        console.group('%c🔍 [ECIES 响应体解密成果嗅探]', 'color: #ec4899; font-weight: bold; font-size: 12px;');
+        console.log('%c1. 解密出来的文本原文 (Raw Text):', 'color: #2563eb; font-weight: bold;', data);
+        console.log('%c2. 文本长度 (Length):', 'color: #7c3aed;', data?.length);
+        console.error('❌ 3. JSON 格式化崩溃原因:', parseErr?.message);
+        console.groupEnd();
+      }
 
-      return data as unknown as T; 
+      return data as unknown as T;
     }
   }
   async getBaseInfo(): Promise<BaseInfo> {
@@ -772,7 +821,6 @@ export class AgentClient {
   async queryFileAuthority(paths: string[]): Promise<FileAuthQueryResponse> { return this.request<FileAuthQueryResponse>("POST", "/api/file/authority", { paths }); }
   async setFileAuthority(permissions: Record<string, string>, recursive = false): Promise<FileAuthSetResponse> { return this.request<FileAuthSetResponse>("PUT", "/api/file/authority", { permissions, recursive }); }
   async catFile(path: string): Promise<FileCatResponse> { return this.request<FileCatResponse>("POST", "/api/file/cat", { path }); }
-  async uploadFile(data: FileUploadRequest): Promise<FileUploadResponse> { return this.request<FileUploadResponse>("POST", "/api/file", data); }
   /**
    * 🚀 新增：裸二进制流分块上传接口 (完美兼容 /api/fileraw)
    * 元数据全部提取至 Header，Body 100% 直传原始二进制，零体积膨胀，支持中转加速隧道机制
@@ -793,14 +841,14 @@ export class AgentClient {
     }
 
     // 2. 自动注入 ECDSA 签名认证头：/api/fileraw 裸流按两端约定固定签空 body（sha256("")），
-    //    节点明文模式下跳过。⚠️ LEGACY_AGENT_SUPPORT：v1-legacy 探测/回退逻辑 0.6.0 移除
+    //    节点明文模式下跳过
     const canSign = !this.plaintextMode && !!this.ecdsaSkPem;
-    const signHeaders = async (scheme: AgentProtoScheme): Promise<Record<string, string>> => {
+    const signHeaders = async (): Promise<Record<string, string>> => {
       if (!this.ecdsaSkPem) return {};
-      return generateAuthHeaders(this.ecdsaSkPem, "POST", "/api/fileraw", new Uint8Array(0), scheme);
+      return generateAuthHeaders(this.ecdsaSkPem, "POST", "/api/fileraw", new Uint8Array(0));
     };
     if (canSign) {
-      Object.assign(headers, await signHeaders(this.protoScheme));
+      Object.assign(headers, await signHeaders());
     }
 
     // 3. 完美兼容原有的智能中转加速隧道 (Proxy Tunnel) 调度机制
@@ -816,34 +864,12 @@ export class AgentClient {
 
     try {
       // 5. 发起原生 Fetch 请求，Body 直接倾倒原始二进制流
-      let res = await fetch(finalUrl, {
+      const res = await fetch(finalUrl, {
         method: "POST",
         headers,
         body: data.content as any,
         signal: controller.signal
       });
-      // ⚠️ LEGACY_AGENT_SUPPORT：协议未落定时 401 触发新旧签名互换探测（0.6.0 移除）
-      if (res.status === 401 && canSign && !this.protoSchemeConfirmed) {
-        const flipped: AgentProtoScheme = this.protoScheme === 'v2' ? 'v1-legacy' : 'v2';
-        const retryHeaders: Record<string, string> = {
-          "Content-Type": "application/octet-stream",
-          "X-File-Path": encodeURIComponent(data.path),
-          "X-File-Name": encodeURIComponent(data.filename),
-          "X-Chunk-Id": String(data.chunk_id ?? 0),
-          "X-Total-Chunks": String(data.total_chunks ?? 1),
-          ...(this.defaultHeaders["x-target-host"] ? { "x-target-host": this.defaultHeaders["x-target-host"] } : {}),
-          ...(await signHeaders(flipped)),
-        };
-        res = await fetch(finalUrl, {
-          method: "POST",
-          headers: retryHeaders,
-          body: data.content as any,
-          signal: controller.signal
-        });
-        if (res.ok) {
-          this.confirmScheme(flipped);
-        }
-      }
       if (res.status !== 200) {
         throw new Error(`分块传输被网关拦截 (HTTP ${res.status}): ${res.statusText || '服务暂不可用或文件过大'}`);
       }
@@ -856,19 +882,16 @@ export class AgentClient {
         this.plaintextMode = true;
         console.info(`[AgentClient] 节点 ${this.baseURL} 处于 DEBUG 模式 (x-encrypted: false)，后续通信切换为明文模式（不再签名/加密）`);
       }
-      // 🌟 生产明文认证模式（PHP 独有）：识别记录；fileraw 请求体本就是原始二进制，无需调整
+      // 🌟 生产明文认证模式（PHP 独有）：服务端恒不下发 session_key；fileraw 请求体本就是原始二进制，无需调整
       if (rawEncryptedHeader === "plain") {
         this.plainAuthMode = true;
-        console.info(`[AgentClient] 节点 ${this.baseURL} 处于生产明文认证模式 (x-encrypted: plain)：签名/AES 请求保持，响应明文解析`);
+        console.info(`[AgentClient] 节点 ${this.baseURL} 处于生产明文认证模式 (x-encrypted: plain)：签名保持，请求/响应均明文直发（无 session_key，不 AES 加密）`);
       }
       const isEncryptedHeader = rawEncryptedHeader === "true";
-      const looksLikeBase64Cipher = !this.plaintextMode && /^[A-Za-z0-9+/=]{100,}$/.test(rawText.trim()) && !rawText.trim().startsWith('{');
-      if (!this.plaintextMode && (isEncryptedHeader || looksLikeBase64Cipher) && this.eciesSkPem) {
-        try {
-          rawText = await eciesDecryptResponse(rawText, this.eciesSkPem);
-        } catch (decryptErr) {
-          if (isEncryptedHeader) throw decryptErr;
-        }
+      // 0.5.6+ 响应解密路由（docs/API.MD 十二）：fileraw 的 JSON 响应同样按端点/版本自适应
+      // （请求体裸流不加密的约定不变，机密性由传输层承担）
+      if (!this.plaintextMode && (isEncryptedHeader || this.eciesSkPem || this.sessionKey)) {
+        rawText = await this.decryptEncryptedJson(rawText, { isEncryptedHeader, isBaseInfoEndpoint: false });
       }
 
       return JSON.parse(rawText) as FileUploadRawResponse;
@@ -915,15 +938,16 @@ export class AgentClient {
   async triggerOneTimeTasks(): Promise<TaskTriggerResponse> { return this.request<TaskTriggerResponse>("POST", "/api/task/onetime/execute"); }
   /**
    * 🎫 获取临时密钥对（临时授权第三方，如 AI Agent）
-   * GET /api/tempkey?ttl=24
+   * GET /api/tempkey?ttl=24&format=short —— 短格式：ecdsa 私钥为 64 位 hex 标量（API.MD 第十四节）
    * - 有效期内重复请求返回同一份密钥（幂等），过期后自动生成新密钥
    * - ttl 单位为小时，范围 1~168，超出范围抛出 422 错误
+   * - 兼容旧代理（<0.5.8）：忽略 format 参数返回 PKCS#8 PEM，面板侧 sanitizeKeyInput 自动转换
    */
   async getTempKey(ttl = 24): Promise<TempKeyResponse> {
     if (!Number.isInteger(ttl) || ttl < 1 || ttl > 168) {
       throw new AgentAPIError(`ttl 超出范围 (1~168)，收到: ${ttl}`, 422);
     }
-    return this.request<TempKeyResponse>("GET", "/api/tempkey", undefined, { ttl });
+    return this.request<TempKeyResponse>("GET", "/api/tempkey", undefined, { ttl, format: "short" });
   }
 
   /**

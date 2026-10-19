@@ -1,13 +1,14 @@
 {
   "name": "kisama panel",
   "private": true,
-  "version": "0.5.9",
+  "version": "0.6.3",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc -b && vite build",
     "preview": "vite preview",
     "gen:anchors": "node scripts/gen-anchor-map.mjs",
+    "check:task-templates": "node --experimental-strip-types scripts/task-templates/run.mjs",
     "predev": "npm run gen:anchors",
     "prebuild": "npm run gen:anchors"
   },

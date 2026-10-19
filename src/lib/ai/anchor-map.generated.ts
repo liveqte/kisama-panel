@@ -9,11 +9,18 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-header-download",
     "ai-header-export",
     "ai-header-import",
+    "ai-header-online-stat",
     "ai-header-settings",
+    "ai-header-taskcenter",
     "ai-header-theme",
     "ai-header-webdav"
   ],
   "components/AgentDownload.vue": [
+    "ai-download-cdn-custom",
+    "ai-download-cdn-node",
+    "ai-download-channel-custom",
+    "ai-download-channel-latest",
+    "ai-download-channel-prerelease",
     "ai-download-close",
     "ai-download-copy-docker",
     "ai-download-copy-embed",
@@ -23,6 +30,7 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-download-copy-npx",
     "ai-download-copy-py-deploy",
     "ai-download-copy-shz",
+    "ai-download-custom-ref",
     "ai-download-generate-go",
     "ai-download-generate-java",
     "ai-download-generate-nodejs",
@@ -33,13 +41,18 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-download-kname",
     "ai-download-kname-key",
     "ai-download-kpath",
+    "ai-download-reload-releases",
+    "ai-download-subtab-go-linux",
+    "ai-download-subtab-go-win64",
     "ai-download-subtab-java11",
     "ai-download-subtab-java17",
     "ai-download-tab-docker",
     "ai-download-tab-go",
     "ai-download-tab-java",
     "ai-download-tab-nodejs",
-    "ai-download-tab-python"
+    "ai-download-tab-python",
+    "ai-download-tab-settings",
+    "ai-download-use-cdn"
   ],
   "components/AiAssistant.vue": [
     "ai-cfg-key",
@@ -55,7 +68,6 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-dialog-confirm"
   ],
   "components/FileManager.vue": [
-    "String(i)",
     "ai-fm-back",
     "ai-fm-close",
     "ai-fm-context-menu",
@@ -85,6 +97,7 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-fm-newfile-cancel",
     "ai-fm-newfile-save",
     "ai-fm-newfolder-name",
+    "ai-fm-path-jump",
     "ai-fm-permission",
     "ai-fm-permission-mode",
     "ai-fm-preview",
@@ -96,6 +109,26 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-fm-zip",
     "ai-fm-zip-name"
   ],
+  "components/GlobalTaskCenter.vue": [
+    "ai-gtcenter-add",
+    "ai-gtcenter-add-unit",
+    "ai-gtcenter-apply",
+    "ai-gtcenter-close",
+    "ai-gtcenter-cmd",
+    "ai-gtcenter-cron-editor",
+    "ai-gtcenter-cron-preset",
+    "ai-gtcenter-daemon-poll",
+    "ai-gtcenter-disabled-zone",
+    "ai-gtcenter-filter",
+    "ai-gtcenter-name",
+    "ai-gtcenter-onetime-editor",
+    "ai-gtcenter-preset",
+    "ai-gtcenter-refresh",
+    "ai-gtcenter-regen",
+    "ai-gtcenter-script-preview",
+    "ai-gtcenter-template",
+    "ai-gtcenter-title"
+  ],
   "components/NodeCard.vue": [
     "ai-nodecard-ai",
     "ai-nodecard-argo",
@@ -103,11 +136,18 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-nodecard-edit",
     "ai-nodecard-files",
     "ai-nodecard-full-terminal",
+    "ai-nodecard-menu-ai",
+    "ai-nodecard-menu-argo",
+    "ai-nodecard-menu-files",
+    "ai-nodecard-menu-full-terminal",
+    "ai-nodecard-menu-tasks",
+    "ai-nodecard-menu-terminal",
+    "ai-nodecard-menu-update",
+    "ai-nodecard-more",
     "ai-nodecard-refresh",
     "ai-nodecard-tasks",
     "ai-nodecard-terminal",
-    "ai-nodecard-update",
-    "node.name"
+    "ai-nodecard-update"
   ],
   "components/NodeFilterSort.vue": [
     "ai-filter-all",
@@ -134,6 +174,9 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-nodeform-incognito",
     "ai-nodeform-name",
     "ai-nodeform-relay-mode",
+    "ai-nodeform-share",
+    "ai-nodeform-share-import",
+    "ai-nodeform-share-parse",
     "ai-nodeform-submit"
   ],
   "components/NodeList.vue": [
@@ -149,18 +192,15 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-nodetable-refresh",
     "ai-nodetable-tasks",
     "ai-nodetable-terminal",
-    "ai-nodetable-update",
-    "node.name"
+    "ai-nodetable-update"
   ],
   "components/NotificationCenter.vue": [
-    "String(i)",
     "ai-notify-clear",
     "ai-notify-close",
     "ai-notify-item-delete",
     "ai-notify-toggle"
   ],
   "components/RecycleBin.vue": [
-    "String(i)",
     "ai-recycle-clear",
     "ai-recycle-close",
     "ai-recycle-fab",
@@ -169,6 +209,7 @@ export const ANCHOR_MAP: Record<string, string[]> = {
   ],
   "components/Setting.vue": [
     "ai-setting-cancel",
+    "ai-setting-close",
     "ai-setting-ecdsa-priv",
     "ai-setting-ecies-priv",
     "ai-setting-proxy-add",
@@ -183,8 +224,27 @@ export const ANCHOR_MAP: Record<string, string[]> = {
   ],
   "components/TaskManager.vue": [
     "ai-taskmanager-close",
+    "ai-taskmanager-cron-add",
+    "ai-taskmanager-cron-add-btn",
+    "ai-taskmanager-cron-edit",
+    "ai-taskmanager-cron-edit-expr",
+    "ai-taskmanager-cron-expr-input",
+    "ai-taskmanager-cron-save",
+    "ai-taskmanager-onetime-add",
+    "ai-taskmanager-onetime-add-btn",
+    "ai-taskmanager-onetime-edit",
+    "ai-taskmanager-onetime-save",
+    "ai-taskmanager-run",
     "ai-taskmanager-status",
     "ai-taskmanager-title"
+  ],
+  "components/TemplateFieldForm.vue": [
+    "ai-tplf-checkbox",
+    "ai-tplf-form",
+    "ai-tplf-input",
+    "ai-tplf-number",
+    "ai-tplf-select",
+    "ai-tplf-textarea"
   ],
   "components/Terminal.vue": [
     "ai-terminal-close",
@@ -202,7 +262,7 @@ export const ANCHOR_MAP: Record<string, string[]> = {
   ]
 };
 
-export const ANCHOR_COUNT = 161;
+export const ANCHOR_COUNT = 217;
 
 /** 全部锚点平铺列表（提示词注入用） */
 export const ALL_ANCHORS: string[] = Object.values(ANCHOR_MAP).flat();

@@ -45,6 +45,10 @@ function classifyByAsnType(type: unknown): IpType | null {
   return null;
 }
 
+// 💡 in-flight 去重：手动全部同步 / daemon 轮 / 单点刷新同时触发时，
+//    同一 IP 的并发探测共享同一个 Promise，不重复打完整探测链
+const metaInflight = new Map<string, Promise<IpMeta | null>>();
+
 /**
  * 💡 一体化情报获取：国旗与 ipType 共用一条请求链路
  * 结果按 IP 缓存，fetchFlag 命中缓存即不再重复请求；
@@ -58,7 +62,14 @@ export async function fetchIpMeta(ip: string, force = false): Promise<IpMeta | n
   if (!force && cached && !(cached.negative && Date.now() - cached.at > META_NEGATIVE_TTL_MS)) {
     return cached.meta;
   }
+  const inflight = metaInflight.get(ip);
+  if (inflight) return inflight;
+  const job = doFetchIpMeta(ip).finally(() => metaInflight.delete(ip));
+  metaInflight.set(ip, job);
+  return job;
+}
 
+async function doFetchIpMeta(ip: string): Promise<IpMeta | null> {
   // 主链路：gbjs.sld.tw —— 国家全名 + countryCode + company_type 显式分类(hosting/isp/business)
   let meta: IpMeta | null = null;
   try {

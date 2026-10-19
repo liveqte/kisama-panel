@@ -391,7 +391,12 @@ const handleCancel = () => {
 
 <style scoped>
 .update-panel-container { display: flex; flex-direction: column; gap: 16px; color: var(--text); width: 740px; max-width: 100%; }
-.form-row { display: flex; gap: 16px; width: 100%; margin-top: 12px; }
+.form-row { display: flex; flex-wrap: wrap; gap: 16px; width: 100%; margin-top: 12px; }
+/* 📱 窄屏：并排放不下时主文件组/依赖组各自独占一行 */
+.form-row > * { min-width: 240px; }
+@media (max-width: 768px) {
+  .form-row > * { min-width: 100%; }
+}
 .flex-1 { flex: 1; }
 .desc-text { text-align: justify; text-justify: inter-word; }
 
@@ -429,7 +434,7 @@ const handleCancel = () => {
 
 /* 远程资产浏览器浮层 */
 .picker-overlay { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.4); backdrop-filter: blur(4px); display: flex; align-items: center; justify-content: center; z-index: var(--z-dialog); }
-.picker-container { background: var(--card); border-radius: 16px; padding: 20px; width: 500px; max-height: 75vh; box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.25); display: flex; flex-direction: column; gap: 14px; border: 1px solid var(--border); }
+.picker-container { background: var(--card); border-radius: 16px; padding: 20px; /* 📱 min() 防手机溢出（原固定 500px） */ width: min(500px, calc(100vw - 32px)); max-height: 75vh; max-height: 75dvh; box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.25); display: flex; flex-direction: column; gap: 14px; border: 1px solid var(--border); }
 .picker-header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
 .picker-header h5 { font-size: 1.05rem; font-weight: 600; color: var(--text); }
 .picker-close { border: none; background: transparent; font-size: 1.2rem; cursor: pointer; color: var(--muted); transition: color 0.15s; }

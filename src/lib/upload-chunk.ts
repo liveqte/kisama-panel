@@ -1,6 +1,6 @@
 // src/lib/upload-chunk.ts
-// 上传链路共享内核：分块大小决策、裸流重试、路径切分、Base64 编码与
-// 双通道分块上传引擎（FileManager.vue 文件管理器与 update.ts agent 自更新
+// 上传链路共享内核：分块大小决策、裸流重试、路径切分与
+// 裸流分块上传引擎（FileManager.vue 文件管理器与 update.ts agent 自更新
 // 两条上传链路共用，勿在调用方各自硬编码）
 import type { AgentClient } from './agent-client';
 import type { NodeRelayMode } from '../types';
@@ -49,7 +49,6 @@ const RAW_CHUNK_RETRY_DELAY_MS = 1000;
  * .upload_chunks 暂存文件 chunk_N（重复块覆盖写），收齐后按索引顺序合并 ——
  * 重复/乱序投递不会重复追加，超时中止的块重试不会损坏文件。
  * 每次重试会重新经过 pickProxyTunnel 随机盲选，天然更换中转线路。
- * ⚠️ 仅限 /api/fileraw；过期接口 /api/file 未按此核实，不得套用。
  */
 export function withRawChunkRetry<T>(attempt: () => Promise<T>): Promise<T> {
   return withRetry(attempt, { retries: RAW_CHUNK_MAX_RETRIES, delayMs: RAW_CHUNK_RETRY_DELAY_MS });
@@ -73,22 +72,6 @@ export function parsePathAndFilename(fullPath: string): { path: string; filename
   return { path, filename };
 }
 
-/**
- * 原生安全级 Blob 转义 Base64 助手
- * 利用 FileReader 的 C++ 级底层多线程加速，100% 免疫 TypedArray 带来的共享内存指针偏移 Bug
- */
-export function readBlobAsBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = reader.result as string;
-      resolve(result.substring(result.indexOf(',') + 1));
-    };
-    reader.onerror = () => reject(new Error('资产分块读取 Base64 编码失败'));
-    reader.readAsDataURL(blob);
-  });
-}
-
 export interface UploadProgressPayload {
   filename: string;
   currentChunk: number;
@@ -108,15 +91,13 @@ const assertUploadOk = (res: unknown, fallback: string) => {
 };
 
 /**
- * 🚀 高可用自适应高性能双通道分块流式上传引擎
- * 内部自适应分流：useRaw 为 true 时流式投递纯净裸二进制字节，为 false 时平滑回落 Base64 文本编码。
+ * 🚀 高可用自适应裸流分块上传引擎（/api/fileraw）
  * 小文件走闪传单包，大文件按 getUploadChunkSize() 切片串行投递。
  */
 export async function uploadFileInChunks(
   client: AgentClient,
   targetFullPath: string,
   fileBlob: Blob,
-  useRaw: boolean, // 🚀 裸字节流直传控制标签
   onProgress?: (payload: UploadProgressPayload) => void
 ): Promise<void> {
   const totalSize = fileBlob.size;
@@ -127,16 +108,9 @@ export async function uploadFileInChunks(
   if (totalSize <= currentChunkSize) {
     // 【小文件闪传模式】
     const startTime = performance.now();
-    if (useRaw) {
-      // 🚀 裸字节一次性直传
-      const res = await client.uploadFileRaw({ path, filename, content: fileBlob });
-      assertUploadOk(res, '裸流直传异常');
-    } else {
-      // 兼容老版本：Base64 传统单包发送
-      const base64Content = await readBlobAsBase64(fileBlob);
-      const res = await client.uploadFile({ path, filename, content: base64Content });
-      assertUploadOk(res, '服务器返回异常');
-    }
+    // 🚀 裸字节一次性直传
+    const res = await client.uploadFileRaw({ path, filename, content: fileBlob });
+    assertUploadOk(res, '裸流直传异常');
     onProgress?.({
       filename,
       currentChunk: 1,
@@ -158,30 +132,17 @@ export async function uploadFileInChunks(
       const segmentSize = end - start;
       const startTime = performance.now();
 
-      if (useRaw) {
-        // 🚀 裸字节切片直接倾倒至 /api/fileraw（agent 端幂等落盘，失败可安全重试）
-        const res = await withRawChunkRetry(() =>
-          client.uploadFileRaw({
-            path,
-            filename,
-            content: chunkBlob, // 1:1 纯净投递原始 Blob
-            chunk_id: i,
-            total_chunks: totalChunks
-          })
-        );
-        assertUploadOk(res, `第 ${i + 1} 块裸流分片传输失败`);
-      } else {
-        // 兼容老版本：切片转化为 Base64 字符串发送
-        const base64Content = await readBlobAsBase64(chunkBlob);
-        const res = await client.uploadFile({
+      // 🚀 裸字节切片直接倾倒至 /api/fileraw（agent 端幂等落盘，失败可安全重试）
+      const res = await withRawChunkRetry(() =>
+        client.uploadFileRaw({
           path,
           filename,
-          content: base64Content,
+          content: chunkBlob, // 1:1 纯净投递原始 Blob
           chunk_id: i,
           total_chunks: totalChunks
-        });
-        assertUploadOk(res, `第 ${i + 1} 块分片传输合并失败`);
-      }
+        })
+      );
+      assertUploadOk(res, `第 ${i + 1} 块裸流分片传输失败`);
 
       uploadedBytes += segmentSize;
       if (onProgress) {

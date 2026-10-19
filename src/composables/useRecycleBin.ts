@@ -83,6 +83,9 @@ const removeFromRecycleBin = (ids: string[]) => {
  * 仅在回收站域内部做并集，不推断活跃列表状态；
  * 「冻结副本不得与活跃节点同 id 共存」的过滤由调用方负责
  * （importConfig 导入去重 / applyFullBackupBundle 应用时过滤）。
+ * ☁️ 云同步链路中，冻结条目会先于本合并充当删除墓碑参与节点域裁决
+ * （见 node-tombstone.ts / applyFullBackupBundle）：活跃列表中的
+ * 墓碑节点已被先行移除，因此这里的共存过滤不会拦下有效墓碑。
  */
 const mergeRecycleBin = (incoming: RecycledNode[]) => {
   if (!Array.isArray(incoming)) return;

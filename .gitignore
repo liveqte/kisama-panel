@@ -28,8 +28,16 @@ dist-ssr
 
 # ZCode session data
 .zcode/
+.zcodeignore
+
+# Scratch/debug scripts (local only)
+.tmp/
 
 # Local-only files (do not track)
 UPDATE.md
 publish.ps1
 发布.bat
+notification.php
+
+# OpenCode project-level prompt (local only)
+AGENTS.md

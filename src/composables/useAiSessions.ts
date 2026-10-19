@@ -12,6 +12,10 @@ export interface AiChatMessage {
   text: string;
   /** role=trace 时的执行步骤卡片 */
   steps?: AiTraceStep[];
+  /** 流式输出中：渲染打字光标，完成后置 false */
+  streaming?: boolean;
+  /** 中间轮过渡话（模型边说边做）：仅展示用，构建 LLM 历史时过滤 */
+  transient?: boolean;
   ts: number;
 }
 
@@ -117,7 +121,7 @@ export function useAiSessions() {
   };
 
   /** 追加消息（无活动会话时自动新建），返回带 id 的完整消息 */
-  const appendMessage = (msg: Pick<AiChatMessage, 'role' | 'text'> & { steps?: AiTraceStep[] }): AiChatMessage => {
+  const appendMessage = (msg: Omit<AiChatMessage, 'id' | 'ts'>): AiChatMessage => {
     let session = activeSession.value;
     if (!session) session = newSession();
     const full: AiChatMessage = { id: nextMsgId++, ts: Date.now(), ...msg };
@@ -141,6 +145,16 @@ export function useAiSessions() {
     scheduleSave();
   };
 
+  /** 移除消息（流式过渡话为空白时清理空泡用） */
+  const removeMessage = (msgId: number) => {
+    const session = activeSession.value;
+    if (!session) return;
+    const idx = session.messages.findIndex(m => m.id === msgId);
+    if (idx === -1) return;
+    session.messages.splice(idx, 1);
+    scheduleSave();
+  };
+
   return {
     sessions,
     activeId,
@@ -150,5 +164,6 @@ export function useAiSessions() {
     deleteSession,
     appendMessage,
     updateMessage,
+    removeMessage,
   };
 }

@@ -14,8 +14,8 @@ export interface AiBridge {
   openNodePanel(panel: AiNodePanelName, nodeNameOrId: string): boolean;
   /** 打开探针下载弹窗 */
   openAgentDownload(): void;
-  /** 切换主题 */
-  setTheme(mode: 'light' | 'dark'): void;
+  /** 切换主题（auto=自动档：白天浅色 / 18:00–06:00 深色） */
+  setTheme(mode: 'light' | 'dark' | 'auto'): void;
 }
 
 let bridge: AiBridge | null = null;

@@ -5,6 +5,15 @@ import type { AgentNode, OnetimeTaskLog ,CronTaskLog } from '../types'
 import { useNodes } from '../composables/useNodes'
 import { useToast } from '../composables/useToast'
 import { useConfirm } from '../composables/useConfirm'
+import AutoGrowTextarea from './AutoGrowTextarea.vue'
+import TaskScriptPreview from './TaskScriptPreview.vue'
+import {
+  addOnetimeTask,
+  removeCronTask as removeCronEntry,
+  removeOnetimeTask,
+  updateOnetimeTask,
+  upsertCronTask
+} from '../lib/task-tasks'
 
 const { showToast } = useToast()
 const { confirmDialog } = useConfirm()
@@ -37,6 +46,15 @@ const activeTab = ref<'onetime' | 'cron'>('onetime')
 const onetimeLogs = ref<OnetimeTaskLog[]>([])
 const cronLogs = ref<CronTaskLog[]>([])
 
+// 🔌 离线/加载失败状态：握手失败或拉取失败时置位，
+// 界面以本地缓存的任务列表渲染（restoreSnapshot 已填充）并给出明确提示
+const isOffline = ref(false)
+const loadError = ref<string | null>(null)
+
+// 🔁 本地任务改动待同步标记（持久化在节点对象上，刷新页面不丢）：
+// 离线期间收下的增删改在此期间持续显示提示，推送成功后由 loadAllData 消除
+const hasPendingTasks = computed(() => !!props.node.tasksPendingSync)
+
 // ------ 💡 新增：日志展开/收起状态管理 ------
 const expandedOnetimeLogs = ref<Record<number, boolean>>({})
 const expandedCronLogs = ref<Record<number, boolean>>({})
@@ -51,18 +69,31 @@ function toggleCronLog(idx: number) {
 // ------------------------------------------
 
 // 编辑状态（不需要缓存）
-const editingOnetime = ref(false)
-const editingCron = ref(false)
-const onetimeText = ref('')
-const cronText = ref('')
+// ⚠️ 任务语义与「全局任务中心」保持一致：**一条任务 = 一段完整（可多行）脚本**，
+//    不再是早期「一行一个命令」——后者会把全局任务中心创建的多行脚本编辑后拆成多条任务。
+//    因此增删改都按「条」操作，列表不做按行拆分，也无需整段批量编辑模式。
+const editingOnetime = ref<number | null>(null) // 正在行内编辑的任务下标
+const onetimeDraft = ref('')
+const addingOnetime = ref(false)
+const newOnetimeCmd = ref('')
 const cronInputExpr = ref('')
 const cronInputCmd = ref('')
+/** 定时任务行内编辑：记录被编辑条目的原表达式（作为稳定键） */
+const editingCronExpr = ref<string | null>(null)
+const cronDraftExpr = ref('')
+const cronDraftCmd = ref('')
 const logLimit = ref(50)
 
-//-------------------- 是否为加密会话 --------------------
+//-------------------- 是否为加密会话（以代理端 x-encrypted 模式位为准）--------------------
+// isPlaintextMode/isPlainAuthMode 是实例上的非响应式属性，computed 直接依赖会被缓存不刷新；
+// 握手完成后主动落入响应式 ref 驱动状态显示。
+const connMode = ref<'unknown' | 'encrypted' | 'plain' | 'debug'>('unknown')
 const encryptionStatus = computed(() => {
   if (!client.value) return '未连接'
-  return client.value.Encryption ? '🔒 加密会话' : '🔓 明文传输'
+  // 🌟 DEBUG / plain 均为明文会话，醒目提示
+  if (connMode.value === 'debug') return '🔓 明文会话 (DEBUG)'
+  if (connMode.value === 'plain') return '🔓 明文会话 (plain)'
+  return client.value.Encryption ? '🔒 加密会话' : '🔓 明文会话'
 })
 
 // 保存当前节点数据到快照
@@ -100,6 +131,12 @@ function restoreSnapshot() {
     onetimeLogs.value = []
     cronLogs.value = []
   }
+  // 🔁 本地有待同步改动时，节点上持久化的任务列表（localStorage）即为最新事实，
+  // 覆盖内存快照里可能陈旧的任务列表（日志/运行状态仍用快照）
+  if (props.node.tasksPendingSync) {
+    onetimeTasks.value = props.node.onetimeTasks || []
+    cronTasks.value = props.node.cronTasks || {}
+  }
 }
 
 // 监听节点切换
@@ -110,8 +147,9 @@ watch(() => props.node?.id, async (newId, oldId) => {
   
   if (newId) {
     restoreSnapshot()
-    editingOnetime.value = false
-    editingCron.value = false
+    cancelEditOnetime()
+    cancelAddOnetime()
+    cancelEditCronTask()
     
     // 切换节点时清空旧节点的展开状态
     expandedOnetimeLogs.value = {}
@@ -142,15 +180,34 @@ async function initClient() {
   client.value = createClientForNode(props.node, props.globalConfig, { timeout: 30000 })
   try {
     await client.value.getBaseInfo()
+    // 🔄 握手完成：模式位已在 doFetch 内嗅探落定，同步进响应式 ref 驱动状态显示
+    if (client.value.isPlaintextMode) connMode.value = 'debug'
+    else if (client.value.isPlainAuthMode) connMode.value = 'plain'
+    else connMode.value = 'encrypted'
+    isOffline.value = false
   } catch (e) {
     console.error('任务管理器初始化失败:', e)
+    // 🔌 握手失败 = 主机离线：置空客户端让 loadAllData 直接走本地缓存渲染，
+    // 不再让 6 个请求各自挂满 30s 超时把界面钉死在「加载中」
+    client.value = null
+    connMode.value = 'unknown'
+    isOffline.value = true
   }
 }
 
 // 加载所有数据
 async function loadAllData() {
-  if (!client.value) return
+  // 🔌 主机离线：不发任何请求，立即以本地 localStorage 恢复的任务列表渲染
+  // （restoreSnapshot 已填充 onetimeTasks/cronTasks）；日志与运行状态为远端独有
+  // 数据，明确提示离线，而不是静默空白 + 误导性的「定时器已停止」
+  if (!client.value) {
+    isOffline.value = true
+    loadError.value = null
+    loading.value = false
+    return
+  }
   loading.value = true
+  loadError.value = null
   try {
     const [ot, ct, status, summary, otLogs, ctLogs] = await Promise.all([
       client.value.getOneTimeTasks(),
@@ -165,15 +222,63 @@ async function loadAllData() {
     const remoteCron = ct.tasks || {}
     const isRemoteEmpty = remoteOnetime.length === 0 && Object.keys(remoteCron).length === 0
 
-    if (!isRemoteEmpty) {
-      onetimeTasks.value = remoteOnetime
-      cronTasks.value = remoteCron 
+    // 🔁 待同步回灌：离线期间收下的任务增删改，在握手成功后推送至主机并消除标记。
+    //    本地待同步改动优先于远端——即使远端已有任务清单，也不能让它把本地
+    //    尚未上送的新增/删除冲掉；推送失败则保留标记，下次打开/刷新再试。
+    if (props.node.tasksPendingSync) {
+      try {
+        const [resOt, resCt] = await Promise.all([
+          client.value.setOneTimeTasks(onetimeTasks.value),
+          client.value.setCronTasks(cronTasks.value)
+        ])
+        onetimeTasks.value = resOt.tasks || onetimeTasks.value
+        cronTasks.value = resCt.tasks || cronTasks.value
+        updateNode(props.node.id, {
+          onetimeTasks: onetimeTasks.value,
+          cronTasks: cronTasks.value,
+          tasksPendingSync: false
+        })
+        showToast('离线期间的任务修改已同步至主机', 'success')
+      } catch (pushErr: any) {
+        console.error('待同步任务推送失败:', pushErr)
+        showToast(`离线期间的任务修改推送失败，已保留待同步标记: ${pushErr?.message || pushErr}`, 'error')
+      }
+    } else if (!isRemoteEmpty) {
+      // 🚪 防复活：与停用仓库命中（启动=脚本原文全等；定时=expr+脚本全等）的远端条目
+      //    不写回启用表，并把剔除后的启用清单整表推回节点（本页刷新 = 面板为准对账），
+      //    否则节点会一直执行一个面板已标停用的任务（节点侧手工贴回/旧版本面板整表写回）。
+      const vaultOtSet = new Set(props.node.disabledOnetimeTasks || [])
+      const vaultCt = props.node.disabledCronTasks || {}
+      const suppressedOt = remoteOnetime.filter(cmd => vaultOtSet.has(cmd))
+      const suppressedCtKeys = Object.keys(remoteCron).filter(e => vaultCt[e] !== undefined && vaultCt[e] === remoteCron[e])
+      if (suppressedOt.length > 0 || suppressedCtKeys.length > 0) {
+        const cleanOt = remoteOnetime.filter(cmd => !vaultOtSet.has(cmd))
+        const cleanCt: Record<string, string> = {}
+        for (const [e, script] of Object.entries(remoteCron)) {
+          if (!suppressedCtKeys.includes(e)) cleanCt[e] = script
+        }
+        try {
+          await Promise.all([client.value.setOneTimeTasks(cleanOt), client.value.setCronTasks(cleanCt)])
+          showToast(`已剔除 ${suppressedOt.length + suppressedCtKeys.length} 个「已停用任务」在节点上的重现（保持停用）`, 'info')
+        } catch (pushErr: any) {
+          showToast(`停用任务剔除推送失败: ${pushErr?.message || pushErr}`, 'error')
+        }
+        onetimeTasks.value = cleanOt
+        cronTasks.value = cleanCt
+        updateNode(props.node.id, {
+          onetimeTasks: cleanOt,
+          cronTasks: cleanCt
+        })
+      } else {
+        onetimeTasks.value = remoteOnetime
+        cronTasks.value = remoteCron
 
-      updateNode(props.node.id, {
-        onetimeTasks: onetimeTasks.value,
-        cronTasks: cronTasks.value
-      })
-      console.log('已同步远端任务数据到本地')
+        updateNode(props.node.id, {
+          onetimeTasks: onetimeTasks.value,
+          cronTasks: cronTasks.value
+        })
+        console.log('已同步远端任务数据到本地')
+      }
     } else {
       console.log('远端任务为空，保留本地已有记录')
     }
@@ -182,6 +287,7 @@ async function loadAllData() {
     logSummary.value = summary
     onetimeLogs.value = (otLogs.logs as OnetimeTaskLog[]) || []
     cronLogs.value = (ctLogs.logs as CronTaskLog[]) || []
+    isOffline.value = false
 
     // 💡 重新拉取数据时，重置展开状态，防止索引错位
     expandedOnetimeLogs.value = {}
@@ -190,97 +296,208 @@ async function loadAllData() {
     saveSnapshot()  
   } catch (err: any) {
     console.error('加载任务数据失败:', err)
+    // 🔌 拉取失败（连接中断/超时等）：任务列表仍保留 restoreSnapshot 恢复的本地数据，
+    // 给出可见的错误提示而不是只写 console
+    isOffline.value = true
+    loadError.value = `加载任务数据失败: ${err?.message || err}（任务列表为本地缓存）`
   } finally {
     loading.value = false
   }
 }
 
-// -------------------- 一次性任务操作 --------------------
-function startEditOnetime() {
-  onetimeText.value = onetimeTasks.value.join('\n')
-  editingOnetime.value = true
+// -------------------- 启动任务操作（按「条」增删改，支持多行脚本） --------------------
+/**
+ * 统一写盘：与全局任务中心同一套语义。
+ *  - 主机在线：推送成功 → 回写镜像并清待同步标记
+ *  - 主机离线/推送失败：本地收下 + 标记待同步，上线后由 loadAllData 自动推送
+ * 注意返回值：离线时也返回 true（改动已被收下），仅用于让调用方决定提示文案。
+ */
+async function applyOnetimeTasks(tasks: string[], successMsg: string) {
+  onetimeTasks.value = tasks
+  if (client.value) {
+    try {
+      const res = await client.value.setOneTimeTasks(tasks)
+      onetimeTasks.value = res.tasks || tasks
+      updateNode(props.node.id, { onetimeTasks: onetimeTasks.value, tasksPendingSync: false })
+      showToast(successMsg, 'success')
+      await loadAllData()
+      return
+    } catch (err: any) {
+      console.warn('启动任务推送主机失败，已收下并标记待同步:', err)
+    }
+  }
+  updateNode(props.node.id, { onetimeTasks: tasks, tasksPendingSync: true })
+  showToast('主机离线，修改已保存到本地并标记待同步，上线后自动推送', 'info')
 }
 
-async function saveOnetime() {
-  const tasks = onetimeText.value.split('\n').map(s => s.trim()).filter(s => s)
-  try {
-    const res = await client.value!.setOneTimeTasks(tasks)
-    onetimeTasks.value = res.tasks || []
-    editingOnetime.value = false
-    
-    updateNode(props.node.id, { onetimeTasks: onetimeTasks.value })
-    await loadAllData() 
-  } catch (err: any) {
-    showToast(`保存失败: ${err.message}`, 'error')
+function startAddOnetime() {
+  editingOnetime.value = null
+  newOnetimeCmd.value = ''
+  addingOnetime.value = true
+}
+
+function cancelAddOnetime() {
+  addingOnetime.value = false
+  newOnetimeCmd.value = ''
+}
+
+async function saveAddOnetime() {
+  const cmd = newOnetimeCmd.value.trim()
+  if (!cmd) {
+    showToast('任务内容不能为空', 'error')
+    return
   }
+  addingOnetime.value = false
+  newOnetimeCmd.value = ''
+  await applyOnetimeTasks(addOnetimeTask(onetimeTasks.value, cmd), '启动任务已添加')
+}
+
+function startEditOnetime(idx: number) {
+  addingOnetime.value = false
+  editingOnetime.value = idx
+  onetimeDraft.value = onetimeTasks.value[idx] ?? ''
+}
+
+function cancelEditOnetime() {
+  editingOnetime.value = null
+  onetimeDraft.value = ''
+}
+
+async function saveEditOnetime(idx: number) {
+  const cmd = onetimeDraft.value.trim()
+  if (!cmd) {
+    showToast('任务内容不能为空（如需删除请用删除按钮）', 'error')
+    return
+  }
+  editingOnetime.value = null
+  onetimeDraft.value = ''
+  await applyOnetimeTasks(updateOnetimeTask(onetimeTasks.value, idx, cmd), '启动任务已保存')
+}
+
+async function removeOnetime(idx: number) {
+  const cmd = onetimeTasks.value[idx] ?? ''
+  if (!(await confirmDialog({
+    title: '删除启动任务',
+    message: `确定删除这条启动任务吗？\n${cmd.slice(0, 120)}`,
+    danger: true
+  }))) return
+  if (editingOnetime.value === idx) cancelEditOnetime()
+  await applyOnetimeTasks(removeOnetimeTask(onetimeTasks.value, idx), '启动任务已删除')
 }
 
 async function triggerOnetime() {
+  if (!client.value) {
+    showToast('主机离线，无法立即执行任务；可保存后待上线再执行', 'error')
+    return
+  }
   if (!(await confirmDialog({ title: '执行启动任务', message: '确定立即执行所有启动任务吗？' }))) return
   try {
-    await client.value!.triggerOneTimeTasks()
+    await client.value.triggerOneTimeTasks()
     await loadAllData()
   } catch (err: any) {
     showToast(`执行失败: ${err.message}`, 'error')
   }
 }
 
-// -------------------- 定时任务操作 --------------------
-function startEditCron() {
-  const lines = Object.entries(cronTasks.value).map(([expr, cmd]) => `${expr} ${cmd}`)
-  cronText.value = lines.join('\n')
-  editingCron.value = true
-}
-
+// -------------------- 定时任务操作（一条 = 表达式 + 一段可多行脚本） --------------------
 function validateCronExpr(expr: string): boolean {
   const parts = expr.trim().split(/\s+/)
   if (parts.length !== 5) return false
-  
+
   const allowed = /^[0-9*,/-]+$/
   return parts.every(part => allowed.test(part))
 }
 
-function addCronTask() {
+/** 统一写盘：语义同 applyOnetimeTasks */
+async function applyCronTasks(record: Record<string, string>, successMsg: string) {
+  cronTasks.value = record
+  if (client.value) {
+    try {
+      const res = await client.value.setCronTasks(record)
+      cronTasks.value = res.tasks || record
+      updateNode(props.node.id, { cronTasks: cronTasks.value, tasksPendingSync: false })
+      showToast(successMsg, 'success')
+      await loadAllData()
+      return
+    } catch (err: any) {
+      console.warn('定时任务推送主机失败，已收下并标记待同步:', err)
+    }
+  }
+  updateNode(props.node.id, { cronTasks: record, tasksPendingSync: true })
+  showToast('主机离线，修改已保存到本地并标记待同步，上线后自动推送', 'info')
+}
+
+async function addCronTask() {
   const expr = cronInputExpr.value.trim()
   const cmd = cronInputCmd.value.trim()
-  
+
   if (!expr || !cmd) {
     showToast('请填写 Cron 表达式和命令', 'info')
     return
   }
-  
   if (!validateCronExpr(expr)) {
     showToast('Cron 表达式格式无效，请使用标准5位格式：分 时 日 月 周', 'info')
     return
   }
-  
-  cronTasks.value = { ...cronTasks.value, [expr]: cmd }
+  if (cronTasks.value[expr] !== undefined || props.node.disabledCronTasks?.[expr] !== undefined) {
+    showToast(`表达式 ${expr} 已被定时任务占用（含停用仓库，可从全局任务中心重新启用）`, 'error')
+    return
+  }
   cronInputExpr.value = ''
   cronInputCmd.value = ''
+  await applyCronTasks(upsertCronTask(cronTasks.value, expr, cmd, props.node.disabledCronTasks), '定时任务已添加')
 }
 
-function removeCronTask(expr: string) {
-  const newTasks = { ...cronTasks.value }
-  delete newTasks[expr]
-  cronTasks.value = newTasks
+function startEditCronTask(expr: string) {
+  editingCronExpr.value = expr
+  cronDraftExpr.value = expr
+  cronDraftCmd.value = cronTasks.value[expr] ?? ''
 }
 
-async function saveCron() {
-  try {
-    const res = await client.value!.setCronTasks(cronTasks.value)
-    cronTasks.value = res.tasks || {}
-    editingCron.value = false
-    
-    updateNode(props.node.id, { cronTasks: cronTasks.value })
-    await loadAllData()
-    console.log('定时任务已保存并同步状态')
-  } catch (err: any) {
-    showToast(`保存失败: ${err.message}`, 'error')
+function cancelEditCronTask() {
+  editingCronExpr.value = null
+  cronDraftExpr.value = ''
+  cronDraftCmd.value = ''
+}
+
+async function saveEditCronTask() {
+  const original = editingCronExpr.value
+  if (original === null) return
+  const expr = cronDraftExpr.value.trim()
+  const cmd = cronDraftCmd.value.trim()
+  if (!validateCronExpr(expr)) {
+    showToast('Cron 表达式格式无效，请使用标准5位格式：分 时 日 月 周', 'error')
+    return
   }
+  if (!cmd) {
+    showToast('任务内容不能为空（如需删除请用删除按钮）', 'error')
+    return
+  }
+  if (expr !== original && (cronTasks.value[expr] !== undefined || props.node.disabledCronTasks?.[expr] !== undefined)) {
+    showToast(`表达式 ${expr} 已被定时任务占用（含停用仓库）`, 'error')
+    return
+  }
+  const cleaned = removeCronEntry(cronTasks.value, original)
+  cancelEditCronTask()
+  await applyCronTasks(upsertCronTask(cleaned, expr, cmd, props.node.disabledCronTasks), '定时任务已保存')
+}
+
+async function removeCronTask(expr: string) {
+  if (!(await confirmDialog({
+    title: '删除定时任务',
+    message: `确定删除定时任务 ${expr} 吗？`,
+    danger: true
+  }))) return
+  if (editingCronExpr.value === expr) cancelEditCronTask()
+  await applyCronTasks(removeCronEntry(cronTasks.value, expr), '定时任务已删除')
 }
 
 // -------------------- 日志操作 --------------------
 async function clearLogs(type: 'onetime' | 'cron') {
+  if (!client.value) {
+    showToast('主机离线，无法清空主机侧日志', 'error')
+    return
+  }
   if (!(await confirmDialog({ title: '清空日志', message: `确定清空${type === 'onetime' ? '启动任务' : '定时任务'}日志吗？`, danger: true }))) return
   try {
     if (type === 'onetime') {
@@ -317,12 +534,6 @@ function close() {
   emit('close')
 }
 
-function editCronTask(expr: string, cmd: string) {
-  cronInputExpr.value = expr
-  cronInputCmd.value = cmd
-  removeCronTask(expr)
-}
-
 // -------------------- 监听弹窗打开 --------------------
 watch(() => props.visible, async (val) => {
   if (val) {
@@ -332,8 +543,10 @@ watch(() => props.visible, async (val) => {
   }
 }, { immediate: true })
 
-function refresh() {
-  loadAllData()
+async function refresh() {
+  // 🔌 离线状态下刷新 = 重试连接：重新握手成功后再拉远端数据
+  if (!client.value) await initClient()
+  await loadAllData()
 }
 </script>
 
@@ -348,8 +561,11 @@ function refresh() {
               <span>{{ node.name }} - 任务管理</span>
             </div>
             <div class="tm-status" data-ai-id="ai-taskmanager-status">
-              <span v-if="taskStatus?.cron?.active" class="badge active">⚡ 定时器运行中</span>
-              <span v-else class="badge inactive">⏸️ 定时器已停止</span>
+              <span v-if="hasPendingTasks" class="badge pending" title="离线期间的任务修改已保存在本地，主机上线后自动推送">⏳ 待同步修改</span>
+              <span v-if="isOffline" class="badge inactive">📴 离线 · 本地缓存</span>
+              <span v-else-if="taskStatus?.cron?.active" class="badge active">⚡ 定时器运行中</span>
+              <span v-else-if="taskStatus" class="badge inactive">⏸️ 定时器已停止</span>
+              <span v-else class="badge inactive">❔ 运行状态未知</span>
             </div>
             <button class="close-btn" data-ai-id="ai-taskmanager-close" @click="close">✕</button>
           </div>
@@ -376,24 +592,72 @@ function refresh() {
           <div class="tm-content">
             <div v-if="loading" class="loading">加载中...</div>
 
-            <div v-else-if="activeTab === 'onetime'" class="tab-pane">
+            <template v-else>
+              <!-- 🔌 离线/加载失败提示：任务列表已按本地缓存渲染，日志与运行状态需主机在线 -->
+              <div v-if="isOffline" class="offline-banner">
+                <span>📴 主机离线，当前显示本地缓存的任务列表；执行日志与运行状态将在主机上线后获取</span>
+                <button class="btn small" @click="refresh">🔌 重试连接</button>
+              </div>
+              <div v-else-if="loadError" class="offline-banner">
+                <span>⚠️ {{ loadError }}</span>
+                <button class="btn small" @click="refresh">🔄 重试</button>
+              </div>
+
+              <div v-if="activeTab === 'onetime'" class="tab-pane">
               <div class="section">
                 <div class="section-header">
-                  <h3>任务列表</h3>
+                  <h3>任务列表 ({{ onetimeTasks.length }} 条)</h3>
                   <div class="actions">
-                    <button v-if="!editingOnetime" class="btn small" @click="startEditOnetime">✏️ 编辑</button>
-                    <button v-else class="btn small primary" @click="saveOnetime">💾 保存</button>
-                    <button v-if="editingOnetime" class="btn small" @click="editingOnetime = false">取消</button>
-                    <button class="btn small" @click="triggerOnetime">▶️ 立即执行</button>
+                    <button class="btn small primary" @click="startAddOnetime">➕ 新增</button>
+                    <button class="btn small" data-ai-id="ai-taskmanager-run" @click="triggerOnetime">▶️ 立即执行</button>
                   </div>
                 </div>
-                <div v-if="!editingOnetime" class="task-list">
+
+                <!-- 新增：一条任务 = 一段完整（可多行）脚本，整段作为一个命令提交执行 -->
+                <div v-if="addingOnetime" class="task-add-card">
+                  <div class="task-add-title">➕ 新增启动任务</div>
+                  <AutoGrowTextarea
+                    data-ai-id="ai-taskmanager-onetime-add"
+                    v-model="newOnetimeCmd"
+                    :rows="6"
+                    :max-height="420"
+                    textarea-class="task-editor"
+                    placeholder="命令 / 脚本（支持多行，整段作为一个命令提交执行）"
+                  />
+                  <div class="task-card-actions">
+                    <button class="btn small primary" data-ai-id="ai-taskmanager-onetime-add-btn" @click="saveAddOnetime">💾 添加</button>
+                    <button class="btn small" @click="cancelAddOnetime">取消</button>
+                  </div>
+                </div>
+
+                <div class="task-list">
                   <div v-if="onetimeTasks.length === 0" class="empty">暂无启动任务</div>
                   <div v-for="(cmd, idx) in onetimeTasks" :key="idx" class="task-item">
-                    <code>{{ cmd }}</code>
+                    <div class="task-item-main">
+                      <span class="task-index">#{{ idx + 1 }}</span>
+                      <TaskScriptPreview :text="cmd" />
+                      <div class="task-item-actions">
+                        <button class="btn-icon" title="编辑" @click="startEditOnetime(idx)">✏️</button>
+                        <button class="btn-icon" title="删除" @click="removeOnetime(idx)">🗑️</button>
+                      </div>
+                    </div>
+                    <!-- 行内编辑：与全局任务中心同一套语义，多行脚本原样保存，不按行拆分 -->
+                    <div v-if="editingOnetime === idx" class="task-edit-card">
+                      <AutoGrowTextarea
+                        data-ai-id="ai-taskmanager-onetime-edit"
+                        v-model="onetimeDraft"
+                        :rows="6"
+                        :max-height="420"
+                        textarea-class="task-editor"
+                        placeholder="命令 / 脚本（支持多行，整段作为一个命令提交执行）"
+                      />
+                      <div class="task-card-actions">
+                        <button class="btn small primary" data-ai-id="ai-taskmanager-onetime-save" @click="saveEditOnetime(idx)">💾 保存</button>
+                        <button class="btn small" @click="cancelEditOnetime">取消</button>
+                      </div>
+                    </div>
                   </div>
                 </div>
-                <textarea v-else v-model="onetimeText" class="task-editor" placeholder="每行一个命令" rows="8"></textarea>
               </div>
 
               <div class="section">
@@ -422,35 +686,55 @@ function refresh() {
             <div v-else class="tab-pane">
               <div class="section">
                 <div class="section-header">
-                  <h3>Cron 任务列表</h3>
-                  <div class="actions">
-                    <button v-if="!editingCron" class="btn small" @click="startEditCron">✏️ 编辑</button>
-                    <button v-else class="btn small" @click="saveCron">💾 保存</button>
-                    <button v-if="editingCron" class="btn small" @click="editingCron = false">取消</button>
-                  </div>
+                  <h3>Cron 任务列表 ({{ Object.keys(cronTasks).length }} 条)</h3>
                 </div>
-                <div v-if="!editingCron" class="cron-list">
+                <div class="cron-list">
                   <div v-if="Object.keys(cronTasks).length === 0" class="empty">暂无定时任务</div>
                   <div v-for="(cmd, expr) in cronTasks" :key="expr" class="cron-item">
-                    <span class="cron-expr">{{ expr }}</span>
-                    <code class="cron-cmd">{{ cmd }}</code>
-                  </div>
-                </div>
-                <div v-else class="cron-editor">
-                  <div class="cron-add">
-                    <input v-model="cronInputExpr" placeholder="Cron 表达式 (如 */5 * * * *)" />
-                    <input v-model="cronInputCmd" placeholder="命令" />
-                    <button class="btn small add-btn" @click="addCronTask">➕ 添加</button>
-                  </div>
-                  <div class="cron-editor-list">
-                    <div v-for="(cmd, expr) in cronTasks" :key="expr" class="cron-editor-item">
-                      <span>{{ expr }}</span>
-                      <code>{{ cmd }}</code>
-                       <div class="item-actions">
-                        <button class="btn-icon" @click="editCronTask(expr, cmd)" title="编辑">✏️</button>
-                        <button class="btn-icon" @click="removeCronTask(expr)">✕</button>
+                    <div class="task-item-main">
+                      <span class="cron-expr">{{ expr }}</span>
+                      <TaskScriptPreview :text="cmd" />
+                      <div class="task-item-actions">
+                        <button class="btn-icon" title="编辑" @click="startEditCronTask(expr)">✏️</button>
+                        <button class="btn-icon danger" title="删除" @click="removeCronTask(expr)">🗑️</button>
                       </div>
                     </div>
+                    <!-- 行内编辑：表达式可改，脚本多行原样保存 -->
+                    <div v-if="editingCronExpr === expr" class="task-edit-card">
+                      <div class="cron-edit-row">
+                        <label class="editor-label">Cron 表达式:</label>
+                        <input v-model="cronDraftExpr" data-ai-id="ai-taskmanager-cron-edit-expr" class="cron-expr-edit" placeholder="分 时 日 月 周，如 */5 * * * *" />
+                      </div>
+                      <AutoGrowTextarea
+                        data-ai-id="ai-taskmanager-cron-edit"
+                        v-model="cronDraftCmd"
+                        :rows="6"
+                        :max-height="420"
+                        textarea-class="task-editor"
+                        placeholder="命令 / 脚本（支持多行）"
+                      />
+                      <div class="task-card-actions">
+                        <button class="btn small primary" data-ai-id="ai-taskmanager-cron-save" @click="saveEditCronTask">💾 保存</button>
+                        <button class="btn small" @click="cancelEditCronTask">取消</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 新增：表达式 + 一段可多行脚本 -->
+                <div class="cron-add">
+                  <div class="task-add-title">➕ 新增定时任务</div>
+                  <input v-model="cronInputExpr" data-ai-id="ai-taskmanager-cron-expr-input" placeholder="Cron 表达式 (如 */5 * * * *)" />
+                  <AutoGrowTextarea
+                    data-ai-id="ai-taskmanager-cron-add"
+                    v-model="cronInputCmd"
+                    :rows="2"
+                    :max-height="200"
+                    textarea-class="cron-cmd-input"
+                    placeholder="命令 / 脚本（支持多行）"
+                  />
+                  <div class="task-card-actions">
+                    <button class="btn small primary" data-ai-id="ai-taskmanager-cron-add-btn" @click="addCronTask">💾 添加</button>
                   </div>
                 </div>
               </div>
@@ -478,6 +762,7 @@ function refresh() {
                 </div>
               </div>
             </div>
+            </template>
           </div>
 
           <div class="tm-footer">
@@ -485,7 +770,7 @@ function refresh() {
               启动任务: {{ logSummary.onetime?.total_logged || 0 }}/{{ logSummary.onetime?.max_capacity || 100 }} 条日志
               | 定时任务: {{ logSummary.cron?.total_logged || 0 }}/{{ logSummary.cron?.max_capacity || 100 }} 条日志
             </span>
-            <span class="encryption-status" :class="{ encrypted: client?.Encryption }">
+            <span class="encryption-status" :class="{ encrypted: client?.Encryption && connMode === 'encrypted', plaintext: connMode === 'debug' || connMode === 'plain' }">
               {{ encryptionStatus }}
             </span>
           </div>
@@ -549,6 +834,11 @@ function refresh() {
 .badge.inactive {
   background: var(--surface-2);
   color: var(--muted);
+}
+/* 🔁 待同步修改徽章：离线期间收下的任务改动尚待推送主机 */
+.badge.pending {
+  background: var(--chip-syncing-bg);
+  color: var(--chip-syncing-text, var(--text));
 }
 .close-btn {
   margin-left: auto;
@@ -626,21 +916,78 @@ function refresh() {
   flex-direction: column;
   gap: 6px;
 }
+/* 一条任务 = 一段完整（可多行）脚本：行内是「序号 + 折叠预览 + 操作」 */
 .task-item {
   background: var(--btn-bg);
   padding: 8px 12px;
   border-radius: 8px;
   border: 1px solid var(--border);
+  /* 📱 长命令不撑破容器 */
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+.task-item-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.task-index {
+  flex-shrink: 0;
+  font-size: 0.74rem;
+  color: var(--muted);
+  font-family: monospace;
+  padding-top: 2px;
+  min-width: 22px;
+}
+.task-item-actions {
+  display: flex;
+  gap: 2px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+.task-item-actions .btn-icon {
+  margin-left: 0;
+}
+/* 新增卡片 / 行内编辑卡片 */
+.task-add-card,
+.task-edit-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+}
+.task-edit-card {
+  margin: 8px 0 0;
+  background: var(--btn-bg);
+}
+.task-add-title {
+  font-weight: 600;
+  font-size: 0.84rem;
+}
+.task-card-actions {
+  display: flex;
+  gap: 8px;
 }
 .task-editor {
   width: 100%;
   padding: 12px;
   font-family: monospace;
+  font-size: 0.85rem;
+  line-height: 1.5;
   border: 1px solid var(--border-strong);
   border-radius: 8px;
   resize: vertical;
   background: var(--btn-bg);
   color: var(--text);
+  box-sizing: border-box;
+  outline: none;
+}
+.task-editor:focus {
+  border-color: var(--primary);
 }
 .cron-list {
   display: flex;
@@ -648,52 +995,82 @@ function refresh() {
   gap: 6px;
 }
 .cron-item {
-  display: flex;
-  align-items: center;
-  gap: 16px;
   background: var(--btn-bg);
   padding: 8px 12px;
   border-radius: 8px;
   border: 1px solid var(--border);
+  overflow-wrap: anywhere;
 }
 .cron-expr {
   font-family: monospace;
   font-weight: 600;
-  min-width: 120px;
+  flex-shrink: 0;
+  min-width: 96px;
+  padding-top: 2px;
+  /* 📱 长 cron 表达式可收缩换行，不撑破容器 */
+  overflow-wrap: anywhere;
 }
-.cron-cmd {
-  font-family: monospace;
-  color: var(--text);
-}
-.cron-editor {
+.cron-edit-row {
   display: flex;
-  flex-direction: column;
-  gap: 16px;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
+.cron-expr-edit {
+  flex: 1 1 180px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: monospace;
+  font-size: 0.85rem;
+  outline: none;
+  box-sizing: border-box;
+}
+.cron-expr-edit:focus {
+  border-color: var(--primary);
+}
+/* 新增区：表达式一行、脚本框独立一块（多行脚本不再挤在单行 input 里） */
 .cron-add {
   display: flex;
+  flex-direction: column;
   gap: 8px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
 }
 .cron-add input {
-  flex: 1;
   padding: 8px 12px;
   border: 1px solid var(--border-strong);
   border-radius: 8px;
   background: var(--btn-bg);
   color: var(--text);
+  font-family: monospace;
+  font-size: 0.85rem;
+  outline: none;
+  box-sizing: border-box;
 }
-.cron-editor-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+.cron-add input:focus {
+  border-color: var(--primary);
 }
-.cron-editor-item {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  background: var(--btn-bg);
-  padding: 6px 12px;
+.cron-add .cron-cmd-input {
+  padding: 8px 12px;
+  border: 1px solid var(--border-strong);
   border-radius: 8px;
+  background: var(--btn-bg);
+  color: var(--text);
+  font-family: monospace;
+  font-size: 0.85rem;
+  line-height: 1.5;
+  resize: vertical;
+  box-sizing: border-box;
+  outline: none;
+}
+.cron-add .cron-cmd-input:focus {
+  border-color: var(--primary);
 }
 .btn-icon {
   margin-left: auto;
@@ -728,6 +1105,9 @@ function refresh() {
 .log-cmd {
   font-family: monospace;
   margin-bottom: 6px;
+  /* 📱 长命令不撑破容器 */
+  overflow-wrap: anywhere;
+  word-break: break-all;
 }
 .log-output {
   background: var(--surface-3);
@@ -768,30 +1148,40 @@ function refresh() {
   color: var(--muted);
   display: flex;
   justify-content: space-between;
+  /* 📱 长文本不撑破底栏 */
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+/* 📱 窄屏：任务行操作按钮不与序号/预览抢宽度 */
+@media (max-width: 480px) {
+  .task-item-main {
+    flex-wrap: wrap;
+  }
+  .task-item-actions {
+    margin-left: auto;
+  }
 }
 .loading {
   text-align: center;
   padding: 40px;
 }
+/* 🔌 离线/加载失败横幅：任务列表为本地缓存时的明确提示 */
+.offline-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 16px 8px;
+  padding: 10px 14px;
+  background: rgba(234, 179, 8, 0.12);
+  border: 1px solid rgba(234, 179, 8, 0.35);
+  border-radius: 10px;
+  font-size: 13px;
+  color: var(--text);
+}
 .modal-enter-active, .modal-leave-active { transition: opacity 0.2s; }
 .modal-enter-from, .modal-leave-to { opacity: 0; }
 
-.add-btn {
-  background: var(--chip-syncing-bg);
-  border: 1px solid var(--border-strong);
-  color: var(--text);
-  font-weight: 500;
-}
-.add-btn:hover {
-  background: rgba(59, 130, 246, 0.18);
-  border-color: rgba(59, 130, 246, 0.4);
-}
-
-.item-actions {
-  display: flex;
-  gap: 4px;
-  margin-left: auto;
-}
 .btn-icon {
   background: none;
   border: none;
@@ -812,5 +1202,9 @@ function refresh() {
 }
 .encryption-status.encrypted {
   color: var(--success);
+}
+.encryption-status.plaintext {
+  color: #d29922;
+  font-weight: bold;
 }
 </style>

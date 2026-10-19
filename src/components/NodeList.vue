@@ -2,11 +2,16 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue';
 import { useNodes, useFlagStatuses } from '../composables/useNodes';
+import { isMobile } from '../composables/useViewport';
 import NodeCard from './NodeCard.vue';
 import NodeTable from './NodeTable.vue';
 import DialogModal from './DialogModal.vue';
 
 const { nodes, filteredSortedNodes, viewMode, syncNodeBaseInfo, deleteNode, loading, searchQuery } = useNodes();
+
+// 📱 移动端只保留卡片视图（表格在窄屏被裁切无法使用）：
+// 渲染时强制回落卡片，但不写回 localStorage，桌面端的 agent_view_mode 偏好不受影响
+const effectiveViewMode = computed(() => (isMobile.value ? 'card' : viewMode.value));
 
 // 🚩 国旗状态在列表层统一探测一次，Card/Table 两种视图以 prop 只读消费
 const { flagStatuses } = useFlagStatuses(filteredSortedNodes);
@@ -47,7 +52,7 @@ const handleConfirmDelete = () => {
     </DialogModal>
 
     <template v-if="filteredSortedNodes.length > 0">
-      <TransitionGroup v-if="viewMode === 'card'" name="list" tag="div" class="list-container">
+      <TransitionGroup v-if="effectiveViewMode === 'card'" name="list" tag="div" class="list-container">
         <NodeCard
           v-for="node in filteredSortedNodes"
           :key="node.id"
@@ -67,7 +72,7 @@ const handleConfirmDelete = () => {
       </TransitionGroup>
 
       <NodeTable
-        v-else-if="viewMode === 'table'"
+        v-else-if="effectiveViewMode === 'table'"
         :nodes="filteredSortedNodes"
         :flag-statuses="flagStatuses"
         @refresh="handleRefresh"

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 //动态导入依赖
 import { reactive, defineAsyncComponent } from 'vue';
-import { ref , watch, onMounted, onUnmounted, provide } from 'vue';
+import { ref , computed, watch, onMounted, onUnmounted, provide } from 'vue';
 import { useNodes } from './composables/useNodes';
 // 1. 引入守护进程
 import { taskDaemon } from './lib/task-daemon';
@@ -21,15 +21,19 @@ import UpdateModal from './components/UpdateModal.vue'; // 💡 引入新组件
 import { loadWebDavConfig } from './lib/webdav'; // ☁️ WebDAV 登录态读取
 import { webdavLinkStatus, webdavLinkMessage, reportWebDavLink } from './lib/webdav-status'; // ☁️ 云端链路健康状态
 import { buildFullBackupBundle, applyFullBackupBundle, runConfigSync } from './lib/configsync'; // ☁️ 配置云同步引擎
+import { scheduleConfigSync } from './lib/config-sync-scheduler'; // ☁️ 变更即触发：配置写入点数秒内上云
 import { injectCustomStyle, injectCustomScript } from './lib/runtime-inject'; // 🎨 自定义样式/脚本注入器
-import { isVersionAtLeast } from './lib/version'; // 🏷️ 版本号比较（统一走 lib/version）
+import { THEME_KEY, resolveThemeDark, isNightTime, isThemeMode } from './lib/theme'; // 🌓 主题档位（浅/深/自动）
+import type { ThemeMode } from './lib/theme';
 import DialogModal from './components/DialogModal.vue';
 import { useConfirm, resolveConfirm } from './composables/useConfirm';
 const { confirmState, confirmDialog } = useConfirm();
 import { version as panelVersion } from '../package.json'; // 🏷️ 面板版本号（与 package.json 保持同步）
 
 // 🤖 AI 助手（悬浮智能体：眼=registry/snapshot，手=executor，脑=llm）
-import AiAssistant from './components/AiAssistant.vue';
+// 💡 defineAsyncComponent：整条 lib/ai 依赖链（executor/llm/registry/snapshot）随包拆分，
+//    不再打进首屏主 chunk（与下方其余弹窗组件同款治理）
+const AiAssistant = defineAsyncComponent(() => import('./components/AiAssistant.vue'));
 import { registerAiBridge } from './lib/ai/bridge';
 
 // 💡 ✨【接入全新全局组合式通知中心】
@@ -103,6 +107,7 @@ const ArgoTunnel = defineAsyncComponent(() => import('./components/ArgoTunnel.vu
 const AgentDownload = defineAsyncComponent(() => import('./components/AgentDownload.vue'));
 const Terminal2 = defineAsyncComponent(() => import('./components/Terminal2.vue'));
 const WebDavLogin = defineAsyncComponent(() => import('./components/WebDavLogin.vue')); // ☁️ 云同步登录弹窗
+const GlobalTaskCenter = defineAsyncComponent(() => import('./components/GlobalTaskCenter.vue')); // 🗂️ 全局任务中心（节点任务聚合管理，不绑定单节点）
 
 const terminalWsUrl = ref('');
 
@@ -118,6 +123,13 @@ const {
 const showForm = ref(false);
 const showGlobalSettings = ref(false);
 const showAgentDownload = ref(false);
+// 🗂️ 全局任务中心：面板级聚合视图，不绑定单节点，走简单 ref 开关（不进 panels 注册表）
+const showGlobalTaskCenter = ref(false);
+// 从任务中心跳转到单节点任务管理：先关聚合弹窗再开节点弹窗，避免两层 --z-modal-base 弹窗叠加
+const openNodeTasksFromCenter = (nodeId: string) => {
+  showGlobalTaskCenter.value = false;
+  openTaskManager(nodeId);
+};
 
 // ☁️ WebDAV 云同步登录入口状态
 const showWebDavLogin = ref(false);
@@ -137,22 +149,33 @@ const handleInitialCloudSync = async () => {
   await runConfigSync({ notify: (message, type) => showToast(message, type ?? 'info') });
 };
 
-// 🌓 主题模式：默认跟随系统，可手动切换并持久化
-const THEME_KEY = 'kisama_theme';
+// 🌓 主题档位：浅色 / 深色 / 自动（白天浅色，18:00–06:00 深色），data-theme 属性仍是唯一事实源
+const themeMode = ref<ThemeMode>('light');
 const isDarkTheme = ref(false);
 const applyTheme = (dark: boolean) => {
   isDarkTheme.value = dark;
   document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
-  localStorage.setItem(THEME_KEY, dark ? 'dark' : 'light');
 };
-const toggleTheme = () => applyTheme(!isDarkTheme.value);
+const setThemeMode = (mode: ThemeMode) => {
+  themeMode.value = mode;
+  localStorage.setItem(THEME_KEY, mode);
+  applyTheme(resolveThemeDark(mode));
+};
+const cycleTheme = () => {
+  const order: ThemeMode[] = ['light', 'dark', 'auto'];
+  setThemeMode(order[(order.indexOf(themeMode.value) + 1) % order.length]);
+  // ☁️ 主题是用户配置意图（kisama_theme 进同步包）→ 数秒内漫游到其他设备；
+  // initTheme 每次启动都会写该键，故触发只挂在此处而非 setThemeMode
+  scheduleConfigSync('theme-changed');
+};
+const themeBtnTitle = computed(() => {
+  if (themeMode.value === 'auto') return `自动模式（白天浅色 / 18:00–06:00 深色，当前${isDarkTheme.value ? '深' : '浅'}色），点击切换到浅色`;
+  if (themeMode.value === 'dark') return '深色模式，点击切换到自动';
+  return '浅色模式，点击切换到深色';
+});
 const initTheme = () => {
   const saved = localStorage.getItem(THEME_KEY);
-  if (saved === 'dark' || saved === 'light') {
-    applyTheme(saved === 'dark');
-  } else {
-    applyTheme(window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false);
-  }
+  setThemeMode(isThemeMode(saved) ? saved : 'auto');
 };
 
 // 🎨 自定义样式/脚本注入器已平移至 src/lib/runtime-inject.ts，供设置保存、导入恢复、云同步应用三处共用
@@ -172,7 +195,9 @@ const handleSaveGlobalSettings = (payload: { config: any; customStyle: string; c
   if (typeof injectCustomScript === 'function') {
     injectCustomScript(payload.customScript);
   }
-  
+
+  // ☁️ 设置保存一次覆盖 proxy/statusPage/密钥/样式/脚本五个键 → 数秒内上云
+  scheduleConfigSync('global-settings');
   showToast('设置与美化代码已保存生效', 'success');
 };
 
@@ -224,9 +249,9 @@ updateNode(editNode.value.id, {
       eciesPrivateKey: sanitizeKeyInput(data.eciesPrivateKey ?? '', 'ecies'),
       ecdsaPrivateKey: sanitizeKeyInput(data.ecdsaPrivateKey ?? '', 'ecdsa'),
 
-      // 🎯 核心变更：若域名发生改变则刚性重置创建时间为当前时刻，使其视作新节点排序或管理；
-      //    同时作废 shz 动态解析地址（换域名后旧隧道地址必然失效，下轮同步重新解析）
-      ...(isDomainChanged ? { createdAt: Date.now(), resolvedUrl: undefined } : {})
+      // 🎯 域名变更仅作废 shz 动态解析地址（换域名后旧隧道地址必然失效，下轮同步重新解析）；
+      //    创建时间保持不变 —— 修改节点统一只写 updatedAt 修改时间（updateNode 内置），不再把创建时间当作修改时间用
+      ...(isDomainChanged ? { resolvedUrl: undefined } : {})
     });
     
     showToast('节点已更新', 'success');
@@ -356,11 +381,17 @@ registerAiBridge({
     return true;
   },
   openAgentDownload: () => { showAgentDownload.value = true; },
-  setTheme: (mode) => applyTheme(mode === 'dark'),
+  setTheme: (mode) => setThemeMode(mode),
 });
 //任务守护
+// 💡 主题自动档 60s 轮询的句柄：卸载时清理，防 HMR/容器化场景下定时器累积
+let themeAutoTimer: number | null = null;
 onMounted(() => {
   initTheme();
+  // 自动档时钟驱动：每分钟核对一次夜间时段，页面开着跨过 18:00/06:00 边界时自动换肤
+  themeAutoTimer = window.setInterval(() => {
+    if (themeMode.value === 'auto') applyTheme(isNightTime());
+  }, 60_000);
   taskDaemon.start();
   refreshWebDavLoginState();
   
@@ -376,6 +407,7 @@ onMounted(() => {
 onUnmounted(() => {
   // 可选：应用卸载时停止（单页面应用通常不需要，但写上更严谨）
   taskDaemon.stop();
+  if (themeAutoTimer) { clearInterval(themeAutoTimer); themeAutoTimer = null; }
 });
 // 生成随机 8 位字母数字字符串
 const generateRandomPath = () => Math.random().toString(36).substring(2, 10);
@@ -388,9 +420,8 @@ const getTerminalWsUrl = (node: AgentNode) => {
   const wsProtocol = effectiveDomain.startsWith('https') ? 'wss' : 'ws';
   const host = effectiveDomain.replace(/^https?:\/\//, '').replace(/\/+$/, '');
 
-  const version = node.baseinfo?.version || '0.0.0';
-  const useRandomPath = isVersionAtLeast(version, '0.0.9');
-  const path = useRandomPath ? generateRandomPath() : 'terminal';
+  // 随机 WS 路径（agent 0.0.9+ 路由；面板最低支持 0.4.8，固定路径的更老分支已移除）
+  const path = generateRandomPath();
 
   // 💡 中转选路统一走 agent-client 的共享调度器（allSites 门禁 / 自中转剔除语义一致）；
   //    PHP 反代节点（域名带 #）由 pickProxyTunnelFor 内部判据外，此处显式保持直连；
@@ -418,17 +449,16 @@ const getTerminalWsUrl = (node: AgentNode) => {
         isama
         <span class="version-chip" :title="`面板版本 ${panelVersion}`">{{ panelVersion }}</span>
       </h1>
+      <!-- 📊 在线主机统计已迁至筛选排序工具栏（NodeFilterSort），header 只保留操作按钮 -->
       <div class="header-actions">
         <div class="action-group">
-          <span class="status-badge">
+          <!-- 📊 在线主机统计：移回 header，钉在通知按钮前（移动端随按钮组换行紧凑展示） -->
+          <span class="status-badge header-online-badge" data-ai-id="ai-header-online-stat" title="在线节点数 / 总节点数">
             在线: {{ onlineCount }} / {{ nodes.length }}
           </span>
-        </div>
-
-        <div class="action-group">
           <NotificationCenter />
-          <button class="btn secondary" data-ai-id="ai-header-theme" :title="isDarkTheme ? '切换到浅色模式' : '切换到暗色模式'" @click="toggleTheme">
-            {{ isDarkTheme ? '☀️' : '🌙' }}
+          <button class="btn secondary" data-ai-id="ai-header-theme" :title="themeBtnTitle" @click="cycleTheme">
+            {{ themeMode === 'auto' ? '🌗' : themeMode === 'dark' ? '🌙' : '☀️' }}
           </button>
           <button
             class="btn secondary"
@@ -445,6 +475,7 @@ const getTerminalWsUrl = (node: AgentNode) => {
           >
             {{ !webDavLoggedIn ? '🔑 登录' : webdavLinkStatus === 'error' ? '⚠️ 已登录·失联' : '☁️ 已登录' }}
           </button>
+          <button class="btn secondary" data-ai-id="ai-header-taskcenter" @click="showGlobalTaskCenter = true">🗂️ 任务中心</button>
           <button class="btn secondary" data-ai-id="ai-header-settings" @click="showGlobalSettings = true">⚙️ 设置</button>
           <button class="btn secondary" data-ai-id="ai-header-download" @click="showAgentDownload = true">⬇️ 探针下载</button>
           <button class="btn secondary" data-ai-id="ai-header-export" @click="handleExport">📤 导出</button>
@@ -485,6 +516,7 @@ const getTerminalWsUrl = (node: AgentNode) => {
           <NodeForm
             :model-value="editNode || undefined"
             :is-edit="!!editNode"
+            :global-config="globalConfig"
             @submit="(data) => (editNode ? handleEditSubmit(data) : handleAddSubmit(data))"
             @cancel="showForm = false; editNode = null"
           />
@@ -541,6 +573,12 @@ const getTerminalWsUrl = (node: AgentNode) => {
     :node="panels.taskManager.node"
     :global-config="globalConfig"
     @close="closePanel('taskManager')"
+  />
+  <GlobalTaskCenter
+    v-model:visible="showGlobalTaskCenter"
+    :global-config="globalConfig"
+    @close="showGlobalTaskCenter = false"
+    @tasks="openNodeTasksFromCenter"
   />
   <AiPrompt
     v-if="panels.aiPrompt.node"
@@ -600,7 +638,8 @@ const getTerminalWsUrl = (node: AgentNode) => {
 
   /* ============ 弹层 z-index 阶梯（全站唯一登记处，弹窗/抽屉统一引用） ============ */
   --z-preview: 900;       /* 节点悬浮预览卡（低于一切弹层：任何弹窗/抽屉打开时都盖住它） */
-  --z-modal-base: 1000;   /* 普通页面级弹窗（终端/文件管理器/任务管理等重工作区） */
+  --z-modal-base: 1000;   /* 普通页面级弹窗（文件管理器/任务管理器/基础终端等重工作区） */
+  --z-terminal: 1200;     /* 全能终端工作区（Terminal2）：盖过文件管理器/任务管理器/AI 命令/Argo 隧道等同级工作区弹窗 */
   --z-fab: 1500;          /* 悬浮按钮/悬浮件（回收站/通知中心入口/终端最小化悬浮窗） */
   --z-drawer: 2100;       /* 右侧抽屉（回收站/通知中心） */
   --z-dialog: 2200;       /* 确认对话框（永远盖过抽屉与普通弹窗） */
@@ -703,6 +742,52 @@ body {
 }
 
 /* ========================================================
+   1.5 📱 移动端基底层（基准字号迁移 + 触控/安全区约定）
+   ======================================================== */
+:root {
+  /* 基准字号：全站 rem 的根（自模板 style.css 迁移，保持既有视觉不变） */
+  font-size: 18px;
+  letter-spacing: 0.18px;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+
+  /* 安全区变量（viewport-fit=cover，刘海/圆角屏内容不顶边） */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+}
+
+@media (max-width: 1024px) {
+  :root {
+    font-size: 16px;
+  }
+}
+
+/* 消除移动端点击高亮闪烁 */
+html {
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* 双击缩放误触禁用（保留 dblclick 与滚动）；防下拉刷新误触 */
+body {
+  touch-action: manipulation;
+  overscroll-behavior-y: none;
+}
+
+/* #app 布局基座（自模板 style.css 迁移） */
+#app {
+  max-width: 100%;
+  margin: 0 auto;
+  text-align: center;
+  min-height: 100svh;
+  display: flex;
+  flex-direction: column;
+}
+
+/* ========================================================
    2. 🧱 基础核心 Reset 与滚动条重塑
    ======================================================== */
 * { 
@@ -784,13 +869,15 @@ body {
   margin-left: 4px; /* 贴合显示，留一点空隙避免与标题末字母相碰 */
 }
 
-.header-actions {
+/* ⚠️ 限定 .header 后代：.header-actions 也是 DialogModal 等弹窗头部的类名，
+   无限定会泄漏 flex:1/justify-content 进弹窗，把弹窗标题按钮挤到标题旁 */
+.header .header-actions {
   display: flex;
   align-items: center;
-  gap: 24px; 
+  gap: 24px;
   flex-wrap: wrap;
   justify-content: flex-end;
-  flex: 1;   
+  flex: 1;
 }
 
 .action-group {
@@ -810,15 +897,20 @@ body {
   align-items: center;
   gap: 8px;
   border: 1px solid var(--chip-syncing-border);
+  white-space: nowrap;
 }
 
 @media (max-width: 768px) {
   .header {
-    flex-direction: column;
-    align-items: flex-start;
+    /* 📱 行式换行布局：按钮组整块换到标题下方 */
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
     padding: 16px;
+    gap: 12px;
   }
-  .header-actions {
+  .header .header-actions {
+    flex: 1 1 100%;
     justify-content: flex-start;
     gap: 12px;
   }
@@ -826,6 +918,25 @@ body {
     width: 100%;
     justify-content: flex-start;
     flex-wrap: wrap;
+  }
+  /* 📱 在线统计徽章随按钮组换行，紧凑化避免挤压操作按钮 */
+  .status-badge.header-online-badge {
+    padding: 4px 10px;
+    font-size: 0.78rem;
+  }
+}
+
+/* 📱 触屏设备（无 hover：手机/平板）：按钮触控目标加高 + 安全区留白 */
+@media (pointer: coarse) and (hover: none) {
+  .btn {
+    min-height: 40px;
+  }
+  /* 刘海/圆角屏：内容区避开安全区（配合 viewport-fit=cover） */
+  .app {
+    padding-top: calc(16px + var(--safe-top));
+    padding-bottom: calc(24px + var(--safe-bottom));
+    padding-left: calc(16px + var(--safe-left));
+    padding-right: calc(16px + var(--safe-right));
   }
 }
 
@@ -1018,6 +1129,24 @@ body {
   font-weight: 600;
   font-size: 0.9rem;
   color: var(--chip-syncing-text);
+}
+/* 📱 窄屏收纳（登录云同步横幅/设置横幅通用）：文本整行可换行，按钮组换到下一行右对齐，
+   防止长 URL + 恒不收缩的按钮组把按钮挤出视口 */
+@media (max-width: 560px) {
+  .quick-actions {
+    flex-wrap: wrap;
+    row-gap: 10px;
+  }
+  .quick-actions span {
+    flex: 1 1 100%;
+    min-width: 0;
+    word-break: break-all;
+    white-space: normal;
+    line-height: 1.5;
+  }
+  .quick-actions .quick-actions-btns {
+    margin-left: auto;
+  }
 }
 
 .toggle-link {

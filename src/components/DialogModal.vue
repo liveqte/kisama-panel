@@ -89,7 +89,8 @@ function confirm() {
   border: 1px solid var(--border);
   border-radius: 16px;
   padding: 20px;
-  min-width: 420px;
+  /* 手机上以 90vw 封顶：min-width 用 min() 保证永远不大于 max-width（否则 min 赢、弹窗溢出视口） */
+  min-width: min(420px, 90vw);
   max-width: 90vw;
   box-shadow: var(--shadow-lg);
   display: flex;
@@ -105,19 +106,23 @@ function confirm() {
 .dialog-content.large {
   max-width: 1600px;
   height: 85vh;
+  height: 85dvh;
   max-height: 85vh;
+  max-height: 85dvh;
 }
-/* 全屏形态：铺满视口（需后置覆盖 large 档的宽高限制） */
+/* 全屏形态：铺满视口（需后置覆盖 large 档的宽高限制；dvh 兼容软键盘/浏览器工具栏） */
 .dialog-content.fullscreen {
   width: 100vw;
   max-width: 100vw;
   height: 100vh;
+  height: 100dvh;
   max-height: 100vh;
+  max-height: 100dvh;
   border-radius: 0;
 }
 /* 右侧抽屉形态：全高贴边滑入，宽度自适应内容 */
 .dialog-content.drawer {
-  min-width: 360px;
+  min-width: min(360px, 92vw);
   max-width: min(480px, 92vw);
   height: 100%;
   max-height: 100%;
@@ -165,6 +170,13 @@ function confirm() {
 .close-btn:hover {
   background: var(--surface-3);
   color: var(--text);
+}
+/* 移动端触控目标放大到 40px（桌面保持紧凑 24px） */
+@media (max-width: 768px) {
+  .close-btn {
+    width: 40px;
+    height: 40px;
+  }
 }
 .dialog-body {
   flex: 1;

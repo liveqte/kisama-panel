@@ -6,7 +6,7 @@
   - 两段式智能体：第 1 轮出计划自动执行（trace 卡实时打勾 + 元素高亮），失败/需验收回传结果走第 2 轮修复
 -->
 <script setup lang="ts">
-import { ref, reactive, computed, watch, nextTick } from 'vue';
+import { ref, reactive, computed, watch, nextTick, onMounted, onUnmounted } from 'vue';
 import DialogModal from './DialogModal.vue';
 import { useAiSessions } from '../composables/useAiSessions';
 import { loadAiConfig, saveAiConfig, type AiConfig, type AiAction, type AiActionResult } from '../lib/ai/types';
@@ -17,10 +17,10 @@ import {
   setCustomAssetReadGate, clearCustomAssetReadGate,
 } from '../lib/ai/executor';
 import {
-  chat, probeToolsSupport, extractPlan,
+  chat, chatStream, probeToolsSupport, extractPlan,
   type AiChatMessage as LlmMessage, type AiToolCall,
 } from '../lib/ai/llm';
-import { AI_TOOLS, describeTool, MUTATION_TOOLS, CONTENT_READ_TOOLS, ASSET_PROBE_TOOL, toolTimeoutMs } from '../lib/ai/tools';
+import { AI_TOOLS, describeTool, MUTATION_TOOLS, CONTENT_READ_TOOLS, observCap, ASSET_PROBE_TOOL, toolTimeoutMs } from '../lib/ai/tools';
 import { recordLesson, retrieveLessons, extractTags, ensureSeedLessons, loadLessons } from '../lib/ai/lessons';
 import { useConfirm } from '../composables/useConfirm';
 import { useToast } from '../composables/useToast';
@@ -29,13 +29,14 @@ const { showToast } = useToast();
 const { confirmDialog } = useConfirm();
 const {
   sessions, activeId, activeSession,
-  newSession, deleteSession, appendMessage, updateMessage,
+  newSession, deleteSession, appendMessage, updateMessage, removeMessage,
 } = useAiSessions();
 
 const expanded = ref(false);
 const busy = ref(false);       // 模型请求中
 const executing = ref(false);  // 动作执行中
 const inputText = ref('');
+const streamingMsgId = ref(0); // 流式输出中的消息 id（思考中占位与之互斥）
 
 /** 删除当前选中会话（执行中禁用——trace 消息还在写，删了会错乱）；删空后自动补一个新会话 */
 const onDeleteSession = async () => {
@@ -55,14 +56,14 @@ let abortCtrl: AbortController | null = null;
 /** 多轮执行上限：FAIL 自纠 / 验收回传 / 正式收尾的总轮数（含第 1 轮规划） */
 const MAX_ROUNDS = 10;
 
-/** 回传观察的截断策略：内容型 API（getCustomScript/getCustomStyle）必须回传全文，
- *  其余动作观察截短防上下文膨胀。实测教训：脚本被截到 300 字符时模型永远看不到后半段，
- *  会反复重读同一内容直至轮次耗尽并谎报"未找到"。 */
+/** 回传观察的截断策略：API 动作与工具层同规则（observCap 按工具类别定档），
+ *  内容型 API（getCustomScript/getCustomStyle）必须回传全文——其余动作观察截短防上下文膨胀。
+ *  实测教训：脚本被截到 300 字符时模型永远看不到后半段，会反复重读同一内容
+ *  直至轮次耗尽并谎报"未找到"。 */
 function observedForReport(action: AiAction, observed: string): string {
-  const isContentApi = action.type === 'api' && (action.name === 'getCustomScript' || action.name === 'getCustomStyle');
-  const cap = isContentApi ? 12000 : 300;
+  const cap = action.type === 'api' ? observCap(action.name) : 300;
   return observed.length > cap
-    ? `${observed.slice(0, cap)}\n…[已截断，共 ${observed.length} 字符，剩余部分用 editCustomStyle/editCustomScript 的 search/searchStart 局部定位]…`
+    ? `${observed.slice(0, cap)}\n…[已截断，共 ${observed.length} 字符${action.type === 'api' && CONTENT_READ_TOOLS.has(action.name) ? '，剩余部分用 editCustomStyle/editCustomScript 的 search/searchStart 局部定位' : ''}]…`
     : observed;
 }
 
@@ -157,10 +158,12 @@ function startDrag(e: PointerEvent) {
   const onUp = () => {
     window.removeEventListener('pointermove', onMove);
     window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
     try { localStorage.setItem('kisama_ai_panel_pos', JSON.stringify(panelPos)); } catch { /* 忽略 */ }
   };
   window.addEventListener('pointermove', onMove);
   window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
 }
 
 /** 气泡点击：真正点击才展开，拖动后的 click 直接吞掉 */
@@ -169,14 +172,25 @@ function onFabClick() {
   expand();
 }
 
+// 📱 旋屏/窗口缩放后把面板锚点 clamp 回视口内（panelStyle 依赖的 innerWidth 非响应式，需主动收敛）
+const onViewportResize = () => {
+  panelPos.top = clamp(panelPos.top, 8, Math.max(window.innerHeight - 90, 8));
+  panelPos.right = clamp(panelPos.right, 8, Math.max(window.innerWidth - 140, 8));
+};
+onMounted(() => window.addEventListener('resize', onViewportResize));
+onUnmounted(() => window.removeEventListener('resize', onViewportResize));
+
 // ---- 滚动跟随 ----
+// 💡 以「末条消息对象引用」为信号（默认浅比较）：追加消息与 trace 步骤实时回写
+//    都会替换末条消息对象，足以触发跟随；deep:true 则会整棵遍历会话树
+//    （含每条 trace 的大段 observed 文本），AI 执行期每步回写都全量深比较
 watch(
-  () => activeSession.value,
-  async (s) => {
+  () => activeSession.value?.messages[activeSession.value.messages.length - 1],
+  async () => {
     await nextTick();
+    const s = activeSession.value;
     if (s && msgsEl.value) msgsEl.value.scrollTop = msgsEl.value.scrollHeight;
-  },
-  { deep: true }
+  }
 );
 
 function expand() {
@@ -192,21 +206,25 @@ function stopAll() {
 }
 
 // ---- LLM 上下文组装：仅 user/assistant 消息，最近 8 条，截断防膨胀 ----
+// transient（流式中间轮的过渡话）仅作展示，不进历史，与旧版"中间 content 不入上下文"语义一致
 function historyForLlm(): LlmMessage[] {
   const msgs = (activeSession.value?.messages || [])
-    .filter(m => m.role === 'user' || m.role === 'assistant')
+    .filter(m => (m.role === 'user' || m.role === 'assistant') && !m.transient)
     .slice(-8);
   return msgs.map(m => ({ role: m.role as 'user' | 'assistant', content: m.text.slice(0, 500) }));
 }
 
 // ==================== 工具调用协议（函数调用模式 = 默认） ====================
 
-/** 工具调用结果观察的截断策略：内容型 API（getCustomStyle/getCustomScript）观察即全文不可截断 */
+/** 工具调用结果观察的截断策略：内容读取/清单批量类全文回传（12000），其余 300。
+ *  截断提示按工具类别区分——内容类指向 editCustom* 局部定位，其余只报告事实。 */
 function observedForTool(name: string, observed: string): string {
-  const cap = CONTENT_READ_TOOLS.has(name) ? 12000 : 300;
-  return observed.length > cap
-    ? `${observed.slice(0, cap)}\n…[已截断，共 ${observed.length} 字符，可用 editCustomStyle/editCustomScript 的 search/searchStart 局部定位]…`
-    : observed;
+  const cap = observCap(name);
+  if (observed.length <= cap) return observed;
+  const hint = CONTENT_READ_TOOLS.has(name)
+    ? `\n…[已截断，共 ${observed.length} 字符，可用 editCustomStyle/editCustomScript 的 search/searchStart 局部定位]…`
+    : `\n…[已截断，共 ${observed.length} 字符，仅展示前 ${cap} 字符]…`;
+  return observed.slice(0, cap) + hint;
 }
 
 /** trace 卡片：一个工具调用 = 一个步骤 */
@@ -394,16 +412,18 @@ async function sendCompat(text: string, signal: AbortSignal): Promise<void> {
     const report = results.map((r, i) =>
       `${i + 1}. [${r.ok ? 'OK' : 'FAIL'}] ${describeAction(normalizeAction(plan.plan[i]))}`
       + (r.error ? ` | 错误: ${r.error}` : '')
-      + (r.observed ? ` | 观察: ${r.observed.slice(0, 300)}` : '')
+      + (r.observed ? ` | 观察: ${observedForReport(normalizeAction(plan.plan[i]), r.observed)}` : '')
     ).join('\n') || '(计划为空)';
     busy.value = true;
+    // 💡 同一条消息里复用一次快照：414/416 原各做一次全量 DOM 扫描（COMPAT 模式每轮双倍开销）
+    const snapshot = buildSnapshot();
     plan = await askPlan(
       [
         { role: 'system', content: buildSystemPrompt(text) },
         ...historyForLlm(),
-        { role: 'user', content: `${text}\n\n${buildSnapshot()}` },
+        { role: 'user', content: `${text}\n\n${snapshot}` },
         ...seen.slice(-2).map(s => ({ role: 'assistant' as const, content: JSON.stringify(s) })),
-        { role: 'user', content: `第 ${round} 轮计划的执行结果：\n${report}\n\n当前最新状态：\n${buildSnapshot()}\n\n${nextRoundPrompt(round)}` },
+        { role: 'user', content: `第 ${round} 轮计划的执行结果：\n${report}\n\n当前最新状态：\n${snapshot}\n\n${nextRoundPrompt(round)}` },
       ],
       signal
     );
@@ -472,17 +492,48 @@ async function send() {
   let round = 1;
   const MAX_TOOL_TURNS = 15;
 
+  // ---- 流式 live 消息：模型每轮的增量文本实时上屏（含"边说边做"的过渡话） ----
+  // 消息本体即 streamingMsgId（与思考中占位互斥）；节流 60ms 回写，防 delta 风暴触发过频渲染
+  let liveText = '';
+  let liveTimer: ReturnType<typeof setTimeout> | null = null;
+  const flushLive = () => {
+    liveTimer = null;
+    if (streamingMsgId.value) updateMessage(streamingMsgId.value, { text: liveText });
+  };
+  /** 定稿当前流式消息：清节流定时器、去光标；final=true 时摘掉 transient 使其作为正式答复进 LLM 历史；
+   *  过渡话为空白（模型没说话就去调工具）时直接移除空泡 */
+  const finalizeLive = (final = false) => {
+    if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+    const id = streamingMsgId.value;
+    if (!id) return;
+    streamingMsgId.value = 0;
+    if (!final && !liveText.trim()) { removeMessage(id); return; }
+    updateMessage(id, { text: liveText, streaming: false, ...(final ? { transient: false } : {}) });
+  };
+
   try {
     resetAbortFlag();
     while (round <= MAX_TOOL_TURNS) {
       busy.value = true;
-      const resp = await chat(messages, taskAbortCtrl.signal, { tools: AI_TOOLS });
+      liveText = '';
+      const resp = await chatStream(messages, taskAbortCtrl.signal, {
+        tools: AI_TOOLS,
+        onDelta: (full) => {
+          liveText = full;
+          if (!streamingMsgId.value) {
+            streamingMsgId.value = appendMessage({ role: 'assistant', text: full, streaming: true, transient: true }).id;
+          } else if (!liveTimer) {
+            liveTimer = setTimeout(flushLive, 60);
+          }
+        },
+      });
       busy.value = false;
-      if (wasAborted()) { appendMessage({ role: 'assistant', text: '⏹ 已停止' }); return; }
+      if (wasAborted()) { finalizeLive(); appendMessage({ role: 'assistant', text: '⏹ 已停止' }); return; }
       if (resp.content) finalContent = resp.content;
 
       // ===== 工具调用：逐条执行，trace 卡片实时打勾 =====
       if (resp.toolCalls?.length) {
+        finalizeLive(); // 过渡话定稿（保持 transient：仅展示，不进 LLM 历史）
         outstanding = resp.toolCalls;
         const records: ToolRunRecord[] = [];
         const steps = resp.toolCalls.map(tc => ({ label: '', ok: null as boolean | null }));
@@ -564,6 +615,7 @@ async function send() {
       // 🛡️ 修改意图 + 本轮/全程无写入 → 不直接放行，强制回传一轮要求执行写入（读后未改=任务未完成）
       const lastTurnHadMutation = allRuns.some(r => MUTATION_TOOLS.has(r.toolName));
       if (MUTATION_INTENT.test(text) && !lastTurnHadMutation && round <= MAX_TOOL_TURNS) {
+        finalizeLive(); // 本轮过渡话保留展示，下一轮要求写入时另起新 live 消息
         messages = [...messages,
           { role: 'assistant', content: finalContent },
           { role: 'user', content: `任务要求修改（${text}），但你只读取了内容没有实际执行任何写入动作。请执行写入类工具完成修改（如 editCustomScript/editCustomStyle/setCustomScript/setCustomStyle/click/input/theme 等），修改完成后必须重新读取确认结果。若目标确实已不存在（内容里本就没有），请明确说明"目标不存在"而非声称完成。` },
@@ -573,7 +625,9 @@ async function send() {
       }
 
       const final = finalContent || '(模型未给出文本答复)';
-      appendMessage({ role: 'assistant', text: final });
+      // 流式期间最终答复已实时上屏 → 定稿即可；未走流式（无增量）→ 按原样一次性入列
+      if (streamingMsgId.value) finalizeLive(true);
+      else appendMessage({ role: 'assistant', text: final });
 
       // 🛡️ 零写入防线：任务含修改意图但全程零写入 → 机械警告（读后未改已被上面拦截，这里兜底）
       if (MUTATION_INTENT.test(text) && !anyMutationExecuted) {
@@ -588,12 +642,17 @@ async function send() {
       return;
     }
 
-    // 轮次用尽：附最后观察摘要，帮助用户判断"目标可能本就不存在"
-    const lastOkObserved = [...allRuns].reverse().find(r => r.result.ok && r.result.observed)?.result.observed;
-    appendMessage({ role: 'assistant', text: `🔧 已执行 ${MAX_TOOL_TURNS} 轮工具调用，模型未输出最终答复（可能在反复读取/确认）。若任务目标是删除/修改某组件而脚本/样式中本来就没有它，请视作"目标不存在"已满足，或重新明确描述需求。`
-      + (lastOkObserved ? `\n\n📋 最后一次成功读取：\n${lastOkObserved.slice(0, 800)}` : '') });
+    // 轮次用尽：附最后观察摘要，帮助用户判断"目标可能本就不存在"。
+    // 仅自然耗尽（round 越界）才追加——证据收敛 break 提前退出时上一条收敛说明已足够，
+    // 再补这条会误报"已执行 15 轮"（实测收敛时实际只跑了 3 轮）
+    if (round > MAX_TOOL_TURNS) {
+      const lastOkObserved = [...allRuns].reverse().find(r => r.result.ok && r.result.observed)?.result.observed;
+      appendMessage({ role: 'assistant', text: `🔧 已执行 ${MAX_TOOL_TURNS} 轮工具调用，模型未输出最终答复（可能在反复读取/确认）。若任务目标是删除/修改某组件而脚本/样式中本来就没有它，请视作"目标不存在"已满足，或重新明确描述需求。`
+        + (lastOkObserved ? `\n\n📋 最后一次成功读取：\n${lastOkObserved.slice(0, 800)}` : '') });
+    }
     recordLessonsFromRuns(text, allRuns);
   } catch (e: any) {
+    finalizeLive(); // 断流/中断：保留已生成的部分内容，去光标
     if (e?.name === 'AbortError' || /abort/i.test(e?.message || '')) {
       appendMessage({ role: 'assistant', text: '⏹ 已停止' });
     } else {
@@ -735,7 +794,7 @@ function saveConfig() {
         <div ref="msgsEl" class="ai-messages">
           <template v-for="m in activeSession?.messages || []" :key="m.id">
             <div v-if="m.role === 'user'" class="ai-msg user">{{ m.text }}</div>
-            <div v-else-if="m.role === 'assistant'" class="ai-msg assistant">{{ m.text }}</div>
+            <div v-else-if="m.role === 'assistant'" class="ai-msg assistant" :class="{ streaming: m.streaming }">{{ m.text }}</div>
             <div v-else-if="m.role === 'ctx'" class="ai-msg ctx">↩️ 执行结果已回传给 AI</div>
             <div v-else class="ai-trace">
               <div class="ai-trace-head">
@@ -757,7 +816,8 @@ function saveConfig() {
               </div>
             </div>
           </template>
-          <div v-if="busy" class="ai-msg assistant thinking">🧠 思考中…</div>
+          <!-- 思考中占位仅在模型请求尚无增量输出时显示；首个 delta 到达后由流式消息接管 -->
+          <div v-if="busy && !streamingMsgId" class="ai-msg assistant thinking">🧠 思考中…</div>
           <div v-if="!activeSession?.messages.length" class="ai-empty">
             试试：「添加3个探针节点」「清空通知」「换个紫色主题（深浅色都要）」「插入一个音乐播放器」
           </div>
@@ -842,6 +902,8 @@ function saveConfig() {
   align-items: center;
   justify-content: center;
   transition: transform 0.15s ease, box-shadow 0.15s ease;
+  /* 📱 拖拽把手：禁止浏览器把手势判定为页面滚动（否则触屏拖动会被 pointercancel 掐断） */
+  touch-action: none;
 }
 .ai-fab:active { cursor: grabbing; }
 .ai-fab:hover { transform: scale(1.08); }
@@ -886,6 +948,8 @@ function saveConfig() {
   background: var(--surface-2);
   cursor: move;
   user-select: none;
+  /* 📱 拖拽把手：同 .ai-fab，触屏拖动不被滚动接管 */
+  touch-action: none;
 }
 .ai-title { font-weight: 600; font-size: 0.95rem; color: var(--text); white-space: nowrap; }
 .ai-header-actions { display: flex; align-items: center; gap: 4px; }
@@ -952,6 +1016,14 @@ function saveConfig() {
   border-bottom-left-radius: 4px;
 }
 .ai-msg.assistant.thinking { color: var(--muted); font-style: italic; }
+/* 流式输出中：消息尾部闪烁光标，定稿后随 streaming class 移除 */
+.ai-msg.assistant.streaming::after {
+  content: '▌';
+  margin-left: 1px;
+  color: var(--primary);
+  animation: ai-caret 0.9s steps(1) infinite;
+}
+@keyframes ai-caret { 50% { opacity: 0; } }
 .ai-msg.ctx {
   align-self: center;
   background: transparent;

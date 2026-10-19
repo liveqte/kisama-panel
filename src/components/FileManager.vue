@@ -1,14 +1,21 @@
+<script lang="ts">
+// 💾 会话级路径记忆：节点实际域名 → 最近一次浏览的目录。
+// 模块级单例 —— FileManager 在 App.vue 中 v-if 真卸载，实例级 currentPath 关闭即销毁，
+// 必须放模块作用域才能在重开时取回；刻意不落 localStorage，刷新页面即清零（临时记录）
+const lastPathByDomain = new Map<string, string>()
+</script>
+
 <script setup lang="ts">
 import { ref, shallowRef, computed, watch, nextTick, type Ref } from 'vue'
 import { AgentClient, createClientForNode, effectiveNodeDomain } from '../lib/agent-client'
 import { getUploadChunkSize, uploadFileInChunks } from '../lib/upload-chunk'
 import { useDirPicker, getParentPath } from '../composables/useDirPicker'
 import { isVersionAtLeast } from '../lib/version'
-import { textToBase64 } from '../lib/b64'
 import { formatBytes } from '../lib/format'
 import type { AgentNode } from '../types'
 import DialogModal from './DialogModal.vue'
 import FileViewer from './FileViewer.vue'
+import { isMobile, isTouch } from '../composables/useViewport'
 
 // 💡 ✨【核心更替：对接全局组合式通知】
 import { useToast } from '../composables/useToast'
@@ -135,7 +142,8 @@ const showNewFileEditor = ref(false)
 const newFileNameEditor = ref('')
 const newFileContentEditor = ref('')
 // 新建文件 / 文件内容编辑两个弹窗共用同一套编辑器视觉，全屏状态共用（打开时重置）
-const editorFullscreen = ref(false)
+// 📱 移动端编辑器默认全屏（large 形态下 body 有 min-width，窄屏不可用；可随时切换回窗口形态）
+const editorFullscreen = ref(isMobile.value)
 
 const newFolderName = ref('')
 const renameTarget = ref<any>(null)
@@ -183,23 +191,14 @@ async function saveNewFile() {
   showNewFileEditor.value = false;
 
   try {
-    const useRaw = isVersionAtLeast(agentVersion.value, '0.3.0');
-    if (useRaw) {
-      const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-      const res = await client.value!.uploadFileRaw({
-        path: targetDir,
-        filename: filename,
-        content: blob
-      });
-      if (!res || res.status !== 'ok') {
-        throw new Error(res?.message || '探针接收裸流异常');
-      }
-    } else {
-      await client.value!.uploadFile({
-        path: targetDir,
-        filename: filename,
-        content: textToBase64(content)
-      });
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const res = await client.value!.uploadFileRaw({
+      path: targetDir,
+      filename: filename,
+      content: blob
+    });
+    if (!res || res.status !== 'ok') {
+      throw new Error(res?.message || '探针接收裸流异常');
     }
     showToast(`文件 “${filename}” 创建成功`, 'success');
     refresh(); 
@@ -231,9 +230,17 @@ async function openDestPicker(mode: 'cut' | 'copy', targets: any[]) {
 const sortKey = ref<'name' | 'size' | 'mode'>('mode')
 const sortAsc = ref(false)
 
+// 🌟 会话模式（以代理端 x-encrypted 模式位为准）：'unknown' | 'encrypted' | 'plain' | 'debug'
+// doFetch 在首次 baseinfo 响应时嗅探模式头。isPlaintextMode/isPlainAuthMode 是实例上的
+// 非响应式属性，computed 依赖 non-reactive 会被缓存不刷新，因此握手完成后主动落入响应式 ref。
+const connMode = ref<'unknown' | 'encrypted' | 'plain' | 'debug'>('unknown')
+
 const encryptionStatus = computed(() => {
   if (!client.value) return '未连接'
-  return client.value?.Encryption ? '🔒 加密会话' : '🔓 明文传输'
+  // 🌟 以代理端 x-encrypted 模式位为准：DEBUG / plain 均为明文会话，醒目提示
+  if (connMode.value === 'debug') return '🔓 明文会话 (DEBUG)'
+  if (connMode.value === 'plain') return '🔓 明文会话 (plain)'
+  return client.value?.Encryption ? '🔒 加密会话' : '🔓 明文会话'
 })
 
 async function initClient() {
@@ -243,6 +250,10 @@ async function initClient() {
     if (baseInfo && baseInfo.version) {
       agentVersion.value = baseInfo.version 
     }
+    // 🔄 握手完成：模式位已在 doFetch 内嗅探落定，同步进响应式 ref 驱动状态显示
+    if (client.value.isPlaintextMode) connMode.value = 'debug'
+    else if (client.value.isPlainAuthMode) connMode.value = 'plain'
+    else connMode.value = 'encrypted'
   } catch (e) {
     console.error('文件管理器初始化失败:', e)
   }
@@ -250,8 +261,7 @@ async function initClient() {
 
 async function loadFiles(path?: string) {
   if (!client.value) return
-  let targetPath = path ?? currentPath.value
-  console.log(`%c[FileManager] 正在请求路径: %c"${targetPath}"`, "color: #3b82f6", "color: #ef4444; font-weight: bold;")
+  const targetPath = path ?? currentPath.value
   loading.value = true
   try {
     const res = await client.value.listFiles(targetPath, false)
@@ -281,6 +291,47 @@ function updatePathHistory(fullPath: string) {
     paths.push(accum)
   }
   pathHistory.value = paths
+}
+
+// 🧭 路径直达跳转：点击面包屑 ✏️ 图标或空白处，原位变输入框，回车直达
+const showPathInput = ref(false)
+const pathInput = ref('')
+const pathInputRef = ref<HTMLInputElement | null>(null)
+
+function openPathInput() {
+  pathInput.value = currentPath.value
+  showPathInput.value = true
+  nextTick(() => {
+    pathInputRef.value?.focus()
+    pathInputRef.value?.select()
+  })
+}
+
+function cancelPathInput() {
+  showPathInput.value = false
+}
+
+// 兼容多种输入习惯：/var/www、var/www、./var/www、/var/www/html/.. 等统一归一化为
+// 组件通用的 ./ 前缀相对路径；. 段忽略、.. 段逐级回退，越界部分自然丢弃
+function normalizeJumpPath(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed === '.' || trimmed === '/' || trimmed === './') return './'
+  const body = trimmed.replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/+$/, '')
+  const parts: string[] = []
+  for (const seg of body.split('/')) {
+    if (!seg || seg === '.') continue
+    if (seg === '..') parts.pop()
+    else parts.push(seg)
+  }
+  return parts.length ? './' + parts.join('/') : './'
+}
+
+function confirmPathJump() {
+  const target = normalizeJumpPath(pathInput.value)
+  showPathInput.value = false
+  if (target === currentPath.value) return
+  // loadFiles 仅在列目录成功后才更新 currentPath/面包屑，失败自动 toast 且原地不动
+  loadFiles(target)
 }
 
 const sortedFiles = computed(() => {
@@ -339,6 +390,15 @@ function toggleSelect(file: any) {
     newSet.add(path)
   }
   selectedFiles.value = newSet
+}
+
+// 📱 触屏行点按：已唯一选中的目录再次点按 = 进入（等价桌面双击语义，不改变多选/取消选中）
+function handleRowTap(file: any) {
+  if (isTouch.value && isDirectory(file) && selectedFiles.value.size === 1 && isSelected(file)) {
+    enterDirectory(file.path)
+    return
+  }
+  toggleSelect(file)
 }
 
 function toggleSelectAll(event: Event) {
@@ -412,7 +472,8 @@ function openRenameDialog(file: any) {
 function openNewFileEditor() {
   newFileNameEditor.value = ''
   newFileContentEditor.value = ''
-  editorFullscreen.value = false
+  // 每次打开重置窗口形态；移动端默认全屏（large 形态窄屏不可用）
+  editorFullscreen.value = isMobile.value
   showNewFileEditor.value = true
 }
 
@@ -445,22 +506,32 @@ async function doRename() {
   }
 }
 
+// 💡 下载反馈：blob 下载走 safeFetch，仅在整个响应收齐后才 resolve —— 大文件期间页面毫无动静。
+//    点击即弹 toast「已开始下载」+ 持续覆盖层，让用户明确感知下载已启动与进行中
+const downloadBusyText = ref('')
+
 async function downloadFile(file: any) {
   if (isDirectory(file)) {
     showToast('暂不支持下载文件夹', 'info')
     return
   }
+  const sizeText = file.size ? ` (${formatBytes(file.size)})` : ''
+  showToast(`已开始下载 “${file.name}”${sizeText}，请耐心等待`, 'info')
+  downloadBusyText.value = `正在下载 ${file.name}${sizeText} ...`
   try {
     const res = await client.value!.downloadFile(file.path)
-    const blob = res.blob; 
+    const blob = res.blob;
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
     a.download = file.name
     a.click()
     URL.revokeObjectURL(url)
+    showToast(`“${file.name}” 下载成功`, 'success')
   } catch (err: any) {
     showToast(`下载失败: ${err.message}`, 'error')
+  } finally {
+    downloadBusyText.value = ''
   }
 }
 
@@ -486,10 +557,9 @@ async function handleUpload(e: Event) {
     currentChunk.value = 0
     totalChunksCount.value = 0
 
-    const useRaw = isVersionAtLeast(agentVersion.value, '0.3.0');
     if (file.size > CHUNK_SIZE) {
       totalChunksCount.value = Math.ceil(file.size / CHUNK_SIZE)
-      showToast(useRaw ? `大文件自动建立裸字节切片(共 ${totalChunksCount.value} 块)...` : `文件较大，正在分块编码上传 (共 ${totalChunksCount.value} 块)...`, 'info', 3000)
+      showToast(`大文件自动建立裸字节切片(共 ${totalChunksCount.value} 块)...`, 'info', 3000)
     }
 
     // 💡 引擎入参是「完整文件路径」而非目录：目录须与文件名拼装后传入，
@@ -498,13 +568,12 @@ async function handleUpload(e: Event) {
     const dir = currentPath.value === '.' ? './' : currentPath.value
     const targetFullPath = dir === './' ? `${dir}${file.name}` : `${dir.replace(/\/$/, '')}/${file.name}`
 
-    await uploadFileInChunks(client.value!, targetFullPath, file, useRaw, (p) => {
+    await uploadFileInChunks(client.value!, targetFullPath, file, (p) => {
       currentChunk.value = p.currentChunk
       uploadProgress.value = p.progress
       if (p.chunkBytes && p.chunkMs) {
         uploadSpeed.value = formatBytes(p.chunkBytes / (p.chunkMs / 1000)) + '/s'
       }
-      console.log(`[Upload Channel] ${p.filename} - 进度: ${p.currentChunk}/${p.totalChunks}`)
     })
 
     if (file.size <= CHUNK_SIZE) {
@@ -534,7 +603,8 @@ async function viewFileContent(file: any) {
     fileContent.value = res.content
     fileContentPath.value = file.path
     editableContent.value = res.content
-    editorFullscreen.value = false
+    // 每次打开重置窗口形态；移动端默认全屏（large 形态窄屏不可用）
+    editorFullscreen.value = isMobile.value
     showFileContentDialog.value = true
   } catch (err: any) {
     showToast(`读取失败: ${err.message}`, 'error')
@@ -549,24 +619,13 @@ async function saveAndClosePreview() {
   const filename = fileContentPath.value.split('/').pop() || 'untitled'
   const targetDir = getParentPath(fileContentPath.value)   
   try {
-    const useRaw = isVersionAtLeast(agentVersion.value, '0.3.0');
-    if (useRaw) {
-      const blob = new Blob([editableContent.value], { type: 'text/plain;charset=utf-8' });
-      const res = await client.value!.uploadFileRaw({
-        path: targetDir,
-        filename: filename,
-        content: blob
-      });
-      if (!res || res.status !== 'ok') throw new Error(res?.message || '保存裸数据异常');
-    } else {
-      const base64Content = textToBase64(editableContent.value)
-      const res = await client.value!.uploadFile({
-        path: targetDir,
-        filename: filename,
-        content: base64Content
-      });
-      if (!res || res.status !== 'ok') throw new Error(res?.message || '服务器保存失败');
-    }
+    const blob = new Blob([editableContent.value], { type: 'text/plain;charset=utf-8' });
+    const res = await client.value!.uploadFileRaw({
+      path: targetDir,
+      filename: filename,
+      content: blob
+    });
+    if (!res || res.status !== 'ok') throw new Error(res?.message || '保存裸数据异常');
     showToast(`文件 “${filename}” 保存成功`, 'success')
     refresh()                    
     showFileContentDialog.value = false
@@ -725,18 +784,25 @@ watch(() => props.visible, async (val) => {
   const currentDomain = effectiveNodeDomain(props.node)
   if (lastNodeDomain.value !== currentDomain) {
     files.value = []
-    currentPath.value = './'
-    pathHistory.value = ['./']
     selectedFiles.value.clear()
     agentVersion.value = ''
     lastNodeDomain.value = currentDomain
+    // 💾 重开时回到上次浏览的目录（模块级会话记忆，刷新页面即清零）；
+    //    无记录则从根目录开始。loadFiles 会同步重建面包屑 pathHistory
+    currentPath.value = lastPathByDomain.get(currentDomain) || './'
+    pathHistory.value = [currentPath.value]
     await initClient()
-    loadFiles('./')
+    loadFiles(currentPath.value)
   } else {
     await initClient()
     loadFiles(currentPath.value)
   }
 }, { immediate: true })
+
+// 💾 每次进入目录即写入记忆（组件可能随时被 v-if 卸载，不能依赖关闭时机补救）
+watch(currentPath, (p) => {
+  if (lastNodeDomain.value) lastPathByDomain.set(lastNodeDomain.value, p)
+})
 
 async function openCutDialogForSingle(file: any) {
   if (!client.value) return
@@ -867,12 +933,16 @@ function onContextKeydown(e: KeyboardEvent) {
 }
 
 function openContextMenu(e: MouseEvent, file: any) {
+  openContextMenuAt(e.clientX, e.clientY, file)
+}
+
+function openContextMenuAt(x: number, y: number, file: any) {
   if (!selectedFiles.value.has(file.path)) {
     selectedFiles.value = new Set([file.path])
   }
   contextFiles.value = files.value.filter(f => selectedFiles.value.has(f.path))
-  contextMenuX.value = e.clientX
-  contextMenuY.value = e.clientY
+  contextMenuX.value = x
+  contextMenuY.value = y
   showContextMenu.value = true
   // 本次右击事件仍在向 window 冒泡，关闭监听延迟挂接，避免菜单刚打开即被同一次事件关闭；
   // 不挂 contextmenu 关闭监听：再次右击其他行时由 openContextMenu 自然重新定位
@@ -894,6 +964,50 @@ function openContextMenu(e: MouseEvent, file: any) {
       contextMenuY.value = window.innerHeight - rect.height - 8
     }
   })
+}
+
+// 📱 触屏长按（500ms）呼出上下文菜单：iOS Safari 不触发 contextmenu，长按是触屏唯一的菜单入口；
+// Android 原生 contextmenu 也会触发 openContextMenu，与本定时器先后到达但坐标相同，重复打开无副作用
+let longPressTimer: ReturnType<typeof setTimeout> | undefined = undefined
+let longPressFired = false
+let longPressStartX = 0
+let longPressStartY = 0
+
+function onRowTouchStart(e: TouchEvent, file: any) {
+  if (!isTouch.value) return
+  const t = e.touches[0]
+  if (!t) return
+  longPressStartX = t.clientX
+  longPressStartY = t.clientY
+  longPressFired = false
+  clearTimeout(longPressTimer)
+  longPressTimer = setTimeout(() => {
+    longPressFired = true
+    openContextMenuAt(longPressStartX, longPressStartY, file)
+  }, 500)
+}
+
+function onRowTouchMove(e: TouchEvent) {
+  if (longPressFired || !longPressTimer) return
+  const t = e.touches[0]
+  if (!t) return
+  // 手指位移超过 10px 视为滚动意图，取消长按
+  if (Math.abs(t.clientX - longPressStartX) > 10 || Math.abs(t.clientY - longPressStartY) > 10) {
+    clearTimeout(longPressTimer)
+    longPressTimer = undefined
+  }
+}
+
+function onRowTouchEnd(e: TouchEvent) {
+  if (longPressTimer) {
+    clearTimeout(longPressTimer)
+    longPressTimer = undefined
+  }
+  if (longPressFired) {
+    // 菜单已呼出：拦截 touchend 后的合成 click，避免立即关闭菜单/误改选中态
+    e.preventDefault()
+    longPressFired = false
+  }
 }
 
 function closeContextMenu() {
@@ -950,13 +1064,26 @@ function handleContextAction(action: 'enter' | 'preview' | 'download' | 'rename'
             <button data-ai-id="ai-fm-cut" @click="openCutDialog" :disabled="selectedFiles.size === 0" title="剪切到...">✂️</button>
             <button v-if="canArchive" data-ai-id="ai-fm-zip" @click="openCompressDialog(files.filter(f => selectedFiles.has(f.path)))" :disabled="selectedFiles.size === 0" title="压缩选中项为ZIP">📦</button>
             <span class="spacer"></span>
-            <div class="breadcrumb">
+            <!-- 🧭 路径直达：点击 ✏️ 或面包屑空白处原位变输入框，回车跳转 / Esc 取消 -->
+            <input
+              v-if="showPathInput"
+              ref="pathInputRef"
+              v-model="pathInput"
+              class="path-jump-input"
+              data-ai-id="ai-fm-path-jump"
+              placeholder="输入路径回车直达，支持 / 与 .."
+              @keydown.enter.prevent="confirmPathJump"
+              @keydown.esc="cancelPathInput"
+              @blur="cancelPathInput"
+            >
+            <div v-else class="breadcrumb" title="点击段落跳转；点 ✏️ 或空白处可输入路径直达" @click="openPathInput">
               <template v-for="(part, idx) in pathHistory" :key="idx">
-                <span @click="loadFiles(part)" class="crumb">
+                <span @click.stop="loadFiles(part)" class="crumb">
                   {{ part === './' || part === '.' ? '.' : (part === '/' ? '根目录' : part.split('/').pop() || part) }}
                 </span>
                 <span v-if="idx < pathHistory.length - 1" class="separator">/</span>
               </template>
+              <span class="crumb-edit" title="输入路径直达" @click.stop="openPathInput">✏️</span>
             </div>
           </div>
 
@@ -980,8 +1107,10 @@ function handleContextAction(action: 'enter' | 'preview' | 'download' | 'rename'
               <tbody>
                 <tr v-for="(file, i) in sortedFiles" :key="file.path" :class="{ selected: isSelected(file) }"
                     :data-ai-item="String(i)" :data-ai-label="file.name"
-                    @click="toggleSelect(file)" @dblclick="isDirectory(file) ? enterDirectory(file.path) : openPreview(file)"
-                    @contextmenu.prevent="openContextMenu($event, file)">
+                    @click="handleRowTap(file)" @dblclick="isDirectory(file) ? enterDirectory(file.path) : openPreview(file)"
+                    @contextmenu.prevent="openContextMenu($event, file)"
+                    @touchstart="onRowTouchStart($event, file)" @touchmove="onRowTouchMove"
+                    @touchend="onRowTouchEnd" @touchcancel="onRowTouchEnd">
                   <td><input type="checkbox" :checked="isSelected(file)" @click.stop="toggleSelect(file)"></td>
                   <td class="file-name-cell" :title="file.name">
                     <span :class="['file-icon', isDirectory(file) ? 'dir' : 'file']">
@@ -1007,6 +1136,7 @@ function handleContextAction(action: 'enter' | 'preview' | 'download' | 'rename'
             </table>
             <div v-if="loading" class="loading-indicator">加载中...</div>
             <div v-if="archiveBusyText" class="archive-busy-overlay"><span>⏳ {{ archiveBusyText }}</span></div>
+            <div v-if="downloadBusyText" class="archive-busy-overlay"><span>⬇️ {{ downloadBusyText }}</span></div>
           </div>
           <div v-if="isUploading" class="upload-progress-wrapper">
             <div class="upload-progress-bar" :style="{ width: uploadProgress + '%' }"></div>
@@ -1016,13 +1146,14 @@ function handleContextAction(action: 'enter' | 'preview' | 'download' | 'rename'
           <div class="fm-footer">
             <span>{{ files.length }} 个项目</span>
             <span v-if="selectedFiles.size > 0">已选择 {{ selectedFiles.size }} 项</span>
+            <span v-if="isTouch" class="touch-hint">💡 长按文件打开操作菜单</span>
             <div v-if="isUploading" class="upload-status-metrics">
               <span v-if="totalChunksCount > 0" class="chunk-badge">
                 📦 分块: {{ currentChunk }} / {{ totalChunksCount }}
               </span>
               <span class="speed-badge">⚡ {{ uploadSpeed }}</span>
             </div>
-            <span class="encryption-status" :class="{ encrypted: client?.Encryption }">
+            <span class="encryption-status" :class="{ encrypted: client?.Encryption && connMode === 'encrypted', plaintext: connMode === 'debug' || connMode === 'plain' }">
               {{ encryptionStatus }}
             </span>
           </div>
@@ -1188,13 +1319,43 @@ function handleContextAction(action: 'enter' | 'preview' | 'download' | 'rename'
 <style scoped>
 /* 保持原有文件管理表格与弹窗样式，已剔除 .global-toast 等样式块 */
 .filemanager-overlay { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.5); backdrop-filter: blur(8px); display: flex; align-items: center; justify-content: center; z-index: var(--z-modal-base); padding: 40px; }
-.filemanager-modal { width: 100%; max-width: 1100px; height: 80vh; background: var(--card); border-radius: 16px; box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.25); display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--border); color: var(--text); }
+.filemanager-modal { width: 100%; max-width: 1100px; height: 80vh; height: 80dvh; background: var(--card); border-radius: 16px; box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.25); display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--border); color: var(--text); }
+/* 📱 小屏：贴边少留白，弹窗更高 */
+@media (max-width: 768px) {
+  .filemanager-overlay { padding: 12px; }
+  .filemanager-modal { height: calc(100dvh - 24px); }
+}
 .fm-header { display: flex; justify-content: space-between; align-items: center; padding: 18px 24px; background: var(--header-bg); border-bottom: 1px solid var(--border); }
 .fm-title { font-size: 1.1rem; font-weight: 700; color: var(--text); display: flex; align-items: center; gap: 10px; }
-.fm-toolbar { display: flex; align-items: center; gap: 10px; padding: 12px 24px; background: var(--surface-2); border-bottom: 1px solid var(--border); }
+.fm-toolbar { display: flex; align-items: center; gap: 10px; padding: 12px 24px; background: var(--surface-2); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
 .fm-toolbar button { height: 36px; padding: 0 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--btn-bg); color: var(--text-soft); cursor: pointer; font-size: 0.9rem; transition: all 0.2s; display: flex; align-items: center; justify-content: center; }
+/* 📱 小屏：工具栏换行 + 触控目标加高，路径面包屑可横向滚动 */
+@media (max-width: 768px) {
+  .fm-toolbar { padding: 10px 14px; gap: 8px; }
+  .fm-toolbar button { height: 40px; padding: 0 10px; }
+  .breadcrumb { max-width: 100%; min-width: 0; overflow-x: auto; }
+}
 .fm-toolbar button:hover:not(:disabled) { background: var(--surface-3); border-color: var(--border-strong); color: var(--text); }
 .breadcrumb { display: flex; align-items: center; gap: 6px; font-size: 0.9rem; background: var(--card); padding: 4px 12px; border-radius: 20px; border: 1px solid var(--border); color: var(--text-soft); }
+/* 🧭 路径直达输入框：贴合面包屑胶囊视觉，原位替换出现 */
+.path-jump-input {
+  height: 30px;
+  width: 300px;
+  max-width: 100%;
+  padding: 0 14px;
+  border-radius: 20px;
+  border: 1px solid var(--border-strong);
+  background: var(--card);
+  color: var(--text);
+  font-family: 'JetBrains Mono', 'Fira Code', Consolas, monospace;
+  font-size: 0.9rem;
+  outline: none;
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+.path-jump-input:focus { border-color: var(--primary); box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.2); }
+/* ✏️ 直达入口图标：常态弱化不抢焦点，悬停点亮 */
+.breadcrumb .crumb-edit { padding: 2px 6px; border-radius: 6px; cursor: pointer; font-size: 0.8rem; opacity: 0.5; transition: all 0.2s; }
+.breadcrumb .crumb-edit:hover { opacity: 1; background: var(--chip-syncing-bg); }
 .fm-content { flex: 1; overflow-y: auto; position: relative; }
 .file-table { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; }
 .file-table th { position: sticky; top: 0; z-index: 10; text-align: left; padding: 14px 16px; background: var(--surface-2); font-weight: 600; color: var(--muted); font-size: 0.85rem; border-bottom: 1px solid var(--border); text-transform: uppercase; letter-spacing: 0.05em; }
@@ -1218,8 +1379,16 @@ function handleContextAction(action: 'enter' | 'preview' | 'download' | 'rename'
 .tag { flex: 1; text-align: center; font-size: 1.05rem; font-weight: 700; padding: 16px 0; border-radius: 12px; border: 2px solid transparent; display: flex; align-items: center; justify-content: center; gap: 8px; transition: all 0.25s ease; }
 .tag.ok { background-color: var(--chip-online-bg); color: var(--chip-online-text); border-color: var(--chip-online-border); }
 .tag.no { background-color: var(--chip-offline-bg); color: var(--chip-offline-text); border-color: var(--chip-offline-border); }
-.preview-dialog-body { height: 100%; box-sizing: border-box; padding: 4px 0 12px; display: flex; flex-direction: column; gap: 10px; min-width: 1050px; }
+.preview-dialog-body { height: 100%; box-sizing: border-box; padding: 4px 0 12px; display: flex; flex-direction: column; gap: 10px; /* 桌面保持 1050px 最小宽；⚠️ 不能写 min(1050px, 100%)——百分比相对收缩适应的弹窗内容盒解析会塌缩为 0，导致桌面弹窗失去最小宽度；移动端由下方媒体查询收纳 */ min-width: 1050px; }
 .preview-dialog-body.fullscreen { min-width: 0; }
+/* 📱 弹窗体最小宽移动端收纳：桌面（>768px）保持原像素最小宽与视觉完全不变，
+   弹窗本体已有 min-width: min(420px, 90vw)（DialogModal）兜底窄屏 */
+@media (max-width: 768px) {
+  .preview-dialog-body,
+  .rename-dialog-body,
+  .permission-dialog-body,
+  .compress-dialog-body { min-width: 0; }
+}
 .editor-stats { margin-right: auto; align-self: center; font-size: 0.85rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .fullscreen-btn { background: none; border: none; cursor: pointer; color: var(--muted); width: 24px; height: 24px; padding: 0; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; line-height: 1; transition: background-color 0.2s ease, color 0.2s ease; }
 .fullscreen-btn:hover { background: var(--surface-3); color: var(--text); }
@@ -1255,8 +1424,25 @@ function handleContextAction(action: 'enter' | 'preview' | 'download' | 'rename'
 .close-btn:active { background-color: var(--border-strong); }
 .encryption-status { margin-left: auto; font-weight: 500; }
 .encryption-status.encrypted { color: var(--success); }
+.encryption-status.plaintext { color: #d29922; font-weight: bold; }
 .file-name-cell { cursor: pointer; user-select: text; -webkit-user-select: text; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.file-name-text { cursor: inherit; }
+/* 📱 触屏适配：窄屏收纳低价值列；触屏上操作列由长按菜单全量承接（避免按钮挤压），
+   行内容禁用系统文本选择，防止长按呼出菜单时弹出 iOS 选择放大镜 */
+@media (max-width: 768px) {
+  .file-table th:nth-child(4), .file-table td:nth-child(4) { display: none; }
+}
+@media (max-width: 480px) {
+  .file-table th:nth-child(3), .file-table td:nth-child(3) { display: none; }
+}
+@media (max-width: 768px) and (pointer: coarse) {
+  .file-table th:nth-child(5), .file-table td:nth-child(5) { display: none; }
+  .file-table tr { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+}
+.touch-hint { color: var(--muted); font-size: 0.8rem; }
+@media (max-width: 768px) {
+  .fm-footer { flex-wrap: wrap; gap: 6px; padding: 10px 14px; }
+  .touch-hint { flex-basis: 100%; order: 10; }
+}
 .upload-progress-wrapper { position: relative; width: 100%; height: 6px; background: var(--surface-3); overflow: hidden; }
 .upload-progress-bar { height: 100%; background: linear-gradient(90deg, var(--primary), #60a5fa); transition: width 0.2s cubic-bezier(0.4, 0, 0.2, 1); }
 .upload-progress-percent { position: absolute; right: 16px; top: -18px; font-size: 0.75rem; font-weight: 700; color: var(--primary); background: var(--card); padding: 0 4px; border-radius: 4px; box-shadow: 0 1px 2px rgba(0,0,0,0.05); }

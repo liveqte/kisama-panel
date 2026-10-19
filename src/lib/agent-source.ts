@@ -28,6 +28,61 @@ export async function fetchLatestReleaseTag(repo: string = AGENT_REPO): Promise<
   return data.tag_name || '0.5.0';
 }
 
+/** 版本渠道：正式版最新 / 预发布最新 / 手动指定 tag 或分支 */
+export type AgentReleaseChannel = 'latest' | 'prerelease' | 'custom';
+
+export interface AgentReleaseInfo {
+  tag: string;
+  name: string;
+  prerelease: boolean;
+}
+
+/** 拉取 releases 列表（含预发布，剔除草稿），顺序即 GitHub 返回的新→旧；失败抛错 */
+export async function fetchReleaseList(repo: string = AGENT_REPO, perPage = 30): Promise<AgentReleaseInfo[]> {
+  const res = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=${perPage}`, {
+    headers: { Accept: 'application/vnd.github+json' }
+  });
+  if (!res.ok) throw new Error(`GitHub API Error: ${res.status}`);
+  const data = await res.json();
+  if (!Array.isArray(data)) return [];
+  return data
+    .filter((r: any) => !r.draft && r.tag_name)
+    .map((r: any) => ({ tag: r.tag_name, name: r.name || r.tag_name, prerelease: !!r.prerelease }));
+}
+
+/** GitHub 加速方式：jsdelivr 走 CDN 改写，prefix 走 ghproxy 前缀拼接 */
+export type GhAcceleratorKind = 'jsdelivr' | 'prefix';
+
+export interface GhAccelerator {
+  id: string;
+  label: string;
+  kind: GhAcceleratorKind;
+  base: string;
+}
+
+/** 加速节点表；prefix 类为公共 ghproxy，可用性会变动，失效可改用自定义前缀 */
+export const GH_ACCELERATORS: readonly GhAccelerator[] = [
+  { id: 'jsdelivr', label: 'jsDelivr CDN（≤10MB，Java jar 不适用）', kind: 'jsdelivr', base: 'https://cdn.jsdelivr.net/gh' },
+  { id: 'ghfast', label: 'ghfast.top', kind: 'prefix', base: 'https://ghfast.top' },
+  { id: 'gh-proxy', label: 'gh-proxy.com', kind: 'prefix', base: 'https://gh-proxy.com' },
+  { id: 'ghproxy.net', label: 'ghproxy.net', kind: 'prefix', base: 'https://ghproxy.net' },
+  { id: 'gh.llkk', label: 'gh.llkk.cc', kind: 'prefix', base: 'https://gh.llkk.cc' },
+  { id: 'custom', label: '自定义前缀…', kind: 'prefix', base: '' }
+];
+
+const RAW_URL_RE = /^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/([^/]+)\/(.+)$/;
+
+/** raw 直链 → 加速地址；acc 为空或 base 为空即保持直连 */
+export function applyAccelerator(rawUrl: string, acc: Pick<GhAccelerator, 'kind' | 'base'> | null): string {
+  const base = (acc?.base ?? '').trim().replace(/\/+$/, '');
+  if (!acc || !base) return rawUrl;
+  if (acc.kind === 'jsdelivr') {
+    const m = rawUrl.match(RAW_URL_RE);
+    if (m) return `${base}/${m[1]}/${m[2]}@${m[3]}/${m[4]}`;
+  }
+  return `${base}/${rawUrl}`;
+}
+
 // ============ 占位符正则定义（像素级对齐 Agent 源码的占位符特征） ============
 
 // Python 端的 Unicode 替换正则
@@ -48,4 +103,73 @@ export function toPythonUnicodeEscape(str: string): string {
     const code = char.charCodeAt(0);
     return '\\\\u' + code.toString(16).padStart(4, '0');
   }).join('');
+}
+
+// ============ 下载源配置（版本渠道 + GitHub 加速）统一读取与解析 ============
+// 配置由 AgentDownload.vue 的下载设置页写入 localStorage，此处只读；
+// 热升级（update.ts）与其共用同一份设置，保证两处拉取行为一致。
+
+export const SOURCE_STORAGE_KEY = 'kisama_agent_source_config';
+
+export interface AgentSourceConfig {
+  versionChannel: AgentReleaseChannel;
+  /** 渠道=custom 时的 tag 或分支名 */
+  customRef: string;
+  useCdn: boolean;
+  cdnNodeId: string;
+  cdnCustomBase: string;
+}
+
+const DEFAULT_SOURCE_CONFIG: AgentSourceConfig = {
+  versionChannel: 'latest',
+  customRef: '',
+  useCdn: false,
+  cdnNodeId: GH_ACCELERATORS[0].id,
+  cdnCustomBase: ''
+};
+
+/** 从 localStorage 读取下载源配置，字段逐个校验，损坏/缺失回默认值 */
+export function readAgentSourceConfig(): AgentSourceConfig {
+  const cfg: AgentSourceConfig = { ...DEFAULT_SOURCE_CONFIG };
+  try {
+    const saved = localStorage.getItem(SOURCE_STORAGE_KEY);
+    if (!saved) return cfg;
+    const parsed = JSON.parse(saved);
+    if (parsed.versionChannel === 'latest' || parsed.versionChannel === 'prerelease' || parsed.versionChannel === 'custom') {
+      cfg.versionChannel = parsed.versionChannel;
+    }
+    if (typeof parsed.customRef === 'string') cfg.customRef = parsed.customRef;
+    if (typeof parsed.useCdn === 'boolean') cfg.useCdn = parsed.useCdn;
+    if (typeof parsed.cdnNodeId === 'string' && GH_ACCELERATORS.some(a => a.id === parsed.cdnNodeId)) {
+      cfg.cdnNodeId = parsed.cdnNodeId;
+    }
+    if (typeof parsed.cdnCustomBase === 'string') cfg.cdnCustomBase = parsed.cdnCustomBase;
+  } catch { /* 忽略损坏的本地配置 */ }
+  return cfg;
+}
+
+/** 自选渠道留空 / 自定义加速前缀留空：配置未完成，禁止据此拉取源码 */
+export function isSourceConfigInvalid(cfg: AgentSourceConfig): boolean {
+  return (cfg.versionChannel === 'custom' && !cfg.customRef.trim())
+    || (cfg.useCdn && cfg.cdnNodeId === 'custom' && !cfg.cdnCustomBase.trim());
+}
+
+/** 实际生效的加速节点；未启用、节点不存在或自定义前缀为空 → null（直连） */
+export function resolveAccelerator(cfg: AgentSourceConfig): GhAccelerator | null {
+  if (!cfg.useCdn) return null;
+  const found = GH_ACCELERATORS.find(a => a.id === cfg.cdnNodeId);
+  if (!found) return null;
+  const base = found.id === 'custom' ? cfg.cdnCustomBase.trim() : found.base;
+  return base ? { ...found, base } : null;
+}
+
+/** 版本渠道 → raw 地址使用的 ref；custom 可填分支名（raw 直链 tag/分支通吃），失败抛错 */
+export async function resolveSourceRef(cfg: AgentSourceConfig): Promise<string> {
+  if (cfg.versionChannel === 'custom') return cfg.customRef.trim();
+  if (cfg.versionChannel === 'prerelease') {
+    const releases = await fetchReleaseList();
+    if (!releases.length) throw new Error('GitHub releases 列表为空，无法确定预发布版本');
+    return releases[0].tag;
+  }
+  return fetchLatestReleaseTag();
 }

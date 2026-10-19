@@ -25,14 +25,20 @@ function collectVueFiles(dir) {
 const map = {};
 let totalAnchors = 0;
 
+/** 合法锚点名 = 纯字面量（字母/数字/下划线/横线）。
+ *  动态绑定（如 :data-ai-item="String(i)"、:data-ai-node="node.name"）也会被正则捕获到，
+ *  但其值是 JS 表达式而非真实 DOM 里的字面量——放进地图后 AI 会拿它当锚点查询（永不命中）。
+ *  一律过滤；实际条目仍带运行时值，AI 靠页面快照定位。 */
+const LITERAL_RE = /^[\w-]+$/;
+
 for (const file of collectVueFiles(srcDir)) {
   const content = readFileSync(file, 'utf8');
   const rel = relative(srcDir, file).replace(/\\/g, '/');
   const anchors = new Set();
   // data-ai-id="..." / data-ai-id='...'（同时捕获模板里 :data-ai-id 的静态字面量）
-  for (const m of content.matchAll(/data-ai-id(?:=|:data-ai-id=)[\"']([^\"']+)[\"']/g)) anchors.add(m[1]);
-  for (const m of content.matchAll(/\bdata-ai-node(?:=|:data-ai-node=)[\"']([^\"']+)[\"']/g)) anchors.add(m[1]);
-  for (const m of content.matchAll(/\bdata-ai-item(?:=|:data-ai-item=)[\"']([^\"']+)[\"']/g)) anchors.add(m[1]);
+  for (const m of content.matchAll(/data-ai-id(?:=|:data-ai-id=)[\"']([^\"']+)[\"']/g)) if (LITERAL_RE.test(m[1])) anchors.add(m[1]);
+  for (const m of content.matchAll(/\bdata-ai-node(?:=|:data-ai-node=)[\"']([^\"']+)[\"']/g)) if (LITERAL_RE.test(m[1])) anchors.add(m[1]);
+  for (const m of content.matchAll(/\bdata-ai-item(?:=|:data-ai-item=)[\"']([^\"']+)[\"']/g)) if (LITERAL_RE.test(m[1])) anchors.add(m[1]);
   if (anchors.size) {
     map[rel] = [...anchors].sort();
     totalAnchors += anchors.size;

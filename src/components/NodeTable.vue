@@ -2,11 +2,11 @@
 import { inject, type Ref } from 'vue'; // 💡 ✨ 引入 inject 接口
 import type { AgentNode } from '../types';
 import { hoveredNode, showPreview, isPersistent } from '../composables/usePreview';
+import { isTouch } from '../composables/useViewport';
 import {
   isPhpNode, isLegacyAgent, hasAiAutomation, hasArgoTunnel,
   formatRelativeTime, getOsIcon, formatArch
 } from '../lib/node-meta';
-import { LEGACY_AGENT_EOL } from '../lib/proto-detect';
 
 const props = defineProps<{
   nodes: AgentNode[]; // 🎯 完美恢复原厂设置，不需要在 Props 里杂糅任何中转变量
@@ -32,7 +32,9 @@ defineEmits<{
   (e: 'update-agent', id: string): void;
 }>();
 
+// 📱 触屏设备禁用 hover 悬浮预览（tap 会误触且无法 hover 离开）
 const handleMouseEnter = (node: AgentNode) => {
+  if (isTouch.value) return;
   if (showPreview.value) hoveredNode.value = node;
 };
 const handleMouseLeave = () => {
@@ -100,11 +102,11 @@ const getShortStatus = (status?: string): string => {
                 <span v-else>🌍</span>
               </span>
               <span class="node-name-text" :title="node.name">{{ node.name }}</span>
-              <!-- ⚠️ LEGACY_AGENT_SUPPORT（0.6.0 移除）：旧版 agent 提示角标 -->
+              <!-- 旧版 agent 提示角标：该代际协议已停止支持，节点无法连接，仅作手动升级指引 -->
               <span
                 v-if="isLegacyAgent(node)"
                 class="legacy-agent-chip"
-                :title="`旧版 agent（<0.4.8），面板 ${LEGACY_AGENT_EOL} 起将不再支持，请升级`"
+                title="旧版 Agent（≤0.4.7）：面板 0.6.0 起已停止支持且无法连接，请手动升级 Agent 至 0.4.8 以上"
               >旧版</span>
             </div>
           </td>
@@ -209,7 +211,9 @@ const getShortStatus = (status?: string): string => {
 /* 保持您原本完美的样式不动 */
 .node-table-wrapper {
   width: 100%;
-  overflow: hidden;
+  /* 窄屏兜底：列宽刚性（fixed 布局 + 像素列），容器放不下时横向滚动而不是裁切内容 */
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
   background: var(--card, #ffffff);
   border: 1px solid var(--border, #e2e8f0);
   border-radius: 14px;
@@ -307,7 +311,7 @@ const getShortStatus = (status?: string): string => {
 }
 .status-chip.online { background: var(--chip-online-bg); border-color: var(--chip-online-border); color: var(--chip-online-text); }
 
-/* ⚠️ LEGACY_AGENT_SUPPORT（0.6.0 移除）：旧版 agent 提示角标（节点名称后，不换行） */
+/* 旧版 agent 提示角标（节点名称后，不换行）：该代际协议已停止支持、无法连接 */
 .legacy-agent-chip {
   flex-shrink: 0;
   white-space: nowrap;

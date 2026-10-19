@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { useNodes } from '../composables/useNodes';
 import { showPreview, isPersistent, savePreviewSettings } from '../composables/usePreview';
+import { isMobile } from '../composables/useViewport';
 
 const { filterStatus, sortKey, sortOrder, viewMode, keepIpInfo, searchQuery, loading } = useNodes();
 
@@ -37,7 +38,8 @@ const handlePreviewChange = () => {
       </div>
     </div>
 
-    <div class="tool-group">
+    <!-- 📱 移动端只保留卡片视图，切换控件整体隐藏（NodeList 渲染层同步回落卡片） -->
+    <div v-if="!isMobile" class="tool-group">
       <span class="label">视图:</span>
       <div class="segmented-control">
         <button data-ai-id="ai-view-card" :class="{ active: viewMode === 'card' }" @click="viewMode = 'card'">🎴 卡片</button>
@@ -62,9 +64,7 @@ const handlePreviewChange = () => {
         <input type="checkbox" data-ai-id="ai-filter-keepip" v-model="keepIpInfo" />
         保留IP信息
       </label>
-    </div>
-
-    <div class="tool-group">
+      <!-- 🔃 与保留IP信息同组紧排：作为一个整体参与换行，窄屏不会被拆到下一行留空 -->
       <button
         class="sync-btn"
         data-ai-id="ai-filter-sync-all"
@@ -76,7 +76,8 @@ const handlePreviewChange = () => {
       </button>
     </div>
 
-    <div class="tool-group settings">
+    <!-- 📱 移动端隐藏入口：hover 悬浮预览是纯鼠标交互，触屏上不使用该显示逻辑（NodePreview 渲染层同步禁用） -->
+    <div v-if="!isMobile" class="tool-group settings">
       <label class="checkbox-label">
         <input type="checkbox" data-ai-id="ai-filter-preview" v-model="showPreview" @change="handlePreviewChange" />
         显示预览
@@ -218,6 +219,24 @@ const handlePreviewChange = () => {
   cursor: not-allowed;
 }
 
+/* 📱 触屏适配：搜索框弹性伸缩、触控目标放大 */
+@media (pointer: coarse) {
+  .search-input {
+    flex: 1 1 150px;
+    min-width: 0;
+    width: auto;
+    height: 40px;
+  }
+  .order-btn,
+  .sync-btn {
+    width: 40px;
+    height: 40px;
+  }
+  .segmented-control button {
+    padding: 8px 14px;
+  }
+}
+
 /* 复选框样式 */
 .checkbox-label {
   display: flex;
@@ -240,6 +259,12 @@ const handlePreviewChange = () => {
 }
 
 @media (max-width: 768px) {
+  /* 📱 分组从左依次紧排（原 space-between 会把 🔃 与保留IP信息之间撑出大片留空） */
+  .filter-sort-bar {
+    justify-content: flex-start;
+    gap: 12px 14px;
+    padding: 10px 14px;
+  }
   .settings {
     margin-left: 0;
     border-left: none;

@@ -34,6 +34,16 @@ export interface AgentNode {
   flag?: string; // 国旗码（两位大写，如 US / DE），持久化后刷新可免请求
   onetimeTasks?: string[];
   cronTasks?: Record<string, string>;
+  // 🚪 「停用仓库」（面板本地语义，节点永不感知）：onetimeTasks/cronTasks 两张表只装启用任务，
+  //    停用 = 条目移入仓库并按现有链路推送剔除后的整表（节点侧任务从此不存在）；
+  //    守护进程丢失回灌与离线待同步推的同样是启用表 → 仓库内容不会被误恢复到节点。
+  //    与启用表同构、随节点对象走云同步/备份；undefined = 仓库为空（旧数据零迁移）。
+  disabledOnetimeTasks?: string[];
+  disabledCronTasks?: Record<string, string>;
+  // 🔁 本地任务改动待同步标记：主机离线时的任务增删改先落本地并置位，
+  //    TaskManager 下次握手成功后自动推送至主机并清除。
+  //    设备本地状态：不纳入 nodeStableSignature 比对，云同步打包时剥离
+  tasksPendingSync?: boolean;
   Encryption?: boolean;
   forceNoiseWss?: boolean;
   incognitoMode?: boolean; // 无痕模式：开启时不将终端历史命令写入磁盘

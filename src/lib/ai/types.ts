@@ -1,6 +1,8 @@
 // src/lib/ai/types.ts
 // AI 助手共享类型与配置存取（脑/眼/手三方共用的最小契约）
 
+import { scheduleConfigSync } from '../config-sync-scheduler';
+
 /** AI 助手配置（localStorage: kisama_ai_config） */
 export interface AiConfig {
   /** OpenAI 兼容接口地址，如 https://api.deepseek.com/v1 */
@@ -38,6 +40,8 @@ export function loadAiConfig(): AiConfig | null {
 
 export function saveAiConfig(config: AiConfig) {
   localStorage.setItem(AI_CONFIG_KEY, JSON.stringify(config));
+  // ☁️ AI 接口配置属用户配置意图（kisama_ai_config 进同步包 extraStorage）→ 数秒内上云
+  scheduleConfigSync('ai-config');
 }
 
 /** 智能体可执行的单个动作（手词表） */
@@ -47,7 +51,7 @@ export type AiAction =
   | { type: 'clear'; target: string; desc?: string }
   | { type: 'navigate'; panel: AiNavigatePanel; tab?: string; node?: string; target?: string; desc?: string }
   | { type: 'read'; target?: string; desc?: string }
-  | { type: 'theme'; mode: 'light' | 'dark'; desc?: string }
+  | { type: 'theme'; mode: 'light' | 'dark' | 'auto'; desc?: string }
   | { type: 'wait'; ms?: number; desc?: string }
   | { type: 'answer'; text: string; desc?: string }
   | { type: 'api'; name: string; args?: Record<string, any>; desc?: string };

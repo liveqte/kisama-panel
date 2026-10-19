@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { computed, inject, type Ref } from 'vue';
+import { computed, inject, ref, watch, nextTick, onMounted, onBeforeUnmount, type Ref } from 'vue';
 import type { AgentNode } from '../types';
 import { hoveredNode, showPreview, isPersistent } from '../composables/usePreview';
+// 📱 触屏设备禁用 hover 悬浮预览（tap 会误触且无法 hover 离开）
+import { isTouch } from '../composables/useViewport';
 import {
   isPhpNode, isLegacyAgent, hasAiAutomation, hasArgoTunnel,
   formatRelativeTime, getOsIcon, formatArch
 } from '../lib/node-meta';
-import { LEGACY_AGENT_EOL } from '../lib/proto-detect';
 
 const handleMouseEnter = () => {
+  if (isTouch.value) return;
   if (showPreview.value) {
     hoveredNode.value = props.node;
   }
@@ -50,10 +52,96 @@ const displayIpv6 = computed(() => {
   if (!ipv6) return "None";
   const lower = ipv6.toLowerCase();
   if (lower.startsWith('fe') || lower.startsWith('fd') || lower.startsWith('fc')) {
-    return "None"; 
+    return "None";
   }
   return ipv6;
 });
+
+// ===== 📱 功能按钮溢出收纳 =====
+// 卡片宽度不足以平铺全部功能按钮时，放不下的收进「更多」菜单，避免按钮溢出卡片边界。
+// 按钮宽度由 CSS 固定（桌面 32px / 触屏 40px），无需逐个测量，只需测容器可用宽度。
+const footerRef = ref<HTMLElement | null>(null);
+const adminRef = ref<HTMLElement | null>(null);
+const fitCount = ref(0);          // 前 N 个功能按钮直接显示，其余进「更多」
+const moreOpen = ref(false);
+
+// 功能按钮稳定顺序（与模板出现顺序一致；条件按钮按节点状态动态增减）
+const featureSeq = computed<string[]>(() => {
+  const seq = ['terminal'];
+  if (!isPhpNode(props.node)) seq.push('full-terminal');
+  seq.push('files');
+  if (!isPhpNode(props.node)) seq.push('tasks');
+  if (hasAiAutomation(props.node)) seq.push('ai');
+  if (hasArgoTunnel(props.node)) seq.push('argo');
+  seq.push('update');
+  return seq;
+});
+
+const hiddenFeatures = computed(() => new Set(featureSeq.value.slice(fitCount.value)));
+
+const measureFit = () => {
+  const footer = footerRef.value;
+  const admin = adminRef.value;
+  if (!footer || !admin) return;
+  const btnW = isTouch.value ? 40 : 32;
+  const gap = 4;
+  // 可用宽度 = 卡片脚部宽度 - 管理按钮组 - 组间距
+  const available = footer.clientWidth - admin.offsetWidth - 8;
+  const n = featureSeq.value.length;
+  // 全部放得下就不需要「更多」
+  if (n * btnW + (n - 1) * gap <= available) {
+    fitCount.value = n;
+    return;
+  }
+  // 逐个装填，始终为「更多」按钮预留一个位置
+  const moreW = btnW + gap;
+  let k = 0;
+  let acc = 0;
+  while (k < n) {
+    const need = k === 0 ? btnW : btnW + gap;
+    if (acc + need + moreW > available) break;
+    acc += need;
+    k++;
+  }
+  fitCount.value = k;
+};
+
+let fitObs: ResizeObserver | null = null;
+onMounted(() => {
+  nextTick(measureFit);
+  if (typeof ResizeObserver !== 'undefined' && footerRef.value) {
+    fitObs = new ResizeObserver(measureFit);
+    fitObs.observe(footerRef.value);
+  }
+});
+onBeforeUnmount(() => {
+  fitObs?.disconnect();
+  document.removeEventListener('click', closeMoreMenu);
+  document.removeEventListener('keydown', onMoreKeydown);
+});
+// 节点状态变化导致按钮增减（版本门控/ updating 态）或触屏切换（32↔40px）时重算
+// 💡 featureSeq computed 每次返回新数组（引用必变），改为按拼接内容比较：
+//    节点状态轮询回写任意字段都会重算 computed，按引用比较会每次触发 measureFit 强制布局
+watch([() => featureSeq.value.join('|'), isTouch], () => nextTick(measureFit));
+
+// 「更多」菜单开合：外点 / Esc 关闭
+const closeMoreMenu = () => { moreOpen.value = false; };
+const onMoreKeydown = (e: KeyboardEvent) => {
+  if (e.key === 'Escape') closeMoreMenu();
+};
+const toggleMoreMenu = () => {
+  moreOpen.value = !moreOpen.value;
+  if (moreOpen.value) {
+    // 延迟挂接，避免打开菜单的这次点击冒泡到 document 立即自关
+    setTimeout(() => {
+      document.addEventListener('click', closeMoreMenu);
+      document.addEventListener('keydown', onMoreKeydown);
+    }, 0);
+  } else {
+    document.removeEventListener('click', closeMoreMenu);
+    document.removeEventListener('keydown', onMoreKeydown);
+  }
+};
 </script>
 
 <template>
@@ -73,11 +161,11 @@ const displayIpv6 = computed(() => {
           <span v-else>🌍</span>
         </span>
         <h3 :title="node.name">{{ node.name }}</h3>
-        <!-- ⚠️ LEGACY_AGENT_SUPPORT（0.6.0 移除）：旧版 agent 提示角标 -->
+        <!-- 旧版 agent 提示角标：该代际协议已停止支持，节点无法连接，仅作手动升级指引 -->
         <span
           v-if="isLegacyAgent(node)"
           class="legacy-agent-chip"
-          :title="`该节点运行旧版 agent（<0.4.8），面板 ${LEGACY_AGENT_EOL} 起将不再支持，请升级 agent`"
+          title="旧版 Agent（≤0.4.7）：面板 0.6.0 起已停止支持且无法连接，请手动升级 Agent 至 0.4.8 以上"
         >旧版</span>
         <span class="domain-badge" :title="node.resolvedUrl ? `${node.domain} → ${node.resolvedUrl}` : node.domain">{{ node.domain }}</span>
       </div>
@@ -119,15 +207,15 @@ const displayIpv6 = computed(() => {
       </div>
     </div>
 
-    <div class="card-footer">
-      <!-- 💡 功能操作组 -->
+    <div class="card-footer" ref="footerRef">
+      <!-- 💡 功能操作组：宽度不足时放不下的按钮收进「更多」菜单（见 measureFit） -->
       <div class="feature-actions">
         <!-- 基础终端与文件管理，全语言通用保持保留 -->
-        <button class="feature-btn" data-ai-id="ai-nodecard-terminal" title="终端" @click="$emit('terminal', node.id)">🖥️</button>
+        <button v-if="!hiddenFeatures.has('terminal')" class="feature-btn" data-ai-id="ai-nodecard-terminal" title="终端" @click="$emit('terminal', node.id)">🖥️</button>
 
         <!-- 💡 ✨【核心修改点 1】：全功能终端按钮，若为 PHP 探针节点则直接隐藏 -->
         <button
-          v-if="!isPhpNode(node)"
+          v-if="!isPhpNode(node) && !hiddenFeatures.has('full-terminal')"
           class="feature-btn"
           data-ai-id="ai-nodecard-full-terminal"
           title="全功能终端"
@@ -136,11 +224,11 @@ const displayIpv6 = computed(() => {
           ✨
         </button>
 
-        <button class="feature-btn" data-ai-id="ai-nodecard-files" title="文件" @click="$emit('files', node.id)">📁</button>
+        <button v-if="!hiddenFeatures.has('files')" class="feature-btn" data-ai-id="ai-nodecard-files" title="文件" @click="$emit('files', node.id)">📁</button>
 
         <!-- 💡 ✨【核心修改点 2】：计划任务管理按钮，若为 PHP 探针节点则直接隐藏 -->
         <button
-          v-if="!isPhpNode(node)"
+          v-if="!isPhpNode(node) && !hiddenFeatures.has('tasks')"
           class="feature-btn"
           data-ai-id="ai-nodecard-tasks"
           title="任务"
@@ -151,7 +239,7 @@ const displayIpv6 = computed(() => {
 
         <!-- 💡 ✨【核心新增】：AI 自动化授权按钮，仅当代理版本 >= 0.4.3 时显示 -->
         <button
-          v-if="hasAiAutomation(node)"
+          v-if="hasAiAutomation(node) && !hiddenFeatures.has('ai')"
           class="feature-btn ai-prompt-btn"
           data-ai-id="ai-nodecard-ai"
           title="AI 自动化"
@@ -162,7 +250,7 @@ const displayIpv6 = computed(() => {
 
         <!-- 💡 🌐【核心新增】：内网映射（Argo 临时隧道）按钮，仅当版本 >= 0.4.5 且非 GO 版本时显示 -->
         <button
-          v-if="hasArgoTunnel(node)"
+          v-if="hasArgoTunnel(node) && !hiddenFeatures.has('argo')"
           class="feature-btn argo-tunnel-btn"
           data-ai-id="ai-nodecard-argo"
           title="内网映射"
@@ -172,6 +260,7 @@ const displayIpv6 = computed(() => {
         </button>
 
         <button
+          v-if="!hiddenFeatures.has('update')"
           class="feature-btn update-patch-btn"
           data-ai-id="ai-nodecard-update"
           :disabled="updatingNodeIds?.has(node.id)"
@@ -180,9 +269,29 @@ const displayIpv6 = computed(() => {
         >
           {{ updatingNodeIds?.has(node.id) ? '⏳' : '⬆️' }}
         </button>
+
+        <!-- 📱 「更多」收纳菜单：菜单项带文字标签（触屏无 tooltip），锚点用独立 -menu 后缀避免与主按钮重复 -->
+        <div v-if="hiddenFeatures.size > 0" class="more-wrap">
+          <button
+            class="feature-btn more-btn"
+            data-ai-id="ai-nodecard-more"
+            :class="{ active: moreOpen }"
+            title="更多操作"
+            @click.stop="toggleMoreMenu"
+          >⋯</button>
+          <div v-if="moreOpen" class="more-menu">
+            <button v-if="hiddenFeatures.has('terminal')" class="more-item" data-ai-id="ai-nodecard-menu-terminal" @click="moreOpen = false; $emit('terminal', node.id)"><span class="mi-icon">🖥️</span>终端</button>
+            <button v-if="hiddenFeatures.has('full-terminal')" class="more-item" data-ai-id="ai-nodecard-menu-full-terminal" @click="moreOpen = false; $emit('full-terminal', node.id)"><span class="mi-icon">✨</span>全功能终端</button>
+            <button v-if="hiddenFeatures.has('files')" class="more-item" data-ai-id="ai-nodecard-menu-files" @click="moreOpen = false; $emit('files', node.id)"><span class="mi-icon">📁</span>文件管理</button>
+            <button v-if="hiddenFeatures.has('tasks')" class="more-item" data-ai-id="ai-nodecard-menu-tasks" @click="moreOpen = false; $emit('tasks', node.id)"><span class="mi-icon">📋</span>计划任务</button>
+            <button v-if="hiddenFeatures.has('ai')" class="more-item" data-ai-id="ai-nodecard-menu-ai" @click="moreOpen = false; $emit('ai-prompt', node.id)"><span class="mi-icon">🤖</span>AI 自动化</button>
+            <button v-if="hiddenFeatures.has('argo')" class="more-item" data-ai-id="ai-nodecard-menu-argo" @click="moreOpen = false; $emit('argo-tunnel', node.id)"><span class="mi-icon">🌐</span>内网映射</button>
+            <button v-if="hiddenFeatures.has('update')" class="more-item" data-ai-id="ai-nodecard-menu-update" :disabled="updatingNodeIds?.has(node.id)" @click="moreOpen = false; $emit('update-agent', node.id)"><span class="mi-icon">{{ updatingNodeIds?.has(node.id) ? '⏳' : '⬆️' }}</span>更新代理</button>
+          </div>
+        </div>
       </div>
 
-      <div class="admin-actions">
+      <div class="admin-actions" ref="adminRef">
         <button class="action-btn" data-ai-id="ai-nodecard-refresh" @click="$emit('refresh', node.id)" :disabled="node.status === 'syncing'" title="刷新">🔄</button>
         <button class="action-btn" data-ai-id="ai-nodecard-edit" @click="$emit('edit', node.id)" title="编辑">✏️</button>
         <button class="action-btn danger" data-ai-id="ai-nodecard-delete" @click="$emit('delete', node.id)" title="删除">🗑️</button>
@@ -275,7 +384,7 @@ const displayIpv6 = computed(() => {
 }
 .status-chip.online { background: var(--chip-online-bg); border-color: var(--chip-online-border); color: var(--chip-online-text); }
 
-/* ⚠️ LEGACY_AGENT_SUPPORT（0.6.0 移除）：旧版 agent 提示角标（节点名称后，不换行） */
+/* 旧版 agent 提示角标（节点名称后，不换行）：该代际协议已停止支持、无法连接 */
 .legacy-agent-chip {
   flex-shrink: 0;
   white-space: nowrap;
@@ -388,6 +497,13 @@ const displayIpv6 = computed(() => {
   background: var(--btn-bg);
   border-color: var(--primary);
 }
+/* 📱 触屏设备：图标按钮放大到 40px 触控目标 */
+@media (pointer: coarse) {
+  .feature-btn {
+    width: 40px;
+    height: 40px;
+  }
+}
 /* 对齐高亮更新色调 */
 .feature-btn.update-patch-btn:hover:not(:disabled) {
   border-color: #059669;
@@ -405,6 +521,45 @@ const displayIpv6 = computed(() => {
   opacity: 0.45;
   cursor: not-allowed;
 }
+
+/* 📱 「更多」收纳菜单：从按钮上方弹出（footer 在卡片底部，向上不遮下一张卡） */
+.more-wrap { position: relative; flex-shrink: 0; }
+.more-btn.active {
+  background: var(--btn-bg);
+  border-color: var(--primary);
+}
+.more-menu {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  min-width: 168px;
+  background: var(--card);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: var(--shadow-lg);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  z-index: 40;
+}
+.more-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: none;
+  background: transparent;
+  color: var(--text-soft);
+  padding: 10px 12px;
+  border-radius: 8px;
+  font-size: 0.9rem;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+  transition: background 0.15s;
+}
+.more-item:hover:not(:disabled) { background: var(--surface-3); color: var(--text); }
+.more-item:disabled { opacity: 0.45; cursor: not-allowed; }
+.mi-icon { font-size: 1rem; flex-shrink: 0; }
 
 .admin-actions { display: flex; gap: 4px; }
 .action-btn {
@@ -433,4 +588,11 @@ const displayIpv6 = computed(() => {
   border-color: var(--chip-offline-border);
 }
 .action-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+/* 📱 触屏：管理按钮同步 40px 触控目标（溢出计算已按此宽度预留） */
+@media (pointer: coarse) {
+  .action-btn {
+    width: 40px;
+    height: 40px;
+  }
+}
 </style>

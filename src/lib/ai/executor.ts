@@ -14,6 +14,7 @@ import { useRecycleBin } from '../../composables/useRecycleBin';
 import { useNotificationCenter } from '../../composables/useNotificationCenter';
 import { injectCustomStyle, injectCustomScript } from '../runtime-inject';
 import { readProxyConfig, probeDomains } from '../proxy-health';
+import { scheduleConfigSync } from '../config-sync-scheduler';
 
 const MAX_PLAN_STEPS = 12;
 const STEP_DELAY_MS = 280;
@@ -194,11 +195,13 @@ async function abortableSleep(ms: number) {
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  // 💡 timer 落引用，p 胜出时 finally 清理：避免每步动作遗留一个最长 180s 的悬挂 timer
+  let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
-    p,
-    new Promise<T>((_, reject) =>
-      setTimeout(() => reject(new Error(`动作超时(${Math.round(ms / 1000)}s): ${label}`)), ms)
-    ),
+    p.finally(() => clearTimeout(timer)),
+    new Promise<T>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`动作超时(${Math.round(ms / 1000)}s): ${label}`)), ms);
+    }),
   ]);
 }
 
@@ -347,7 +350,7 @@ function readElementGeometry(el: Element): string {
 }
 
 /** read 的完整输出：几何（含 bg-color 等样式证据）在前 + 文本在后。
- *  顺序是硬约束：观察回传有 300 字符截断（observedForReport），文本（如整个节点列表）
+ *  顺序是硬约束：观察回传有截断（observCap——read 属 300 字符档），文本（如整个节点列表）
  *  轻松吃满配额把 bg-color 挤进截断区，模型就永远看不到样式证据 → 盲改样式静默失败。 */
 function readElement(el: Element): string {
   const masked = maskSensitiveValue(el);
@@ -623,8 +626,13 @@ async function apiUpdateProxyPool(args: Record<string, any>): Promise<AiActionRe
   let healthy = (Array.isArray(prev.healthyDomains) ? prev.healthyDomains : []).filter(d => domains.includes(d));
   const nextEnabled = enabled ?? !!prev.enabled;
   const nextAllSites = allSites ?? !!prev.allSites;
-  const writeCfg = () => localStorage.setItem('kisama_proxy_config',
-    JSON.stringify({ enabled: nextEnabled, allSites: nextAllSites, domains, healthyDomains: healthy }));
+  const writeCfg = () => {
+    localStorage.setItem('kisama_proxy_config',
+      JSON.stringify({ enabled: nextEnabled, allSites: nextAllSites, domains, healthyDomains: healthy }));
+    // ☁️ AI 增删中转站属配置意图 → 数秒内上云（防抖自动合并探测后的第二次回写；
+    // 探活运行时路径 proxy-health.ts 的回写不触发）
+    scheduleConfigSync('ai-proxy-pool');
+  };
   writeCfg();
 
   let degradeNote = '';
@@ -743,6 +751,8 @@ function readCustom(key: string): string {
 
 function writeCustom(key: string, value: string) {
   localStorage.setItem(key, value);
+  // ☁️ AI 写自定义样式/脚本属配置意图（kisama_custom_style/script 进同步包）→ 数秒内上云
+  scheduleConfigSync('ai-custom-written');
 }
 
 /**
@@ -1129,7 +1139,7 @@ async function runAction(action: AiAction): Promise<AiActionResult> {
       const bridge = getAiBridge();
       if (!bridge) throw new Error('面板尚未完成初始化');
       bridge.setTheme(action.mode);
-      return { ok: true, observed: `已切换到${action.mode === 'dark' ? '深色' : '浅色'}模式` };
+      return { ok: true, observed: `已切换到${action.mode === 'dark' ? '深色' : action.mode === 'auto' ? '自动' : '浅色'}模式` };
     }
     case 'wait': {
       await abortableSleep(Math.min(Math.max(action.ms ?? 600, 0), 3000));
@@ -1168,7 +1178,7 @@ export function describeAction(action: AiAction): string {
       return `打开 ${a.panel}`;
     }
     case 'read': return `读取 ${a.target || '当前状态'}`;
-    case 'theme': return `切换到${a.mode === 'dark' ? '深色' : '浅色'}模式`;
+    case 'theme': return `切换到${a.mode === 'dark' ? '深色' : a.mode === 'auto' ? '自动' : '浅色'}模式`;
     case 'wait': return `等待 ${a.ms ?? 600}ms`;
     case 'answer': return `💬 回复用户`;
     case 'api': {
@@ -1195,7 +1205,7 @@ const UI_TOOL_BUILDERS: Record<string, (args: Record<string, any>) => AiAction> 
     ...(a?.node ? { node: String(a.node) } : {}),
     ...(a?.target ? { target: String(a.target) } : {}),
   }),
-  theme: (a) => ({ type: 'theme', mode: a?.mode === 'dark' ? 'dark' : 'light' }),
+  theme: (a) => ({ type: 'theme', mode: a?.mode === 'dark' ? 'dark' : a?.mode === 'auto' ? 'auto' : 'light' }),
   wait: (a) => ({ type: 'wait', ms: Math.min(Math.max(Number(a?.ms) || 600, 0), 3000) }),
 };
 

@@ -1,7 +1,7 @@
 // src/lib/generate_key.ts
 import { secp256k1 } from '@noble/curves/secp256k1';
 import { p256 } from '@noble/curves/nist.js';
-import { b64ToBytes, bytesToB64, bytesToHex } from './b64';
+import { b64ToBytes, bytesToB64, bytesToHex, hexToBytes } from './b64';
 
 export interface ProxyKeys {
   controlEcdsaPrivate: string;
@@ -80,9 +80,17 @@ export async function generateProxyKeys(): Promise<ProxyKeys> {
 // ============================================================================
 
 /**
- * 💡 从填入的 ECDSA (P-256) PKCS#8 私钥 PEM 中，安全换算出标准 SPKI 公钥 PEM
+ * 💡 从填入的 ECDSA (P-256) 私钥中，安全换算出标准 SPKI 公钥 PEM
+ * 输入兼容 64 位 hex 短格式标量（tempkey?format=short）与 PKCS#8 PEM
  */
 export async function deriveEcdsaPublicKey(privateKeyPem: string): Promise<string> {
+  // 0. 短格式直取：64 位 hex 标量（须先于 Base64 判定——hex 字符均为合法 base64 字符）
+  const noPrefix = privateKeyPem.trim().replace(/^0x/i, '');
+  if (/^[0-9a-fA-F]{64}$/.test(noPrefix)) {
+    const pubUncompressed = p256.getPublicKey(hexToBytes(noPrefix), false);
+    return publicKeyToSpkiPem(pubUncompressed);
+  }
+
   // 1. 剥离 PEM 头部外壳，提取纯 Base64 文本
   const b64 = privateKeyPem
     .replace(/-----\s*BEGIN[^-]*-----\s*/, '')

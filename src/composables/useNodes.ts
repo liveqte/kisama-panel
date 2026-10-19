@@ -2,16 +2,20 @@
 import { ref, computed, watch, type Ref } from 'vue'; // ✨ 引入 watch 监听器
 import { AgentClient, createClientForNode, effectiveNodeDomain, type BaseInfo } from '../lib/agent-client';
 import { isShzDomain, resolveShzTarget } from '../lib/shz-resolver';
-import { withRetry } from '../lib/retry';
+import { clearNodeBackoff } from '../lib/node-backoff';
+import { withRetry, mapWithConcurrency } from '../lib/retry';
 import { probeProxyPoolHealth } from '../lib/proxy-health';
 import { fetchIpMeta, fetchFlag, type IpType } from '../lib/check_iptype';
 import type { AgentNode, NodeRelayMode } from '../types';
 import { nodeStableSignature } from '../lib/node-stable';
+import { tombstoneDeletionFor, type Tombstone } from '../lib/node-tombstone';
+import { scheduleConfigSync } from '../lib/config-sync-scheduler';
 import { useRecycleBin } from './useRecycleBin';
 
 /**
  * 🚩 国旗状态统一入口：传入节点列表 ref，返回 Record<nodeId, flag> 响应式映射。
- * 💡 勾选「保留IP信息」且 flag 与 ipType 均已持久化时直接复用，刷新后不再重复请求；
+ * 💡 flag 与 ipType 均已持久化时直接复用节点自身情报，刷新后不再重复请求
+ *    （未勾选「保留IP信息」时，同步链路每轮 force 重探会回写 node.flag，复用即最新值）；
  *    探测结果经由模块级缓存（check_iptype）在 Card/Table 两种视图间共享，
  *    由 NodeList 层调用一次后以 prop 下发，组件自身不再各自探测
  */
@@ -20,7 +24,11 @@ export function useFlagStatuses(nodes: Ref<AgentNode[]>) {
 
   const updateAll = () => {
     nodes.value.forEach(async (node) => {
-      if (keepIpInfo.value && node.flag && node.ipType) {
+      // 💡 flag 与 ipType 均已持久化时复用节点自身情报：
+      //    勾选「保留IP信息」本就不重探；未勾选时 syncNodeBaseInfo 每轮同步都会
+      //    force 重探并回写 node.flag，此处复用即为最新值——若改走 fetchFlag
+      //    会命中 flagCache 里的旧国旗，把同步刚刷新的 flag 又覆盖回旧值
+      if (node.flag && node.ipType) {
         flagStatuses.value[node.id] = node.flag;
         return;
       }
@@ -56,7 +64,11 @@ const VIEW_MODE_KEY = 'agent_view_mode';
 const viewMode = ref<'card' | 'table'>((localStorage.getItem(VIEW_MODE_KEY) as any) || 'table');
 
 // 💡 3. 监听并自动存入 localStorage
-watch(viewMode, (newVal) => localStorage.setItem(VIEW_MODE_KEY, newVal));
+// ☁️ 视图偏好也进同步包（extraStorage），用户切换后数秒内上云漫游到其他设备
+watch(viewMode, (newVal) => {
+  localStorage.setItem(VIEW_MODE_KEY, newVal);
+  scheduleConfigSync('view-mode');
+});
 
 const nodes = ref<AgentNode[]>([]);
 const loading = ref(false);
@@ -79,9 +91,11 @@ const keepIpInfo = ref<boolean>(
     ? (localStorage.getItem('agent_keep_ip_type') === null ? true : localStorage.getItem('agent_keep_ip_type') === 'true')
     : localStorage.getItem(KEEP_IP_INFO_KEY) === 'true'
 );
-watch(keepIpInfo, (newVal) =>
-  localStorage.setItem(KEEP_IP_INFO_KEY, newVal ? 'true' : 'false')
-);
+watch(keepIpInfo, (newVal) => {
+  localStorage.setItem(KEEP_IP_INFO_KEY, newVal ? 'true' : 'false');
+  // ☁️ 偏好键进同步包（extraStorage），用户切换后数秒内上云漫游
+  scheduleConfigSync('keep-ip-info');
+});
 const sortOrder = ref<'asc' | 'desc'>(
   (localStorage.getItem(SORT_ORDER_KEY) as any) || 'desc'     // 默认倒序
 );
@@ -89,14 +103,33 @@ const sortOrder = ref<'asc' | 'desc'>(
 // 🔍 新增：节点快捷搜索关键词（名称 / 域名 / IP）
 const SEARCH_KEY = 'agent_search_query';
 const searchQuery = ref(localStorage.getItem(SEARCH_KEY) || '');
-watch(searchQuery, (newVal) => localStorage.setItem(SEARCH_KEY, newVal));
+// 💡 每击键同步写 localStorage 是同步 IO：尾沿防抖把连续输入合并为一次落盘
+let _searchPersistTimer: ReturnType<typeof setTimeout> | null = null;
+watch(searchQuery, (newVal) => {
+  if (_searchPersistTimer) clearTimeout(_searchPersistTimer);
+  _searchPersistTimer = setTimeout(() => {
+    _searchPersistTimer = null;
+    localStorage.setItem(SEARCH_KEY, newVal);
+  }, 300);
+});
 
 // ========================================================
 // 2. ✨ 新增：使用全局 watch 自动将状态同步到 localStorage
+//    ☁️ 筛选/排序属于用户偏好（进同步包 extraStorage），变更数秒内上云；
+//    searchQuery 是会话态（已移出同步包）明确不触发
 // ========================================================
-watch(filterStatus, (newVal) => localStorage.setItem(FILTER_STATUS_KEY, newVal));
-watch(sortKey, (newVal) => localStorage.setItem(SORT_KEY_KEY, newVal));
-watch(sortOrder, (newVal) => localStorage.setItem(SORT_ORDER_KEY, newVal));
+watch(filterStatus, (newVal) => {
+  localStorage.setItem(FILTER_STATUS_KEY, newVal);
+  scheduleConfigSync('filter-status');
+});
+watch(sortKey, (newVal) => {
+  localStorage.setItem(SORT_KEY_KEY, newVal);
+  scheduleConfigSync('sort-key');
+});
+watch(sortOrder, (newVal) => {
+  localStorage.setItem(SORT_ORDER_KEY, newVal);
+  scheduleConfigSync('sort-order');
+});
 
 
 interface GlobalConfig {
@@ -135,6 +168,8 @@ function loadGlobalConfig() {
 function saveGlobalConfig(config: GlobalConfig) {
   globalConfig.value = config;
   localStorage.setItem(GLOBAL_CONFIG_KEY, JSON.stringify(config));
+  // ☁️ 全局密钥是同步配置的一部分 → 数秒内上云（云同步应用链路处于抑制窗口内）
+  scheduleConfigSync('global-config');
 }
 
 // ========================================================
@@ -147,6 +182,12 @@ const loadFromStorage = () => {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     const list: AgentNode[] = raw ? JSON.parse(raw) : [];
+    // 🔄 启动归一化：上次会话遗留的「同步中」是探测中断的残影（如关页时
+    //    flushPersist 恰好抓到探测中态），落库即离线——syncing 期间刷新按钮
+    //    被禁用，不归一化用户将无法自救，UI 永久卡在「同步中」
+    list.forEach((n) => {
+      if (n.status === 'syncing') n.status = 'offline';
+    });
     // 🏠 未勾选「保留IP信息」时：刷新后清空所有节点的 ipType 与国旗 flag，
     // 下次同步/渲染时重新走一体化探测接口获取
     if (!keepIpInfo.value) {
@@ -270,11 +311,23 @@ export function useNodes() {
     loading.value = true;
     error.value = null;
 
-    updateNode(id, { status: 'syncing' });
+    updateNodeRuntime(id, { status: 'syncing' });
 
-    // 💡 刷新前先做一轮中转探测，刷新 healthyDomains 绿灯池，避免抽中离线中转
-    // 冷却期/single-flight 保证并发调用只真正探测一轮
-    await probeProxyPoolHealth();
+    // 🐘 PHP 转发域名节点（域名带 # 隔断，形如 https://front.host/#target.host/k.php）
+    //    已完成一次反代、不再接受第二层中转（与 AgentClient.isPhpProxyNode 同判据），
+    //    永远不会走中转池 —— 即使全局中转开启也跳过 {中转站}/kisamaproxy/... 探活，
+    //    单点刷新此类节点时省掉一次无意义的探测请求
+    if (!effectiveNodeDomain(nodes.value.find(n => n.id === id)!).includes('#')) {
+      // 💡 刷新前先做一轮中转探测，刷新 healthyDomains 绿灯池，避免抽中离线中转
+      // 冷却期/single-flight 保证并发调用只真正探测一轮
+      // 🛡️ 独立兜底：池探测自身异常不允许打断置态流水线——它位于 try 块之外，
+      //    一旦 reject 节点将永久滞留 syncing（此时刷新按钮禁用，用户无法自救）
+      try {
+        await probeProxyPoolHealth();
+      } catch (e) {
+        console.warn('[Sync] 中转池健康探测异常（不影响本次节点同步）:', e);
+      }
+    }
 
     try {
       const currentNode = nodes.value.find(n => n.id === id)!;
@@ -288,7 +341,7 @@ export function useNodes() {
         try {
           const resolvedUrl = await resolveShzTarget(currentNode.domain);
           if (resolvedUrl !== currentNode.resolvedUrl) {
-            updateNode(id, { resolvedUrl });
+            updateNodeRuntime(id, { resolvedUrl });
             // updateNode 会替换数组元素，currentNode 引用已陈旧，改用最新节点建连
             syncTargetNode = nodes.value.find(n => n.id === id)!;
           }
@@ -316,16 +369,16 @@ export function useNodes() {
       }
       
       // 💡 ✨ 3.【核心第三道防线：Session Key 安全门禁】
-      // 即使返回了合法 JSON，只要 session_key 为空、不存在或为 null，
-      // 立刻阻断连接放行，按 x-encrypted 模式头规范 (docs/API.MD 第十节) 区分失败原因：
-      //   - x-encrypted: false → 旧版违规实现（规范下 DEBUG 节点必带 session_key）
-      //   - 头缺失/其他 → 生产模式验签未通过（ECDSA 签名被拒或 ECIES 密钥不匹配）
-      // 两者均自动分流进入 error (ERR) 状态
+      // session_key 为空时按 x-encrypted 模式头规范 (docs/API.MD 第十节) 区分处置：
+      //   - x-encrypted: false（doFetch 已置位 isPlaintextMode）→ DEBUG 模式，认证形同虚设，
+      //     节点判定为在线：session_key 允许缺失（部分实现 DEBUG 下下发 null），放行并告警
+      //   - x-encrypted: plain（isPlainAuthMode）→ 生产明文认证模式（PHP 独有）：服务端
+      //     恒不下发 session_key（请求/响应均明文、ECDSA 验签照常），缺失属正常，放行并告警
+      //   - 头缺失/其他 → 生产模式验签未通过（ECDSA 签名被拒或 ECIES 密钥不匹配）→ 阻断为 error
       if (!baseinfo || !baseinfo.session_key) {
-          if (client.isPlaintextMode) {
-              throw new Error('节点响应携带 x-encrypted: false 却缺失 session_key：旧版违规实现，请升级代理端 (密钥配置/Crypto 异常)');
+          if (!client.isPlaintextMode && !client.isPlainAuthMode) {
+              throw new Error('验签失败：ECDSA 签名未通过或 ECIES 密钥配置不匹配 (密钥配置/Crypto 异常)');
           }
-          throw new Error('验签失败：ECDSA 签名未通过或 ECIES 密钥配置不匹配 (密钥配置/Crypto 异常)');
       }
 
       // 🌟 x-encrypted 模式头规范：DEBUG 模式节点（x-encrypted: false）认证形同虚设，
@@ -334,10 +387,10 @@ export function useNodes() {
           console.warn(`[Sync] 节点「${currentNode.name}」处于 DEBUG 模式：认证已关闭，凭据经 baseinfo 明文下发，请尽快关闭 DEBUG`);
       }
 
-      // 🌟 生产明文认证模式（PHP 独有，x-encrypted: plain）：响应 body 明文（请求仍 AES 加密），
-      // 连接放行但提醒确保 HTTPS 链路（机密性由 TLS 承担）
+      // 🌟 生产明文认证模式（PHP 独有，x-encrypted: plain）：请求/响应 body 均明文（仅 ECDSA 签名认证），
+      // 服务端恒不下发 session_key —— 连接放行但提醒确保 HTTPS 链路（机密性由 TLS 承担）
       if (client.isPlainAuthMode) {
-          console.warn(`[Sync] 节点「${currentNode.name}」处于生产明文认证模式 (x-encrypted: plain)：响应 body 未加密，请确保节点走 HTTPS 链路`);
+          console.warn(`[Sync] 节点「${currentNode.name}」处于生产明文认证模式 (x-encrypted: plain)：请求/响应均明文直发（无 session_key，ECDSA 签名照常），请确保节点走 HTTPS 链路`);
       }
       
       // 🎯 【优化：仅当 IP 首次出现或发生变化时才请求 ISP 情报，减少 API 调用】
@@ -359,8 +412,11 @@ export function useNodes() {
         try {
           // 🌐 一体化情报探测（api.iping.cc → 国家不足时 api.country.is 兜底）：国旗 + ipType 同请求获取
           // 全部失败保底 'unknown'，绝不默认为 isp
+          // 🏠 未勾选「保留IP信息」时 force 绕过模块级缓存强制重探：单点手动刷新、
+          //    批量同步与定时任务（task-daemon）均汇聚于本函数，不 force 的话
+          //    探测结果会被首次探测的永久缓存锁死，去掉保留IP信息也拿不到新 IP 类型
           const ipv4 = baseinfo.ipv4 as string;
-          const meta = await fetchIpMeta(ipv4);
+          const meta = await fetchIpMeta(ipv4, !keepIpInfo.value);
           fetchedIpType = meta?.ipType ?? 'unknown';
           if (meta?.country) fetchedFlag = meta.country.toUpperCase();
         } catch (e) {
@@ -369,13 +425,17 @@ export function useNodes() {
       }
 
       // 4. 唯有通过全部安全防线，才允许标记为 online (ON)
-      updateNode(id, {
+      updateNodeRuntime(id, {
         baseinfo,
         lastConnected: Date.now(),
         status: 'online',
         flag: fetchedFlag,
         ipType: fetchedIpType
       });
+
+      // ✅ 同步成功即清 daemon 退避：单点刷新/全部同步/AI 触发等任一入口成功，
+      //    下一轮自动调度都不再跳过该节点（退避只应拦死节点，不拦已恢复的节点）
+      clearNodeBackoff(id);
 
       return baseinfo;
     } catch (err: any) {
@@ -389,11 +449,11 @@ export function useNodes() {
         err.statusCode === 500; 
 
       if (isCryptoOrConfigError) {
-        updateNode(id, { status: 'error' }); 
+        updateNodeRuntime(id, { status: 'error' });
       } else {
         // 🌟 上方抛出的“隧道断开(Missing arch)”由于不带密匙敏感字，会稳稳地掉进这里，
         // 将节点状态完美、准确地回写更新为 'offline'。
-        updateNode(id, { status: 'offline' }); 
+        updateNodeRuntime(id, { status: 'offline' });
       }
       throw err;
     } finally {
@@ -423,6 +483,7 @@ export function useNodes() {
 
     nodes.value.push(newNode);
     saveToStorage();
+    scheduleConfigSync('node-added');
 
     await syncNodeBaseInfo(newNode.id).catch(() => {
       const idx = nodes.value.findIndex(n => n.id === newNode.id);
@@ -437,6 +498,22 @@ export function useNodes() {
     if (idx === -1) return false;
     nodes.value[idx] = { ...nodes.value[idx], ...updates, updatedAt: Date.now() };
     saveToStorage();
+    // ☁️ 配置类变更（编辑/任务等）→ 数秒内上云（调度器防抖；云同步应用期间被抑制）
+    scheduleConfigSync('node-updated');
+    return true;
+  };
+
+  // 运行时态更新：探测心跳/中转解析/IP 情报等只改易变缓存字段（status/baseinfo/
+  // lastConnected/flag/ipType/resolvedUrl），刻意不刷新 updatedAt —— 该字段的语义是
+  // 「用户配置最后修改时间」，是节点域 LWW 与删除墓碑的裁决依据：心跳若刷新它，
+  // 他机的真实配置编辑会被判旧，A 端的删除墓碑会被 B 端心跳刷出来的时间戳反超
+  // （节点复活、删除逆转），且同步账本每轮探测后都会误判"本机有改动"。
+  // 易变字段本就不参与 nodeStableSignature 比对，不刷新时间戳也不会引发同步风暴
+  const updateNodeRuntime = (id: string, updates: Partial<AgentNode>) => {
+    const idx = nodes.value.findIndex(n => n.id === id);
+    if (idx === -1) return false;
+    nodes.value[idx] = { ...nodes.value[idx], ...updates };
+    saveToStorage();
     return true;
   };
 
@@ -447,6 +524,9 @@ export function useNodes() {
     if (node) moveToRecycleBin(node);
     nodes.value = nodes.value.filter(n => n.id !== id);
     saveToStorage();
+    // ☁️ 删除（移入回收站）立即上云：墓碑越早上云，其他机器越早收敛、
+    // 复活窗口越小
+    scheduleConfigSync('node-deleted');
   };
 
   // ♻️ 从回收站恢复节点（由 RecycleBin 组件与 takeFromRecycleBin 配对编排）
@@ -456,6 +536,7 @@ export function useNodes() {
     // 置为离线，避免携带冻结前的陈旧在线状态造成假绿灯
     nodes.value.push({ ...rest, status: 'offline', updatedAt: Date.now() });
     saveToStorage();
+    scheduleConfigSync('node-restored');
     return true;
   };
 
@@ -514,28 +595,36 @@ export function useNodes() {
 
     // 💡 全部同步前只做一轮中转探测，刷新绿灯池后再批量分发；
     // syncNodeBaseInfo 内部的探测因冷却期/single-flight 复用本轮结果，不会逐节点重复请求
-    await probeProxyPoolHealth();
+    // 🐘 整表全是 PHP 转发域名节点（带 # 隔断，不走中转）时跳过，一个探活请求都不发
+    if (nodes.value.some(n => !effectiveNodeDomain(n).includes('#'))) {
+      await probeProxyPoolHealth();
+    }
 
-    const syncWithRetry = (id: string) => {
-      const node = nodes.value.find(n => n.id === id);
-      return withRetry(() => syncNodeBaseInfo(id), {
-        retries: 1,
-        onRetry: () => console.warn(`[Sync Retry] 节点“${node?.name || id}”首次同步失败，正在尝试立刻重试...`),
-      }).catch((secondErr) => {
-        console.error(`[Sync Failed] 节点“${node?.name || id}”二次重试依旧失败，已彻底放弃。`);
-        throw secondErr;
-      });
-    };
-
-    const results = await Promise.allSettled(
-      nodes.value.map(n => syncWithRetry(n.id))
+    // 💡 复用 task-daemon 同款并发治理（retry.mapWithConcurrency，限 4）：
+    //    无上限并发会打满浏览器连接池，排队反而触发 15s 超时被误判离线
+    let success = 0;
+    await mapWithConcurrency(
+      nodes.value.map(n => n.id),
+      4,
+      async (id) => {
+        const node = nodes.value.find(n => n.id === id);
+        try {
+          await withRetry(() => syncNodeBaseInfo(id), {
+            retries: 1,
+            delayMs: 800,
+            onRetry: () => console.warn(`[Sync Retry] 节点“${node?.name || id}”首次同步失败，800ms 后重试...`),
+          });
+          success++;
+        } catch {
+          console.error(`[Sync Failed] 节点“${node?.name || id}”二次重试依旧失败，已彻底放弃。`);
+        }
+      }
     );
 
     // 全部节点同步完成，恢复自动推送并推送一次最终状态
     _suppressStatusPage = false;
     autoPushToStatusPage();
 
-    const success = results.filter(r => r.status === 'fulfilled').length;
     return { success, total: nodes.value.length };
   };
 
@@ -549,7 +638,19 @@ export function useNodes() {
     return JSON.stringify(payload, null, 2);
   };
 
-  const importConfig = (json: string): { success: number; skipped: number } => {
+  /**
+   * 应用节点名单到本地（手动导入备份与云同步共用）。
+   * @param options.tombstones ☁️ 云同步链路传入的删除墓碑索引（id → 墓碑）：
+   *        配置内容与冻结副本一致且时间戳不晚于删除时间的节点维持删除——
+   *        活跃列表已有同 id 节点的一并移除（删除传播，保证多机收敛），
+   *        仅存在于导入名单的跳过导入（不复活）；内容被真实编辑或时间戳更晚
+   *        （手动恢复）的照常存活。手动导入不传此项，显式导入仍按「导入即恢复」。
+   * @param options.preserveStamps ☁️ 云同步链路传 true：覆盖路径保留胜者时间戳
+   *        而非刷成 Date.now()——这是 LWW 收敛的关键，否则本机时间戳与云端必然
+   *        分叉，两台机器每轮互相覆盖、永不收敛。手动导入不传（保持旧的
+   *        「导入即最新」语义，灾难恢复时导入内容应获胜）。
+   */
+  const importConfig = (json: string, options: { tombstones?: Map<string, Tombstone>; preserveStamps?: boolean } = {}): { success: number; skipped: number } => {
     try {
       const parsed = JSON.parse(json);
 
@@ -564,11 +665,36 @@ export function useNodes() {
         saveGlobalConfig(importedGlobalConfig);
       }
 
+      // 🚫 导入归一化：「同步中」是探测进行时的瞬时态，随包漫游会让恢复端
+      //    卡在 syncing（旧版推送的历史云端文件可能携带），落库一律按离线
+      for (const node of importedNodes) {
+        if (node.status === 'syncing') node.status = 'offline';
+      }
+
+      // 🪦 墓碑裁决：先于名单合并执行，保证后续「活跃/冻结不共存」过滤
+      //    不会把刚移除节点的墓碑误拦
+      const { tombstones } = options;
+      const deletedByTombstone = new Set<string>();
+      if (tombstones && tombstones.size > 0) {
+        for (const node of importedNodes) {
+          const deletedAt = tombstoneDeletionFor(node, tombstones);
+          if (deletedAt === undefined) continue;
+          deletedByTombstone.add(node.id!);
+          const idx = nodes.value.findIndex(n => n.id === node.id);
+          if (idx >= 0) {
+            // 冻结副本携带原删除时间戳落回收站（同 id 已有冻结副本则自动跳过）
+            moveToRecycleBin(nodes.value[idx], deletedAt);
+            nodes.value.splice(idx, 1);
+          }
+        }
+      }
+
       const existingIds = new Set(nodes.value.map(n => n.id));
       let success = 0, skipped = 0;
 
       for (const node of importedNodes) {
         if (!node.id || !node.name || !node.domain) continue;
+        if (deletedByTombstone.has(node.id)) { skipped++; continue; }
 
         if (existingIds.has(node.id)) {
           const idx = nodes.value.findIndex(n => n.id === node.id);
@@ -583,22 +709,33 @@ export function useNodes() {
             ...current,
             ...node,
             createdAt: node.createdAt ?? current.createdAt,
-            updatedAt: Date.now(),
+            // ☁️ 云同步保留胜者时间戳（收敛关键，见 options.preserveStamps 注释）；
+            //    手动导入维持「导入即最新」
+            updatedAt: options.preserveStamps ? (node.updatedAt ?? current.updatedAt) : Date.now(),
           };
           skipped++;
         } else {
-          nodes.value.push({ ...node, createdAt: node.createdAt || Date.now() });
+          // 新节点缺 status（新版备份包已剥离该运行时字段）时按离线落库，
+          // 与 restoreNode 的「恢复即离线」口径一致，杜绝陈旧假绿灯
+          nodes.value.push({ ...node, createdAt: node.createdAt || Date.now(), status: node.status ?? 'offline' });
           success++;
         }
       }
 
       // 🗄️ 导入即视为恢复：导入成功的节点若此前被冻结在回收站中，
-      // 清除其冻结副本，防止同一节点同时存在于活跃列表与回收站
-      removeFromRecycleBin(importedNodes.filter(n => n.id && n.name && n.domain).map(n => n.id));
+      // 清除其冻结副本，防止同一节点同时存在于活跃列表与回收站。
+      // 🪦 被墓碑拦截的节点不在此列——其冻结副本就是删除凭证，必须保留
+      removeFromRecycleBin(
+        importedNodes
+          .filter(n => n.id && n.name && n.domain && !deletedByTombstone.has(n.id))
+          .map(n => n.id as string)
+      );
 
       saveToStorage();
       // 批量导入是大变更，绕过防抖立即落盘
       flushPersist();
+      // ☁️ 导入即变更 → 数秒内上云（云同步链路调用时处于抑制窗口内，不会自触发）
+      scheduleConfigSync('config-imported');
       return { success, skipped };
     } catch (e: any) {
       throw new Error(e.message || '导入失败，文件内容格式错误');
@@ -630,7 +767,7 @@ export function useNodes() {
     }
     const afterFlag = meta.country ? meta.country.toUpperCase() : beforeFlag;
     const afterType = meta.ipType ?? beforeType;
-    updateNode(node.id, { flag: afterFlag, ipType: afterType });
+    updateNodeRuntime(node.id, { flag: afterFlag, ipType: afterType });
     saveToStorage();
     return `节点「${node.name}」(${ipv4})：${beforeFlag}/${beforeType} → ${afterFlag}/${afterType}`;
   };

@@ -6,9 +6,7 @@ import { FitAddon } from 'xterm-addon-fit';
 import { WebLinksAddon } from 'xterm-addon-web-links';
 import 'xterm/css/xterm.css';
 import { Noise } from '../lib/noise';
-import { AgentClient, createClientForNode, computeWsDowngradeToken, effectiveNodeDomain } from '../lib/agent-client'
-import type { AgentProtoScheme } from '../lib/proto-detect'
-import { getProtoScheme, isLegacyAgentVersion } from '../lib/proto-detect'
+import { AgentClient, createClientForNode, computeWsDowngradeToken } from '../lib/agent-client'
 import type { AgentNode } from '../types'
 import { markRaw } from 'vue';
 
@@ -37,12 +35,16 @@ interface TerminalTab {
   nodeId: string;
   wsUrl: string;
   nodeData: AgentNode;
-  // ⚠️ LEGACY_AGENT_SUPPORT：以下协议兼容字段随旧版 agent 支持（面板 0.6.0）一起移除
-  tokenScheme?: AgentProtoScheme;          // 本次连接使用的 token 方案
-  wsTokenOverride?: AgentProtoScheme;      // 1008 降级探测后的强制方案（tab 生命周期内粘滞）
-  wsFallbackDone?: boolean;                // token 方案 1008 互换探测是否已用过（收到服务端数据、认证确实通过后复位）
   wsAuthVerified?: boolean;                // 本次连接是否收到过服务端数据（token 认证通过的实证）
   keyRotationRetried?: boolean;            // Noise 握手被拒后的密钥重拉重试是否已用过（握手成功后复位）
+
+  // 🕶️ welcome 元数据帧 (agent 0.5.5+, meta=1)：shell 类型上报 + 原生无痕确认
+  shellLabel?: string;                     // agent 上报的 shell 归一化名（无则回退系统推测）
+  shellPath?: string;                      // agent 上报的 shell 完整路径（徽章 tooltip）
+  shellGuessed?: boolean;                  // true = agent 未上报，由 baseinfo.os 推测
+  nativeIncognito?: boolean;               // agent 已确认原生无痕生效（跳过面板命令注入兜底）
+  legacyInjectTimer?: ReturnType<typeof setTimeout>; // 旧版 agent 无痕命令注入定时器（welcome 确认后取消）
+  welcomeTimer?: ReturnType<typeof setTimeout>;      // welcome 帧超时回退推测定时器
 }
 
 interface TerminalSettings {
@@ -107,6 +109,24 @@ const currentConnectionStatus = computed(() => {
 const currentLatency = computed(() => {
   return activeTab.value?.latencyMs ?? null;
 });
+// 🕶️ 当前 Tab 的 shell 类型徽章：agent welcome 帧上报值优先，旧版 agent 回退系统推测
+const currentShellLabel = computed(() => {
+  return activeTab.value?.shellLabel || 'Shell';
+});
+const currentShellTooltip = computed(() => {
+  const tab = activeTab.value;
+  if (tab?.shellPath) {
+    return tab.shellGuessed ? `${tab.shellPath}（由系统推测）` : tab.shellPath;
+  }
+  return tab?.shellGuessed ? '由系统推测（agent 版本较旧，未上报 shell 类型）' : '';
+});
+// welcome 帧的 shell 归一化兜底解析：去路径、去 .exe 后缀（agent 端已归一化，此处防御式再处理）
+const normalizeShellName = (raw: unknown): string => {
+  const name = String(raw ?? '').trim();
+  if (!name) return '';
+  const base = name.split(/[\\/]/).pop()?.toLowerCase() || '';
+  return base.endsWith('.exe') ? base.slice(0, -4) : base;
+};
 const latencyClass = computed(() => {
   const ms = currentLatency.value;
   if (ms === null) return '';
@@ -125,8 +145,10 @@ const widgetPos = ref({ left: 24, bottom: 24 }); // 默认左下角：left 24px 
 const isDraggingWidget = ref(false);
 let widgetDragStart = { mouseX: 0, mouseY: 0, left: 0, bottom: 0 };
 
-const onWidgetDragStart = (e: MouseEvent) => {
-  // 仅响应鼠标左键；点击头部按钮（还原/关闭）时不触发拖拽
+// 🔹 最小化悬浮窗拖拽逻辑（默认位于屏幕左下角）；
+//    Pointer Events 统一鼠标/触屏/触控笔（触屏原先只有 mousedown 链路无法拖动）
+const onWidgetDragStart = (e: PointerEvent) => {
+  // 仅响应主键；点击头部按钮（还原/关闭）时不触发拖拽
   if (e.button !== 0) return;
   if ((e.target as HTMLElement).closest('button')) return;
 
@@ -137,12 +159,13 @@ const onWidgetDragStart = (e: MouseEvent) => {
     left: widgetPos.value.left,
     bottom: widgetPos.value.bottom,
   };
-  document.addEventListener('mousemove', onWidgetDragMove);
-  document.addEventListener('mouseup', onWidgetDragEnd);
+  document.addEventListener('pointermove', onWidgetDragMove);
+  document.addEventListener('pointerup', onWidgetDragEnd);
+  document.addEventListener('pointercancel', onWidgetDragEnd);
   e.preventDefault(); // 防止拖拽时选中文本
 };
 
-const onWidgetDragMove = (e: MouseEvent) => {
+const onWidgetDragMove = (e: PointerEvent) => {
   if (!isDraggingWidget.value) return;
   const dx = e.clientX - widgetDragStart.mouseX;
   const dy = e.clientY - widgetDragStart.mouseY;
@@ -163,8 +186,9 @@ const onWidgetDragMove = (e: MouseEvent) => {
 
 const onWidgetDragEnd = () => {
   isDraggingWidget.value = false;
-  document.removeEventListener('mousemove', onWidgetDragMove);
-  document.removeEventListener('mouseup', onWidgetDragEnd);
+  document.removeEventListener('pointermove', onWidgetDragMove);
+  document.removeEventListener('pointerup', onWidgetDragEnd);
+  document.removeEventListener('pointercancel', onWidgetDragEnd);
 };
 const settings = ref<TerminalSettings>({
   fontSize: 14,
@@ -176,8 +200,6 @@ const settings = ref<TerminalSettings>({
   })(),
   cursorBlink: true,
 });
-
-const version = '0.1.1';
 
 const TERMINAL_THEMES = {
   dark: {
@@ -226,13 +248,15 @@ async function initTerminalClient2(tab: TerminalTab) {
   try {
     baseinfo = await newClient.getBaseInfo();
     client.value = newClient;
-    console.log("newClient"+JSON.stringify((client.value as any).baseURL))
   } catch (err: any) {
     throw new Error(`[初始化失败] ${err.message}`);
   }
   return baseinfo
 }
 // ============ Terminal 管理 ============
+// 💡 全模块共享编解码器（无状态可复用，原先每帧/每击键 new 一次）
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 const createTerminal = (): { terminal: Terminal; fitAddon: FitAddon } => {
   const fitAddon = new FitAddon();
   const webLinksAddon = new WebLinksAddon();
@@ -265,16 +289,15 @@ function sendLargeTextInChunks(text: string, tab: any) {
 
   const chunkSize = 128; // 稍微收紧单包体积，给高压密文环境下留足回显空间
   let offset = 0;
-  const encoder = new TextEncoder();
 
   function sendNextChunk() {
     if (offset >= normalizedText.length) return;
-    
+
     const chunk = normalizedText.slice(offset, offset + chunkSize);
     offset += chunkSize;
 
     if (tab.ws && tab.ws.readyState === WebSocket.OPEN) {
-      const encoded = encoder.encode(chunk);
+      const encoded = textEncoder.encode(chunk);
       // 对齐您原有的 Noise 握手和加密状态判定逻辑
       if (tab.useNoise && tab.cipher?.isEstablished) {
         tab.ws.send(tab.cipher.encrypt(encoded) as any);
@@ -299,8 +322,10 @@ const addTab = () => {
     nodeId: props.nodeId,         // 🔥 绑定节点 ID
     wsUrl: props.wsUrl || '',     // 🔥 绑定连接地址
     nodeData: props.node,         // 🔥 保存当前节点的配置快照
-    terminal,
-    fitAddon,
+    // 💡 markRaw：xterm 实例对象图庞大且高频 write，被 reactive 深代理后
+    //    每帧输出都走 Proxy 拦截（对照下方 cipher 的 markRaw 先例）
+    terminal: markRaw(terminal),
+    fitAddon: markRaw(fitAddon),
     isActive: true,
     buffer: [],
     connectionStatus: 'connecting',
@@ -345,13 +370,11 @@ const addTab = () => {
             const cipher = newTab.cipher;
             if (cipher && cipher.isEstablished) {
               // 终端数据（字符）转二进制 -> 加密 -> 发送
-              const textEncoder = new TextEncoder();
               const encrypted = cipher.encrypt(textEncoder.encode(data));
               newTab.ws.send(encrypted as any);
             }
           } else {
             // 明文直发
-            const textEncoder = new TextEncoder();
             newTab.ws.send(textEncoder.encode(data));
           }
         } else if (data === '\r') {
@@ -369,7 +392,6 @@ const addTab = () => {
             const cipher = newTab.cipher;
             if (cipher && cipher.isEstablished) {
               try {
-                const textEncoder = new TextEncoder();
                 const encrypted = cipher.encrypt(textEncoder.encode(resizePayload));
                 newTab.ws.send(encrypted as any);
               } catch (err) {
@@ -378,7 +400,6 @@ const addTab = () => {
             }
           } else {
             // 明文直发
-            const textEncoder = new TextEncoder();
             newTab.ws.send(textEncoder.encode(resizePayload));
           }
         }
@@ -441,6 +462,62 @@ const switchTab = (tabId: string) => {
   });
 };
 
+// ============ 标签页拖拽排序（鼠标按住 TAB 横向拖动调换位置） ============
+// HTML5 DnD + 悬停实时插队：拖过目标标签时按鼠标相对中点位置决定插前/插后，
+// no-op 守卫（insertIndex 命中自身原位）同时防止 Vue 移动 DOM 后的抖动振荡
+const dragTabId = ref<string>('');
+
+const onTabDragStart = (tabId: string, e: DragEvent) => {
+  dragTabId.value = tabId;
+  if (e.dataTransfer) {
+    e.dataTransfer.effectAllowed = 'move';
+    // Firefox 必须先 setData 才会启动拖拽
+    e.dataTransfer.setData('text/plain', tabId);
+  }
+};
+
+const onTabDragOver = (tabId: string, e: DragEvent) => {
+  if (!dragTabId.value) return;
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+  if (tabId === dragTabId.value) return;
+
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+  const hoverIndex = tabs.value.findIndex(t => t.id === tabId);
+  const insertIndex = e.clientX < rect.left + rect.width / 2 ? hoverIndex : hoverIndex + 1;
+  const from = tabs.value.findIndex(t => t.id === dragTabId.value);
+  if (from === -1 || insertIndex === from || insertIndex === from + 1) return;
+
+  const [moved] = tabs.value.splice(from, 1);
+  tabs.value.splice(insertIndex > from ? insertIndex - 1 : insertIndex, 0, moved);
+};
+
+// 放在标签上：位置已由 dragover 实时调好，仅需阻断冒泡（避免触发空白区的“移到末尾”）
+const onTabDrop = (e: DragEvent) => {
+  e.preventDefault();
+};
+
+// 拖到标签栏空白处 / 加号区域 = 移到末尾
+const onTabsDragOver = (e: DragEvent) => {
+  if (!dragTabId.value) return;
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+};
+
+const onTabsDrop = (e: DragEvent) => {
+  if (!dragTabId.value) return;
+  e.preventDefault();
+  const from = tabs.value.findIndex(t => t.id === dragTabId.value);
+  if (from !== -1 && from !== tabs.value.length - 1) {
+    const [moved] = tabs.value.splice(from, 1);
+    tabs.value.push(moved);
+  }
+};
+
+const onTabDragEnd = () => {
+  dragTabId.value = '';
+};
+
 // ============ 心跳看门狗 & 断线自愈 ============
 const HEARTBEAT_INTERVAL_MS = 10000;   // 心跳发送间隔
 const HEARTBEAT_MAX_MISSED = 3;        // 连续 3 次心跳无回包（≈30s）判定连接假死
@@ -464,7 +541,6 @@ const sendHeartbeat = (tab: TerminalTab) => {
   }
   tab.lastHeartbeatSentAt = Date.now();
   const heartbeatPayload = JSON.stringify({ type: 'heartbeat' });
-  const textEncoder = new TextEncoder();
 
   if (tab.useNoise && tab.cipher?.isEstablished) {
     const encrypted = tab.cipher.encrypt(textEncoder.encode(heartbeatPayload));
@@ -513,10 +589,8 @@ const reconnectTab = (tab: TerminalTab, reason: string) => {
 // ============ WebSocket 连接 (方案 B 动态监听完美擦除 + 作用域修复版) ============
 const connectWebSocket = async (tab: TerminalTab) => {
   if (!props.wsUrl) {
-    tab.terminal.writeln('\x1b[1;32m✓ 已连接\x1b[0m');
-    tab.terminal.writeln(`\x1b[1;36mINCUDAL\x1b[0m`);
-    tab.terminal.writeln(`\x1b[1;33m${props.nodeName}\x1b[0m`);
-    tab.terminal.writeln(`\x1b[1;34mu302-6zbhpev0:~# \x1b[0m`);
+    // 💡 原为调试残留（写死 INCUDAL/主机名提示符伪装已连接），改为真实错误说明
+    tab.terminal.writeln(`\x1b[1;31m✗ 节点「${props.nodeName}」未提供终端连接地址（wsUrl 为空），无法建立会话\x1b[0m`);
     return;
   }
 
@@ -560,35 +634,28 @@ const connectWebSocket = async (tab: TerminalTab) => {
     }
 
     const uniqueRequestId = `${tab.nodeId}_${tab.id}`;
-    let wsUrl = `${tab.wsUrl}?request_id=${uniqueRequestId}`;
+    // meta=1: 面板可解析 agent 控制帧（welcome shell 元数据，0.5.5+，旧 agent 忽略）
+    // incognito=1: 请求原生无痕会话（节点设置默认开启；旧 agent 忽略，由面板命令注入兜底）
+    const incognitoRequested = tab.nodeData?.incognitoMode !== false;
+    let wsUrl = `${tab.wsUrl}?request_id=${uniqueRequestId}&meta=1${incognitoRequested ? '&incognito=1' : ''}`;
 
     if (!tab.useNoise) {
-      // ⚠️ LEGACY_AGENT_SUPPORT：token 方案按 agent 版本选择（0.6.0 起仅保留 v2 HMAC）
-      // - v2（agent ≥ 0.4.8）：token = Base64(HMAC-SHA256(base64decode(session_key), "kisama-ws-token-v1"))
-      // - v1-legacy（agent ≤ 0.4.7）：token = agent 公钥（旧公式）
-      let tokenScheme: AgentProtoScheme;
-      if (tab.wsTokenOverride) {
-        tokenScheme = tab.wsTokenOverride;
-      } else if (getProtoScheme(effectiveNodeDomain(tab.nodeData))) {
-        // 🔄 key 必须与 AgentClient 内部存取探测结果的实际连接域名一致（shz 节点为 resolvedUrl）
-        tokenScheme = getProtoScheme(effectiveNodeDomain(tab.nodeData))!;
-      } else if (baseinfo.version) {
-        tokenScheme = isLegacyAgentVersion(baseinfo.version) ? 'v1-legacy' : 'v2';
-      } else {
-        tokenScheme = 'v2';
-      }
-      tab.tokenScheme = tokenScheme;
-      if (tokenScheme === 'v2') {
-        if (!baseinfo.session_key) {
+      // token = Base64(HMAC-SHA256(base64decode(session_key), "kisama-ws-token-v1"))（agent ≥ 0.4.8）
+      if (!baseinfo.session_key) {
+        // DEBUG 模式（x-encrypted: false）：认证形同虚设，session_key 允许缺失——
+        // 不生成 HMAC 降级 token，也不阻断；改走 token 为空的 Noise/明文降级路径
+        //（agent 端 ws.go#StartSession 中 token=="" ⇒ useNoise=true，免验签直连）。
+        // 生产明文认证模式（x-encrypted: plain，PHP 独有）：服务端恒不下发 session_key，
+        // 同样放行（PHP 版本本就不支持 terminal，WS 将以明确原因拒绝）。
+        if (!client.value?.isPlaintextMode && !client.value?.isPlainAuthMode) {
           throw new Error("节点未下发 session_key，无法生成 WS 认证 token");
         }
-        wsUrl += `&token=${encodeURIComponent(computeWsDowngradeToken(baseinfo.session_key))}`;
       } else {
-        wsUrl += `&token=${encodeURIComponent(AGENT_PUBLIC_KEY)}`;
+        wsUrl += `&token=${encodeURIComponent(computeWsDowngradeToken(baseinfo.session_key))}`;
       }
     }
 
-    tab.ws = new WebSocket(wsUrl);
+    tab.ws = markRaw(new WebSocket(wsUrl));
     tab.ws.binaryType = 'arraybuffer';
     // 每次连接尝试重置认证实证哨兵，供 onclose 判断 1008 是否发生在认证通过前
     tab.wsAuthVerified = false;
@@ -596,6 +663,25 @@ const connectWebSocket = async (tab: TerminalTab) => {
     tab.lastReceivedAt = 0;
     tab.missedHeartbeats = 0;
     tab.decryptFailures = 0;
+
+    // 🕶️ 每次连接周期重置 shell 元数据状态（welcome 帧由 agent 每次连接重新推送），
+    // 并开启 welcome 超时回退：5s 未收到（旧版 agent）则按 baseinfo.os 推测徽章文案
+    if (tab.legacyInjectTimer) { clearTimeout(tab.legacyInjectTimer); tab.legacyInjectTimer = undefined; }
+    if (tab.welcomeTimer) { clearTimeout(tab.welcomeTimer); tab.welcomeTimer = undefined; }
+    tab.shellLabel = undefined;
+    tab.shellPath = undefined;
+    tab.shellGuessed = undefined;
+    tab.nativeIncognito = false;
+    const guessedShell = isWindows
+      ? 'powershell'
+      : ((baseinfo.os || '').toLowerCase().includes('alpine') ? 'ash' : 'bash');
+    tab.welcomeTimer = setTimeout(() => {
+      tab.welcomeTimer = undefined;
+      if (!tab.shellLabel) {
+        tab.shellLabel = guessedShell;
+        tab.shellGuessed = true;
+      }
+    }, 5000);
 
     tab.ws.onopen = async () => {
       if (tab.useNoise) {
@@ -615,14 +701,10 @@ const connectWebSocket = async (tab: TerminalTab) => {
       } else {
         tab.terminal.writeln('\x1b[1;32m✓ 终端通道已建立\x1b[0m');
         tab.connectionStatus = 'connected';
-        // 注意：此处不复位 wsFallbackDone —— onopen 仅代表 WS 升级完成，
-        // token 认证被拒 (1008) 发生在这之后。哨兵只在真正收到服务端数据
-        // （onmessage，认证确实通过）后才复位，否则会形成 1008 无限互换探测。
         // 连接完全建立：清零自动重连计数，开启新的连接周期
         tab.autoReconnects = 0;
         startHeartbeat(tab);
         const resizePayload = JSON.stringify({ type: 'resize', cols: tab.terminal.cols, rows: tab.terminal.rows });
-        const textEncoder = new TextEncoder();
         tab.ws?.send(textEncoder.encode(resizePayload));
       }
     };
@@ -631,11 +713,8 @@ const connectWebSocket = async (tab: TerminalTab) => {
       let dataToWrite: string | Uint8Array | null = null;
 
       // 非加密模式下，收到任何服务端消息（含心跳）即证明 token 认证通过，
-      // 此时才复位 1008 降级探测哨兵，让后续真正的断线仍可再探测一次
-      if (!tab.useNoise && !tab.wsAuthVerified) {
-        tab.wsAuthVerified = true;
-        tab.wsFallbackDone = false;
-      }
+      // 供 onclose 区分"认证被拒"与"认证通过后断开"
+      if (!tab.useNoise) tab.wsAuthVerified = true;
 
       // ==================== 1. 加密状态下的解密与握手流程 ====================
       if (tab.useNoise) {
@@ -661,7 +740,6 @@ const connectWebSocket = async (tab: TerminalTab) => {
                 startHeartbeat(tab);
                 
                 const resizePayload = JSON.stringify({ type: 'resize', cols: tab.terminal.cols, rows: tab.terminal.rows });
-                const textEncoder = new TextEncoder();
                 tab.ws?.send(cipher.encrypt(textEncoder.encode(resizePayload)) as any);
               }
             } catch (err) {
@@ -704,12 +782,30 @@ const connectWebSocket = async (tab: TerminalTab) => {
 
         let textCheck = '';
         if (dataToWrite instanceof Uint8Array) {
-          textCheck = new TextDecoder().decode(dataToWrite);
+          textCheck = textDecoder.decode(dataToWrite);
         } else if (typeof dataToWrite === 'string') {
           textCheck = dataToWrite;
         }
 
         const cleanText = textCheck.replace(/\0/g, '').trim();
+
+        // ==================== welcome 元数据帧 (agent 0.5.5+)：shell 类型上报与原生无痕确认 ====================
+        // agent 在 PTY 输出前推送（WS 保序）；控制帧消费后不渲染进终端
+        if (cleanText.startsWith('{')) {
+          try {
+            const frame = JSON.parse(cleanText);
+            if (frame?.type === 'welcome') {
+              tab.shellLabel = normalizeShellName(frame.shell) || undefined;
+              tab.shellPath = typeof frame.path === 'string' && frame.path ? frame.path : undefined;
+              tab.shellGuessed = false;
+              tab.nativeIncognito = frame.incognito === true;
+              if (tab.welcomeTimer) { clearTimeout(tab.welcomeTimer); tab.welcomeTimer = undefined; }
+              // welcome 迟到确认原生无痕：取消尚未发出的旧版注入命令
+              if (tab.legacyInjectTimer) { clearTimeout(tab.legacyInjectTimer); tab.legacyInjectTimer = undefined; }
+              return;
+            }
+          } catch { /* 非 JSON 或解析失败，按普通 PTY 输出处理 */ }
+        }
 
         if (cleanText.includes('"type"') && cleanText.includes('"heartbeat"')) {
           if (tab.lastHeartbeatSentAt > 0) {
@@ -730,18 +826,22 @@ const connectWebSocket = async (tab: TerminalTab) => {
         const isReady = tab.useNoise ? tab.cipher?.isEstablished : (tab.connectionStatus === 'connected');
         if (isReady && !initCmdSent) {
           initCmdSent = true;
-          
-          // 🔥 无痕模式：仅当节点开启了无痕模式（默认开启）时才注入"不写历史到磁盘"的预命令
-          if (tab.nodeData?.incognitoMode !== false) {
-            setTimeout(() => {
+
+          // 🔥 无痕模式兜底：仅当节点开启无痕且 agent 未确认原生支持（旧版 agent，无 welcome 帧）时，
+          // 才注入"不写历史到磁盘"的预命令。新 agent (0.5.5+) 的 welcome 帧先于首字节回显到达
+          // （WS 保序），nativeIncognito 置位后本路径自然休眠
+          if (tab.nodeData?.incognitoMode !== false && !tab.nativeIncognito) {
+            tab.legacyInjectTimer = setTimeout(() => {
+              tab.legacyInjectTimer = undefined;
+              // welcome 帧迟到确认原生无痕：放弃注入
+              if (tab.nativeIncognito) return;
               // 🔥 Windows (PowerShell) 与 Unix (Bash) 各自的兼容版无痕预命令：
               // - Unix: 重定向 HISTFILE=/dev/null + 用 printf 发送 ANSI 清除注入的命令行
               // - Windows: 用 Set-PSReadLineOption 禁止历史写入磁盘 + Clear-Host 清屏，避免 ANSI 擦除在换行时失效
               const initCmd = isWindows
                 ? ' Set-PSReadLineOption -HistorySaveStyle SaveNothing;Clear-Host\r'
                 : ' export HISTFILE=/dev/null; printf "%b" "\\033[A\\033[2K"\r';
-              const textEncoder = new TextEncoder();
-              
+
               if (tab.ws && tab.ws.readyState === WebSocket.OPEN) {
                 if (tab.useNoise && tab.cipher?.isEstablished) {
                   const encryptedCmd = tab.cipher.encrypt(textEncoder.encode(initCmd));
@@ -765,29 +865,20 @@ const connectWebSocket = async (tab: TerminalTab) => {
     tab.ws.onclose = (ev: CloseEvent) => {
       stopHeartbeat(tab);
       tab.connectionStatus = 'disconnected';
+      // 连接已断：取消未触发的 welcome 超时推测与旧版无痕注入（重连时会重新开启）
+      if (tab.welcomeTimer) { clearTimeout(tab.welcomeTimer); tab.welcomeTimer = undefined; }
+      if (tab.legacyInjectTimer) { clearTimeout(tab.legacyInjectTimer); tab.legacyInjectTimer = undefined; }
 
       // 自动重连流程主动关闭的连接：提示已由 reconnectTab 打印，
       // 且不适用 1008/1000 特殊分支（那是对端拒绝，不是自愈关连接）
       if (tab.reconnecting) return;
 
-      // ⚠️ LEGACY_AGENT_SUPPORT：1008 token 降级探测（0.6.0 移除）。
-      // agent 0.4.8 用 HMAC(session_key) token，旧版用 agent 公钥 token；
-      // 被对方 1008 拒绝且未探测过时，切换 token 方案自动重连一次。
-      // 若两种方案都未收到任何服务端数据即被拒（wsAuthVerified=false），
-      // 说明认证本身不可用，停止自动重连避免无限互换探测。
-      if (ev.code === 1008 && !tab.useNoise) {
-        if (!tab.wsFallbackDone) {
-          tab.wsFallbackDone = true;
-          tab.wsTokenOverride = tab.tokenScheme === 'v2' ? 'v1-legacy' : 'v2';
-          tab.terminal.writeln(`\r\n\x1b[1;33m⚠️ Token 认证被拒绝 (1008)，切换${tab.wsTokenOverride === 'v2' ? '新版 HMAC' : '旧版兼容'} token 方案自动重连...\x1b[0m`);
-          connectWebSocket(tab);
-          return;
-        }
-        if (!tab.wsAuthVerified) {
-          tab.terminal.writeln(`\r\n\x1b[1;31m✗ 两种 token 方案均被节点拒绝 (1008)，已停止自动重连。请确认面板与节点的 agent 版本是否匹配，或按 <Enter> 键手动重连。\x1b[0m`);
-          return;
-        }
-        // 走到这说明本次会话认证通过后才被 1008 断开：不自动探测，交给通用断线提示
+      // 明文降级 token 被节点拒绝（1008）：若认证从未通过（未收到任何服务端数据），
+      // 说明认证层面不可用，重连也不会自愈（密钥轮换场景走下方 Noise 1000 分支），
+      // 停止自动重连避免循环；认证通过后的一般断开交给通用提示。
+      if (ev.code === 1008 && !tab.useNoise && !tab.wsAuthVerified) {
+        tab.terminal.writeln(`\r\n\x1b[1;31m✗ Token 认证被节点拒绝 (1008)，已停止自动重连。请确认节点密钥配置或 Agent 版本（面板仅支持 ≥ 0.4.8），或按 <Enter> 键手动重连。\x1b[0m`);
+        return;
       }
 
       // agent 0.4.8 密钥轮换恢复：Noise 握手完成前被服务端 close 1000，
@@ -929,7 +1020,10 @@ onUnmounted(() => {
 
 // ============ 智能调度器 ============
 // 🔥 1. 监听传入节点的变化
-watch(() => props.node, (newNode) => {
+// 💡 按节点 id 浅监听即可：deep 会整棵遍历 AgentNode（含 baseinfo/密钥等大字段），
+//    列表状态轮询每次回写都触发全量深比较，而回调实际只用 newNode.id
+watch(() => props.node?.id, () => {
+  const newNode = props.node;
   if (!newNode || !props.visible) return;
 
   if (isMinimized.value) {
@@ -950,7 +1044,7 @@ watch(() => props.node, (newNode) => {
   } else {
     addTab();
   }
-}, { deep: true }); 
+});
 
 // 🔥 2. 监听整个弹窗的显示/隐藏
 watch(() => props.visible, (newVal) => {
@@ -982,14 +1076,33 @@ const handleClickOutside = (event: MouseEvent) => {
 
 onMounted(() => {
   document.addEventListener('click', handleClickOutside);
+  // 🔹 视口自愈：窗口尺寸变化/旋屏/软键盘弹出时自动重新 fit 活动终端，
+  //    修复手机上键盘弹出、旋屏后 xterm cols/rows 不刷新导致的错位
+  window.addEventListener('resize', scheduleViewportFit);
+  window.visualViewport?.addEventListener('resize', scheduleViewportFit);
 });
 
 onUnmounted(() => {
   document.removeEventListener('click', handleClickOutside);
+  window.removeEventListener('resize', scheduleViewportFit);
+  window.visualViewport?.removeEventListener('resize', scheduleViewportFit);
+  if (fitRafId !== null) cancelAnimationFrame(fitRafId);
   // 🔹 清理悬浮窗拖拽监听
-  document.removeEventListener('mousemove', onWidgetDragMove);
-  document.removeEventListener('mouseup', onWidgetDragEnd);
+  document.removeEventListener('pointermove', onWidgetDragMove);
+  document.removeEventListener('pointerup', onWidgetDragEnd);
+  document.removeEventListener('pointercancel', onWidgetDragEnd);
 });
+
+// 🔹 rAF 合并同一帧内的多次 resize/visualViewport 事件，避免频繁 fit 抖动
+let fitRafId: number | null = null;
+const scheduleViewportFit = () => {
+  if (fitRafId !== null) return;
+  fitRafId = requestAnimationFrame(() => {
+    fitRafId = null;
+    if (isMinimized.value) return;
+    activeTab.value?.fitAddon.fit();
+  });
+};
 
 </script>
 
@@ -1003,13 +1116,18 @@ onUnmounted(() => {
           <div class="toolbar">
             <!-- 左侧：标签页 -->
             <div class="toolbar-left">
-              <div class="tabs">
+              <div class="tabs" @dragover="onTabsDragOver" @drop="onTabsDrop">
                 <div
                   v-for="tab in tabs"
                   :key="tab.id"
                   class="tab"
-                  :class="{ active: tab.isActive }"
+                  :class="{ active: tab.isActive, dragging: tab.id === dragTabId }"
+                  draggable="true"
                   @click="switchTab(tab.id)"
+                  @dragstart="onTabDragStart(tab.id, $event)"
+                  @dragover="onTabDragOver(tab.id, $event)"
+                  @drop.stop.prevent="onTabDrop"
+                  @dragend="onTabDragEnd"
                 >
                   <span class="tab-name">{{ tab.name }}</span>
                   <button class="tab-close" @click.stop="closeTab(tab.id, $event)">
@@ -1039,9 +1157,9 @@ onUnmounted(() => {
                 </span>
               </div>
               
-              <!-- Shell 类型 -->
-              <div class="shell-type">
-                Shell
+              <!-- Shell 类型 (agent welcome 帧上报，旧版 agent 回退系统推测) -->
+              <div class="shell-type" :title="currentShellTooltip">
+                {{ currentShellLabel }}
               </div>
               
               <!-- 字体大小选择 -->
@@ -1087,10 +1205,6 @@ onUnmounted(() => {
                       <h3>终端设置</h3>
                     </div>
                     <div class="settings-content">
-                      <div class="setting-item">
-                        <span class="setting-label">版本号</span>
-                        <span class="setting-value">{{ version }}</span>
-                      </div>
                       <div class="setting-item">
                         <span class="setting-label">节点</span>
                         <span class="setting-value">{{ nodeName }}</span>
@@ -1175,7 +1289,7 @@ onUnmounted(() => {
               :class="{ 'theme-light': settings.theme === 'light', dragging: isDraggingWidget }"
               :style="{ left: widgetPos.left + 'px', bottom: widgetPos.bottom + 'px' }"
             >
-            <div class="widget-header" @mousedown="onWidgetDragStart" title="按住拖动">
+            <div class="widget-header" @pointerdown="onWidgetDragStart" title="按住拖动">
                 <div class="widget-title-row">
                 <span class="widget-icon">️</span>
                 <span class="widget-title">{{ nodeName }}</span>
@@ -1243,8 +1357,9 @@ onUnmounted(() => {
   left: 0;
   right: 0;
   bottom: 0;
-  /* 与其他页面级弹窗统一走阶梯（--z-modal-base），确认框/抽屉/AI 面板可正常盖过终端 */
-  z-index: var(--z-modal-base);
+  /* 独立终端档位（--z-terminal）：盖过文件管理器/任务管理器/AI 命令/Argo 隧道等同级工作区弹窗，
+     确认框/抽屉/AI 面板仍在其上 */
+  z-index: var(--z-terminal);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1260,6 +1375,7 @@ onUnmounted(() => {
   width: 100%;
   max-width: 1400px;
   height: 80vh;
+  height: 80dvh;
   min-height: 500px;
   background: #0d1117;
   border-radius: 12px;
@@ -1273,6 +1389,7 @@ onUnmounted(() => {
 .terminal-modal.fullscreen .terminal-container {
   max-width: 100%;
   height: 100vh;
+  height: 100dvh;
   border-radius: 0;
 }
 
@@ -1331,6 +1448,11 @@ onUnmounted(() => {
   background: #0d1117;
   border-color: #30363d;
   color: #c9d1d9;
+}
+
+/* 拖拽排序中的标签 */
+.tab.dragging {
+  opacity: 0.45;
 }
 
 .tab-name {
@@ -1574,43 +1696,6 @@ onUnmounted(() => {
   overflow: hidden;
 }
 
-/* ============ 侧边栏 ============ */
-.sidebar {
-  width: 200px;
-  min-width: 200px;
-  padding: 16px;
-  background: #0d1117;
-  border-right: 1px solid #30363d;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.sidebar-title {
-  font-size: 14px;
-  font-weight: 700;
-  color: #58a6ff;
-  letter-spacing: 0.5px;
-}
-
-.sidebar-divider {
-  height: 1px;
-  background: #30363d;
-}
-
-.sidebar-node {
-  font-size: 13px;
-  color: #8b949e;
-  font-family: 'Courier New', monospace;
-}
-
-.sidebar-prompt {
-  font-size: 13px;
-  color: #c9d1d9;
-  font-family: 'Courier New', monospace;
-  font-weight: 600;
-}
-
 /* ============ 终端包装器 ============ */
 .terminal-wrapper {
   flex: 1;
@@ -1662,6 +1747,8 @@ onUnmounted(() => {
   border-bottom: 1px solid #30363d;
   cursor: grab; /* 🔹 提示可拖动 */
   user-select: none;
+  /* 📱 触屏拖拽把手：阻止触摸滚动/双击缩放，让 pointermove 连续触发 */
+  touch-action: none;
 }
 
 .terminal-float-widget.dragging .widget-header {
@@ -1913,7 +2000,8 @@ onUnmounted(() => {
     width: 100%;
     max-width: 1400px;  /* 🔹 默认最大宽度 */
     height: 80vh;        /* 🔹 默认高度 80vh */
-    min-height: 500px;
+    height: 80dvh;       /* 📱 dvh：随浏览器工具栏/软键盘收缩 */
+    min-height: 0;       /* 📱 手机横屏/键盘弹出时矮视口不再撑破 */
     background: #0d1117;
     border-radius: 12px;
     box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5);
@@ -1927,18 +2015,18 @@ onUnmounted(() => {
     max-width: 100%;     /* 🔹 移除最大宽度限制 */
     width: 100%;         /* 🔹 宽度 100% */
     height: 100vh;       /* 🔹 高度 100vh（整个视口） */
+    height: 100dvh;      /* 📱 dvh 兼容软键盘 */
     min-height: 100vh;   /* 🔹 最小高度 100vh */
+    min-height: 100dvh;  /* 📱 dvh 兼容软键盘 */
     border-radius: 0;    /* 🔹 移除圆角 */
     }
 
     /* 🔹 可选：如果希望全屏时保留顶部工具栏高度 */
     .terminal-modal.fullscreen .terminal-body {
     height: calc(100vh - 48px);  /* 减去工具栏高度 */
+    height: calc(100dvh - 48px); /* 📱 dvh 兼容软键盘 */
     }
-  .sidebar {
-    display: none;
-  }
-  
+
   .toolbar {
     flex-wrap: wrap;
   }

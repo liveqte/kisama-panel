@@ -1,11 +1,13 @@
 <!-- src/components/Terminal.vue -->
 <script setup lang="ts">
-import { ref, nextTick, onMounted, watch, onUnmounted } from 'vue'
+import { ref, computed, nextTick, onMounted, watch, onUnmounted } from 'vue'
 import { AgentClient, createClientForNode } from '../lib/agent-client'
+// 📱 软键盘检测：iOS 键盘弹出不缩小布局视口，需要按 visualViewport 收缩弹窗高度
+import { useKeyboardInset } from '../composables/useViewport'
 import type { AgentNode } from '../types'
 
 interface OutputLine {
-  type: 'command' | 'result' | 'error' | 'info'
+  type: 'command' | 'result' | 'error' | 'info' | 'warn'
   content: string
   timestamp?: number
 }
@@ -94,7 +96,14 @@ async function initTerminalClient(targetNode: AgentNode) {
     const baseInfo = await newClient.getBaseInfo();
     
     if (newClient.Encryption && (!baseInfo || !baseInfo.session_key)) {
-      throw new Error('密码学握手失败：中转解密异常或服务端 Session Key 缺失');
+      // 🌟 以代理端 x-encrypted 模式位判定，而非 Encryption 配置位（配置位恒 true 不代表加密）：
+      // - x-encrypted: false（isPlaintextMode）→ DEBUG 模式，认证形同虚设，session_key 允许缺失——不阻断
+      // - x-encrypted: plain（isPlainAuthMode）→ 生产明文认证模式（PHP 独有），服务端恒不下发
+      //   session_key，缺失属正常——不阻断
+      // - 否则 → 确属解密/密钥异常，阻断为失败
+      if (!newClient.isPlaintextMode && !newClient.isPlainAuthMode) {
+        throw new Error('密码学握手失败：中转解密异常或服务端 Session Key 缺失');
+      }
     }
 
     // 认证通过，将新实例稳稳送入该节点的专属会话槽位
@@ -105,7 +114,16 @@ async function initTerminalClient(targetNode: AgentNode) {
       client.value = newClient;
     }
 
-    if (newClient.Encryption) {
+    // 🌟 会话状态提示以代理端 x-encrypted 模式位为准（不可按 Encryption 配置位——DEBUG 模式
+    // 下配置位仍为 true 但实际是明文，会误报「加密会话已成功建立」）：
+    // - x-encrypted: false → DEBUG 明文直连
+    // - x-encrypted: plain → 生产明文认证模式（ECDSA 验签照常，body 明文）
+    // - 其余且 Encryption 配置启用 → 加密会话
+    if (newClient.isPlaintextMode) {
+      addNodeLine(targetNodeId, 'warn', '⚠️ DEBUG 明文模式：认证已关闭（x-encrypted: false），会话为明文直连');
+    } else if (newClient.isPlainAuthMode) {
+      addNodeLine(targetNodeId, 'warn', '⚠️ 检测到 x-encrypted: plain —— 生产明文模式已开启（仅 ECDSA 签名认证，body 明文直发，请确保 HTTPS）');
+    } else if (newClient.Encryption) {
       addNodeLine(targetNodeId, 'info', '✅ 加密会话已成功建立');
     } else {
       addNodeLine(targetNodeId, 'info', '✅ 明文会话已建立');
@@ -298,12 +316,27 @@ function clearScreen() {
   addNodeLine(targetNodeId, 'info', '屏幕已清空');
 }
 
+// 📱 软键盘弹出时按可视视口收缩弹窗（iOS 键盘不压缩布局视口，输入行会被遮住）
+const { active: keyboardActive, visualHeight } = useKeyboardInset()
+const modalStyle = computed(() =>
+  keyboardActive.value
+    ? { height: `${Math.max(visualHeight.value - 24, 240)}px`, maxHeight: 'none' }
+    : {}
+)
+watch(keyboardActive, (active) => {
+  if (active) nextTick(() => scrollToBottom())
+})
+
 onMounted(() => {
   if (props.visible && props.node?.id) loadOrCreateHistory(props.node.id)
 })
 
 onUnmounted(() => {
   clearCountdown()
+  // 💡 销毁全部节点会话客户端（含 Noise WASM 引用）：组件随弹窗 v-if 卸载，
+  //    不清理则每打开过一次终端的节点都残留一个加密会话实例
+  clientMap.forEach(c => c?.destroy?.())
+  clientMap.clear()
 })
 </script>
 
@@ -311,7 +344,7 @@ onUnmounted(() => {
   <Teleport to="body">
     <Transition name="modal">
       <div v-if="visible" class="terminal-overlay" @click.self="close">
-        <div class="terminal-modal">
+        <div class="terminal-modal" :style="modalStyle">
           <div class="terminal-header">
             <div class="header-left">
               <span class="terminal-icon">🖥️</span>
@@ -327,6 +360,7 @@ onUnmounted(() => {
               <span v-if="line.type === 'command'" class="command-line">{{ line.content }}</span>
               <pre v-else-if="line.type === 'result'" class="result-line">{{ line.content }}</pre>
               <span v-else-if="line.type === 'error'" class="error-line">{{ line.content }}</span>
+              <span v-else-if="line.type === 'warn'" class="warn-line">{{ line.content }}</span>
               <span v-else class="info-line">{{ line.content }}</span>
             </div>
             <div v-if="isExecuting" class="executing-indicator">
@@ -373,6 +407,7 @@ onUnmounted(() => {
   width: 100%;
   max-width: 900px;
   height: 80vh;
+  height: 80dvh;
   max-height: 700px;
   background: #0d1117;
   border: 1px solid #30363d;
@@ -464,6 +499,11 @@ onUnmounted(() => {
   color: #f85149;
 }
 
+.warn-line {
+  color: #d29922;
+  font-weight: bold;
+}
+
 .info-line {
   color: #8b949e;
   font-style: italic;
@@ -545,5 +585,15 @@ onUnmounted(() => {
 }
 .modal-leave-to .terminal-modal {
   transform: scale(0.95) translateY(10px);
+}
+
+/* 📱 小屏：贴边少留白，关闭按钮触控目标放大 */
+@media (max-width: 768px) {
+  .terminal-overlay {
+    padding: 12px;
+  }
+  .terminal-modal {
+    max-height: none;
+  }
 }
 </style>
