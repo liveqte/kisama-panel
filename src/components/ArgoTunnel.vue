@@ -5,7 +5,7 @@
 -->
 <script setup lang="ts">
 import { ref, watch, computed } from 'vue';
-import { AgentClient, effectiveNodeDomain, type ArgoTunnel } from '../lib/agent-client';
+import { AgentClient, createClientForNode, type ArgoTunnel } from '../lib/agent-client';
 import { useConfirm } from '../composables/useConfirm';
 
 const { confirmDialog } = useConfirm();
@@ -50,13 +50,9 @@ const buildClient = (): AgentClient => {
   if (!ecdsaKey || !eciesKey) {
     throw new Error('该节点缺少 ECDSA/ECIES 控制端密钥配置，无法通过认证访问 /api/argo');
   }
-  return new AgentClient({
-    domain: effectiveNodeDomain(props.node),
-    eciesPrivateKey: eciesKey,
-    ecdsaPrivateKey: ecdsaKey,
-    timeout: 15000,
-    relayMode: props.node.relayMode, // 节点级中转模式（Argo 隧道查询同样尊重强制中转/强制直连）
-  });
+  // 🔁 统一走工厂（与任务/文件面板一致）：按 lastConnected 新鲜度预热会话（session_key/版本），
+  //    首个请求零预备直达；密钥轮换由 AgentClient 内部补握手自愈
+  return createClientForNode(props.node, props.globalConfig, { timeout: 15000 });
 };
 
 let loadSeq = 0;
@@ -67,7 +63,8 @@ const loadTunnels = async (silent = false) => {
   error.value = null;
   try {
     const client = buildClient();
-    await client.getBaseInfo();
+    // 🔀 零预备请求策略：直接查隧道列表。会话新鲜（工厂按 lastConnected 预热）时首查直达；
+    //    缺会话/过期无法解密时 AgentClient 内部补握手并重试一次；节点离线时错误原样上抛。
     const res = await client.listArgoTunnels();
     if (seq !== loadSeq) return;
     if (res.status !== 'ok') {
@@ -92,7 +89,7 @@ const handleCreate = async () => {
   creating.value = true;
   try {
     const client = buildClient();
-    await client.getBaseInfo();
+    // 🔀 零预备请求策略：直接创建隧道，会话由 AgentClient 内部按需补握手（见 loadTunnels）
     const req: { port?: number; duplicate: boolean } = { duplicate: duplicate.value };
     const trimmed = String(portInput.value).trim();
     if (trimmed) req.port = Number(trimmed);
@@ -124,7 +121,7 @@ const handleDelete = async (t: ArgoTunnel) => {
   deletingDomains.value.add(t.tunnel_domain);
   try {
     const client = buildClient();
-    await client.getBaseInfo();
+    // 🔀 零预备请求策略：直接删除隧道，会话由 AgentClient 内部按需补握手（见 loadTunnels）
     const res = await client.deleteArgoTunnel({ port: t.port, tunnel_domain: t.tunnel_domain });
     if (res.status !== 'ok' || res.deleted < 1) {
       throw new Error(res.message || '删除失败');

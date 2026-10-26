@@ -27,6 +27,10 @@ let debounceMs = 4_000;      // 尾沿防抖窗口
 let retryDelayMs = 20_000;   // busy/error 后的有界重试间隔
 
 let executor: SyncExecutor | null = null;
+// ⚙️ 自动同步总闸（可选）：返回 true=允许自动触发。持有方（task-daemon）把云同步轮询
+//    开关注册于此后，变更驱动 fire 与隐藏前冲刷一并受管——关闭期间变更不上云（重新开启
+//    由调用方的启动即拉补齐对齐）；登录首同步等显式动作直接调执行器，不经本闸
+let autoSyncGate: (() => boolean) | null = null;
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let suppressed = false;
@@ -34,6 +38,11 @@ let suppressed = false;
 /** configsync 模块初始化时注册执行器 */
 export function registerConfigSyncExecutor(fn: SyncExecutor): void {
   executor = fn;
+}
+
+/** ⚙️ 注册"自动同步允许"闸（task-daemon 在单例初始化时传入；传 null 撤闸） */
+export function registerConfigSyncAutoGate(fn: (() => boolean) | null): void {
+  autoSyncGate = fn;
 }
 
 /**
@@ -68,6 +77,8 @@ export function scheduleConfigSync(reason = 'config-changed'): void {
 
 const fire = async (reason: string, isRetry: boolean): Promise<void> => {
   if (!executor) return;
+  // ⚙️ 云同步自动同步总闸：关闭期间变更静默不上云（不重试；对齐交给重新开启时的启动即拉）
+  if (autoSyncGate && !autoSyncGate()) return;
   const outcome = await executor();
   // busy：另一轮同步正在进行（大概率已覆盖本次变更）；error：网络等失败。
   // 两者都只做一次有界重试，仍不成功则交给 daemon 周期轮询兜底，绝不无限循环
@@ -79,9 +90,15 @@ const fire = async (reason: string, isRetry: boolean): Promise<void> => {
   }
 };
 
-/** 关键时刻冲刷挂起的触发：页面隐藏前变更也不丢上云时机（对齐 flushPersist 范式） */
+/** 关键时刻冲刷挂起的触发：页面隐藏前变更也不丢上云时机（对齐 flushPersist 范式）。
+ *  ⚙️ 自动同步总闸关闭时不冲刷（同时丢弃挂起防抖）——抖动也不该越过用户的关闭决定 */
 export function flushPendingConfigSync(): void {
-  if (!executor || !debounceTimer) return;
+  if (!executor) return;
+  if (autoSyncGate && !autoSyncGate()) {
+    if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
+    return;
+  }
+  if (!debounceTimer) return;
   clearTimeout(debounceTimer);
   debounceTimer = null;
   void fire('flush', false);

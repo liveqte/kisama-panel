@@ -4,6 +4,8 @@ import { ref, computed, nextTick, onMounted, watch, onUnmounted } from 'vue'
 import { AgentClient, createClientForNode } from '../lib/agent-client'
 // 📱 软键盘检测：iOS 键盘弹出不缩小布局视口，需要按 visualViewport 收缩弹窗高度
 import { useKeyboardInset } from '../composables/useViewport'
+import TerminalCmdLibrary from './TerminalCmdLibrary.vue'
+import { useToast } from '../composables/useToast'
 import type { AgentNode } from '../types'
 
 interface OutputLine {
@@ -26,11 +28,14 @@ const inputCommand = ref('')
 const isExecuting = ref(false)
 const outputContainer = ref<HTMLElement | null>(null)
 const inputRef = ref<HTMLInputElement | null>(null)
+// 📚 自定义命令库抽屉（与全功能终端共用同一份命令库数据）
+const showCmdLib = ref(false)
 // 💡 ✨【新增】：历史翻阅游标。-1 表示位于“新输入”位置（未翻阅）
 const historyIndex = ref<number>(-1)
 
 const countdown = ref(30)
 let countdownTimer: ReturnType<typeof setInterval> | null = null
+const { showToast } = useToast()
 
 const props = defineProps<{
   node: AgentNode
@@ -92,45 +97,19 @@ async function initTerminalClient(targetNode: AgentNode) {
 
   const newClient = createClientForNode(targetNode, props.globalConfig, { timeout: 30000 });
 
-  try {
-    const baseInfo = await newClient.getBaseInfo();
-    
-    if (newClient.Encryption && (!baseInfo || !baseInfo.session_key)) {
-      // 🌟 以代理端 x-encrypted 模式位判定，而非 Encryption 配置位（配置位恒 true 不代表加密）：
-      // - x-encrypted: false（isPlaintextMode）→ DEBUG 模式，认证形同虚设，session_key 允许缺失——不阻断
-      // - x-encrypted: plain（isPlainAuthMode）→ 生产明文认证模式（PHP 独有），服务端恒不下发
-      //   session_key，缺失属正常——不阻断
-      // - 否则 → 确属解密/密钥异常，阻断为失败
-      if (!newClient.isPlaintextMode && !newClient.isPlainAuthMode) {
-        throw new Error('密码学握手失败：中转解密异常或服务端 Session Key 缺失');
-      }
-    }
+  // 🔀 零预备请求策略：不再预热 /api/baseinfo 握手 —— 会话新鲜（工厂按 lastConnected 预热/
+  //    共享会话归档命中）时首条命令直达；缺会话/过期无法解密时 AgentClient 内部单飞补握手
+  //    并重试一次，调用方无感；真实离线/密钥错误随首条命令以明确报错呈现（原 session_key
+  //    门禁与模式位判定随首个响应的 x-encrypted 头内联完成，不再提前阻断）。
+  // 认证通过，将新实例稳稳送入该节点的专属会话槽位
+  clientMap.set(targetNodeId, newClient);
 
-    // 认证通过，将新实例稳稳送入该节点的专属会话槽位
-    clientMap.set(targetNodeId, newClient);
-    
-    // 如果握手成功后，用户还没切换走，则同步刷新当前激活的客户端 ref 供立即发送命令
-    if (props.node?.id === targetNodeId) {
-      client.value = newClient;
-    }
-
-    // 🌟 会话状态提示以代理端 x-encrypted 模式位为准（不可按 Encryption 配置位——DEBUG 模式
-    // 下配置位仍为 true 但实际是明文，会误报「加密会话已成功建立」）：
-    // - x-encrypted: false → DEBUG 明文直连
-    // - x-encrypted: plain → 生产明文认证模式（ECDSA 验签照常，body 明文）
-    // - 其余且 Encryption 配置启用 → 加密会话
-    if (newClient.isPlaintextMode) {
-      addNodeLine(targetNodeId, 'warn', '⚠️ DEBUG 明文模式：认证已关闭（x-encrypted: false），会话为明文直连');
-    } else if (newClient.isPlainAuthMode) {
-      addNodeLine(targetNodeId, 'warn', '⚠️ 检测到 x-encrypted: plain —— 生产明文模式已开启（仅 ECDSA 签名认证，body 明文直发，请确保 HTTPS）');
-    } else if (newClient.Encryption) {
-      addNodeLine(targetNodeId, 'info', '✅ 加密会话已成功建立');
-    } else {
-      addNodeLine(targetNodeId, 'info', '✅ 明文会话已建立');
-    }
-  } catch (err: any) {
-    addNodeLine(targetNodeId, 'error', `[初始化失败] ${err.message}`);
+  // 如果用户还没切换走，则同步刷新当前激活的客户端 ref 供立即发送命令
+  if (props.node?.id === targetNodeId) {
+    client.value = newClient;
   }
+
+  addNodeLine(targetNodeId, 'info', '✅ 会话就绪（按需握手：首次请求缺会话时自动补建）');
 }
 
 /**
@@ -172,7 +151,8 @@ watch(
       // 🎯 2. 【核心修复点】：判断窗口是否是“刚刚被重新打开”
       const isWindowJustOpened = isVisible && !oldIsVisible;
 
-      // 槽位为空（初次连接） OR 窗口被重新打开（会话可能已变动），都刚性触发重连刷新 session_key
+      // 槽位为空（初次连接） OR 窗口被重新打开（会话可能已变动），都刚性重建会话实例
+      //（零预备请求：重建不再预热握手，缺/旧会话由首条命令的补握手自动补齐）
       if (!clientMap.get(newId) || isWindowJustOpened) {
         initTerminalClient(props.node);
       }
@@ -304,6 +284,23 @@ function handleKeydown(e: KeyboardEvent) {
   }
 }
 
+// 📚 命令库点击后把命令填入输入行（不自动执行，回车仍由用户决定）。
+//    本终端是单行 exec 通道，input[type=text] 会吃掉换行让 "cd /a\nls" 变 "cd /als"，
+//    因此含换行的命令明确拒绝，不静默变形。
+const insertCommandFromLibrary = (text: string) => {
+  if (/[\r\n]/.test(text)) {
+    showToast('该命令含换行，单行终端无法输入；请到全功能终端（✨）里使用', 'error')
+    return
+  }
+  inputCommand.value = text
+  historyIndex.value = -1
+  nextTick(() => inputRef.value?.focus())
+}
+
+const toggleCmdLib = () => {
+  showCmdLib.value = !showCmdLib.value
+}
+
 function close() {
   emit('update:visible', false)
   emit('close')
@@ -351,21 +348,31 @@ onUnmounted(() => {
               <span class="terminal-title" data-ai-id="ai-terminal-title">{{ node.name }} - 终端</span>
             </div>
             <div class="header-right">
+              <button class="lib-btn-toggle" :class="{ active: showCmdLib }" data-ai-id="ai-terminal-cmdlib-toggle" @click="toggleCmdLib" title="自定义命令库">⚡</button>
               <button class="clear-btn" @click="clearScreen" title="清屏">🗑️</button>
               <button class="close-btn" data-ai-id="ai-terminal-close" @click="close" title="关闭">✕</button>
             </div>
           </div>
-          <div class="terminal-output" data-ai-id="ai-terminal-output" ref="outputContainer">
-            <div v-for="(line, idx) in outputLines" :key="idx" class="output-line">
-              <span v-if="line.type === 'command'" class="command-line">{{ line.content }}</span>
-              <pre v-else-if="line.type === 'result'" class="result-line">{{ line.content }}</pre>
-              <span v-else-if="line.type === 'error'" class="error-line">{{ line.content }}</span>
-              <span v-else-if="line.type === 'warn'" class="warn-line">{{ line.content }}</span>
-              <span v-else class="info-line">{{ line.content }}</span>
+          <div class="terminal-main">
+            <div class="terminal-output" data-ai-id="ai-terminal-output" ref="outputContainer">
+              <div v-for="(line, idx) in outputLines" :key="idx" class="output-line">
+                <span v-if="line.type === 'command'" class="command-line">{{ line.content }}</span>
+                <pre v-else-if="line.type === 'result'" class="result-line">{{ line.content }}</pre>
+                <span v-else-if="line.type === 'error'" class="error-line">{{ line.content }}</span>
+                <span v-else-if="line.type === 'warn'" class="warn-line">{{ line.content }}</span>
+                <span v-else class="info-line">{{ line.content }}</span>
+              </div>
+              <div v-if="isExecuting" class="executing-indicator">
+                <span class="spinner"></span> 执行中 (剩余 {{ countdown }} 秒)...
+              </div>
             </div>
-            <div v-if="isExecuting" class="executing-indicator">
-              <span class="spinner"></span> 执行中 (剩余 {{ countdown }} 秒)...
-            </div>
+            <!-- 📚 自定义命令库（右侧抽屉，移动端为底部抽屉） -->
+            <TerminalCmdLibrary
+              :visible="showCmdLib"
+              theme="dark"
+              @close="showCmdLib = false"
+              @insert="insertCommandFromLibrary"
+            />
           </div>
           <div class="terminal-input-area">
             <span class="prompt">{{ node.name }}&gt;</span>
@@ -447,7 +454,7 @@ onUnmounted(() => {
   gap: 8px;
 }
 
-.clear-btn, .close-btn {
+.clear-btn, .close-btn, .lib-btn-toggle {
   background: transparent;
   border: none;
   color: #8b949e;
@@ -462,9 +469,23 @@ onUnmounted(() => {
   transition: all 0.15s;
 }
 
-.clear-btn:hover, .close-btn:hover {
+.clear-btn:hover, .close-btn:hover, .lib-btn-toggle:hover {
   background: #30363d;
   color: #f0f6fc;
+}
+
+.lib-btn-toggle.active {
+  background: #30363d;
+  color: #58a6ff;
+}
+
+/* 命令库抽屉的定位父级：只覆盖输出区，输入行与页脚始终可见 */
+.terminal-main {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
 }
 
 .terminal-output {

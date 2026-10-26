@@ -14,6 +14,8 @@ const props = withDefaults(defineProps<{
   danger?: boolean
   /** 全屏模式：内容铺满整个视口（配合 header-actions 插槽放切换按钮） */
   fullscreen?: boolean
+  /** 内容自适应高度：不再固定 85vh，内容少时随内容收放（超限时仍走内部滚动） */
+  autoHeight?: boolean
 }>(), {
   variant: 'modal',
   showFooter: true,
@@ -39,7 +41,7 @@ function confirm() {
   <Teleport to="body">
     <Transition name="fade">
       <div v-if="modelValue" class="dialog-overlay" :class="[variant, width]" @click.self="close">
-        <div class="dialog-content" :class="[variant, width, { fullscreen }]">
+        <div class="dialog-content" :class="[variant, width, { fullscreen, 'auto-height': autoHeight }]">
           <div class="dialog-header">
             <h3 v-if="title">{{ title }}</h3>
             <div class="header-actions">
@@ -107,6 +109,12 @@ function confirm() {
   max-width: 1600px;
   height: 85vh;
   height: 85dvh;
+  max-height: 85vh;
+  max-height: 85dvh;
+}
+/* 内容自适应高度（autoHeight）：短内容弹窗不固定 85vh，随内容收放；需后置覆盖 large 档默认高度 */
+.dialog-content.auto-height {
+  height: auto;
   max-height: 85vh;
   max-height: 85dvh;
 }

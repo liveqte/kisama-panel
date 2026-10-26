@@ -1,6 +1,6 @@
 // src/composables/useNodes.ts
 import { ref, computed, watch, type Ref } from 'vue'; // ✨ 引入 watch 监听器
-import { AgentClient, createClientForNode, effectiveNodeDomain, type BaseInfo } from '../lib/agent-client';
+import { AgentClient, createClientForNode, effectiveNodeDomain, statusPageNodeSummary, type BaseInfo } from '../lib/agent-client';
 import { isShzDomain, resolveShzTarget } from '../lib/shz-resolver';
 import { clearNodeBackoff } from '../lib/node-backoff';
 import { withRetry, mapWithConcurrency } from '../lib/retry';
@@ -203,7 +203,7 @@ const loadFromStorage = () => {
   }
 };
 
-// 上次推送到状态页的节点快照（序列化后的 id+name+domain，用于判断是否真正有变更）
+// 上次推送到状态页的节点快照（序列化后的 id+name+domain+relayMode 策略，用于判断是否真正有变更）
 let _lastPushedSnapshot: string | null = null;
 
 const autoPushToStatusPage = async () => {
@@ -215,15 +215,12 @@ const autoPushToStatusPage = async () => {
     const parsed = JSON.parse(statusRaw);
     if (!parsed.enabled || !parsed.url) return;
 
-    // 2. 提取当前资产快照（仅非敏感字段），与上次推送的快照比对
+    // 2. 提取当前资产快照（仅非敏感字段），与上次推送的快照比对（口径见 statusPageNodeSummary）
     // 🔄 domain 发布实际连接地址：shz 节点发解析出的隧道地址（未解析成功兜底发 shz.al 源域名）
-    const currentClean = nodes.value.map(n => ({
-      id: n.id,
-      name: n.name,
-      domain: effectiveNodeDomain(n)
-    }));
+    // 🧭 relayMode 仅对不跟随全局（force/direct）的节点携带，供监控站按字段选择路由
+    const currentClean = nodes.value.map(statusPageNodeSummary);
     const currentSnapshot = JSON.stringify(currentClean);
-    // 名称/域名/ID 均无变化 → 无需重新发布
+    // 名称/域名/中转策略均无变化 → 无需重新发布
     if (currentSnapshot === _lastPushedSnapshot) return;
 
     // 3. 发送请求（统一走 AgentClient.uploadStatusPage：text/plain 简单请求绕过 CORS 预检）
@@ -585,7 +582,8 @@ export function useNodes() {
     return result
   })
 
-  const syncAllNodes = async () => {
+  // 💡 ids 可选收窄探测目标：不传默认全量节点；syncOfflineNodes 只把离线主机送进队列
+  const syncAllNodes = async (ids?: string[]) => {
     // 批量同步期间抑制 saveToStorage 中的自动推送，统一在最后推送一次
     _suppressStatusPage = true;
 
@@ -602,9 +600,10 @@ export function useNodes() {
 
     // 💡 复用 task-daemon 同款并发治理（retry.mapWithConcurrency，限 4）：
     //    无上限并发会打满浏览器连接池，排队反而触发 15s 超时被误判离线
+    const targetIds = ids ?? nodes.value.map(n => n.id);
     let success = 0;
     await mapWithConcurrency(
-      nodes.value.map(n => n.id),
+      targetIds,
       4,
       async (id) => {
         const node = nodes.value.find(n => n.id === id);
@@ -625,7 +624,17 @@ export function useNodes() {
     _suppressStatusPage = false;
     autoPushToStatusPage();
 
-    return { success, total: nodes.value.length };
+    return { success, total: targetIds.length };
+  };
+
+  // 📴 只刷新离线主机：探测目标收窄为当前 status === 'offline' 的节点
+  //    （与筛选栏「离线」分段同口径），实现在线主机零打扰的批量重探，
+  //    用于「刚恢复网络/服务器已起，只想看离线的那批是否回线」的场景；
+  //    无离线节点时直接短路返回 {0,0}，不触发中转探测也不动任何状态
+  const syncOfflineNodes = async () => {
+    const offlineIds = nodes.value.filter(n => n.status === 'offline').map(n => n.id);
+    if (offlineIds.length === 0) return { success: 0, total: 0 };
+    return await syncAllNodes(offlineIds);
   };
 
   const exportConfig = (): string => {
@@ -793,6 +802,7 @@ export function useNodes() {
     syncNodeBaseInfo,
     probeNodeIpInfo,
     syncAllNodes,
+    syncOfflineNodes,
     exportConfig,
     importConfig,
     globalConfig,

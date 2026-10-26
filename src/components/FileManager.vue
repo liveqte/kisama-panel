@@ -243,20 +243,22 @@ const encryptionStatus = computed(() => {
   return client.value?.Encryption ? '🔒 加密会话' : '🔓 明文会话'
 })
 
+/** 会话要素（版本/模式位）落定展示态：首个成功响应或预热会话后调用，驱动状态徽章显示 */
+function syncSessionDisplayState() {
+  if (!client.value) return
+  if (client.value.knownAgentVersion) agentVersion.value = client.value.knownAgentVersion
+  if (client.value.isPlaintextMode) connMode.value = 'debug'
+  else if (client.value.isPlainAuthMode) connMode.value = 'plain'
+  else connMode.value = 'encrypted'
+}
+
 async function initClient() {
   client.value = createClientForNode(props.node, props.globalConfig, { timeout: 600000 })
-  try {
-    const baseInfo = await client.value.getBaseInfo()
-    if (baseInfo && baseInfo.version) {
-      agentVersion.value = baseInfo.version 
-    }
-    // 🔄 握手完成：模式位已在 doFetch 内嗅探落定，同步进响应式 ref 驱动状态显示
-    if (client.value.isPlaintextMode) connMode.value = 'debug'
-    else if (client.value.isPlainAuthMode) connMode.value = 'plain'
-    else connMode.value = 'encrypted'
-  } catch (e) {
-    console.error('文件管理器初始化失败:', e)
-  }
+  // 🔀 零预备请求策略：不再预热 /api/baseinfo —— 会话新鲜（工厂按 lastConnected 预热/共享
+  //    会话归档命中）时首个请求直达，0 条多余请求；缺会话/过期无法解密时 AgentClient 内部
+  //    单飞补握手并重试一次，调用方无感。版本与模式位随预热会话/首个响应落定
+  //    （loadFiles 成功后同步展示态）。
+  syncSessionDisplayState()
 }
 
 async function loadFiles(path?: string) {
@@ -265,6 +267,8 @@ async function loadFiles(path?: string) {
   loading.value = true
   try {
     const res = await client.value.listFiles(targetPath, false)
+    // 版本/模式位随首个成功响应落定（响应头嗅探或预热会话），同步展示态
+    syncSessionDisplayState()
     files.value = res.files || []
     currentPath.value = targetPath
     updatePathHistory(targetPath)

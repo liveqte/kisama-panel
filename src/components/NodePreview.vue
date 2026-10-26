@@ -1,13 +1,18 @@
 <script setup lang="ts">
+import { computed } from 'vue';
 import type { AgentNode } from '../types';
 import { formatBytes } from '../lib/format';
+import { getNodeMarks } from '../lib/node-meta';
 import { showPreview } from '../composables/usePreview';
 // 📱 触屏设备整体禁用悬浮预览（纯 hover 交互，触屏上 tap 会误触且无法 hover 离开）
 import { isTouch } from '../composables/useViewport';
 
-defineProps<{
+const props = defineProps<{
   node: AgentNode | null;
 }>();
+
+// 🏷 主机能力标记（baseinfo.marks）：预览细节里补一行全量能力，与卡片/表格同款胶囊
+const nodeMarks = computed(() => (props.node ? getNodeMarks(props.node) : []));
 
 /**
  * 🎯 新增：时间戳高显性本地化转换函数
@@ -58,6 +63,13 @@ const formatDate = (timestamp?: number): string => {
         <div class="info-row">
           <span class="label">虚拟化</span>
           <span class="value">{{ node.baseinfo.virtualization || '物理机/未知' }}</span>
+        </div>
+        <!-- 🏷 主机能力标记行：缺失/空列表不渲染，与卡片口径一致 -->
+        <div class="info-row" v-if="nodeMarks.length">
+          <span class="label">能力</span>
+          <span class="value marks-value">
+            <span v-for="m in nodeMarks" :key="m.key" class="mark-chip" :class="`mark-${m.key}`" :title="m.title">{{ m.icon ? m.icon + ' ' + m.label : m.label }}</span>
+          </span>
         </div>
         <div class="info-row">
           <span class="label">创建时间</span>
@@ -153,6 +165,14 @@ const formatDate = (timestamp?: number): string => {
 
 .cpu-name {
   max-width: 200px;
+}
+
+/* 🏷 能力标记行：胶囊组右对齐可换行（4 枚在窄预览卡下也不溢出） */
+.marks-value {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
 }
 
 .ip-text {

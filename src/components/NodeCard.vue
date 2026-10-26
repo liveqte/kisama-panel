@@ -6,7 +6,8 @@ import { hoveredNode, showPreview, isPersistent } from '../composables/usePrevie
 import { isTouch } from '../composables/useViewport';
 import {
   isPhpNode, isLegacyAgent, hasAiAutomation, hasArgoTunnel,
-  formatRelativeTime, getOsIcon, formatArch
+  formatRelativeTime, getOsIcon, formatArch, getShortStatus,
+  getNodeTypeTag, formatMarksTooltip
 } from '../lib/node-meta';
 
 const handleMouseEnter = () => {
@@ -56,6 +57,11 @@ const displayIpv6 = computed(() => {
   }
   return ipv6;
 });
+
+// 🏷 主机能力标记（baseinfo.marks，agent 0.6.0+）：卡片与表格统一在名称后放单枚身份胶囊
+// （pterodactyl > kvm > root 取最优先一枚）；全量能力明细收进胶囊 hover title 与悬浮预览能力行
+const nodeTypeTag = computed(() => getNodeTypeTag(props.node));
+const marksTooltip = computed(() => formatMarksTooltip(props.node));
 
 // ===== 📱 功能按钮溢出收纳 =====
 // 卡片宽度不足以平铺全部功能按钮时，放不下的收进「更多」菜单，避免按钮溢出卡片边界。
@@ -167,11 +173,18 @@ const toggleMoreMenu = () => {
           class="legacy-agent-chip"
           title="旧版 Agent（≤0.4.7）：面板 0.6.0 起已停止支持且无法连接，请手动升级 Agent 至 0.4.8 以上"
         >旧版</span>
+        <!-- 🏷 marks 身份胶囊（塞主机名后、与旧版角标同位，紧凑单枚不换行；hover 为全量能力说明） -->
+        <span
+          v-if="nodeTypeTag"
+          class="mark-chip"
+          :class="`mark-${nodeTypeTag.key}`"
+          :title="marksTooltip"
+        >{{ nodeTypeTag.icon ? nodeTypeTag.icon + ' ' + nodeTypeTag.label : nodeTypeTag.label }}</span>
         <span class="domain-badge" :title="node.resolvedUrl ? `${node.domain} → ${node.resolvedUrl}` : node.domain">{{ node.domain }}</span>
       </div>
       <div class="status-chip" :class="node.status">
         <span class="pulse" :class="node.status"></span>
-        {{ node.status || 'unknown' }}
+        {{ getShortStatus(node.status) }}
       </div>
     </div>
 
@@ -419,6 +432,14 @@ const toggleMoreMenu = () => {
   0% { box-shadow: 0 0 0 0 rgba(59, 130, 246, 0.4); }
   70% { box-shadow: 0 0 0 6px rgba(59, 130, 246, 0); }
   100% { box-shadow: 0 0 0 0 rgba(59, 130, 246, 0); }
+}
+
+/* 🏷 marks 身份胶囊（基类在 App.vue 全局）：序数跟在旧版角标后，永不收缩保证头部单行不换行（溢出由域名/主机名截断兜底） */
+.identity .mark-chip {
+  flex-shrink: 0;
+  font-size: 0.65rem;
+  padding: 1px 6px;
+  border-radius: 4px;
 }
 
 /* 中间独立信息区 */

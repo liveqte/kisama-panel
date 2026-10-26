@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { ref, computed, watch, nextTick } from 'vue';
 import { WebDavClient, loadWebDavConfig, saveWebDavConfig, clearWebDavConfig } from '../lib/webdav';
 import { runConfigSync } from '../lib/configsync';
+// ⚙️ 云同步自动轮询的开关与周期（session 本地运行态，读写走 task-daemon 单例）
+import { taskDaemon } from '../lib/task-daemon';
 import { readProxyConfig } from '../lib/proxy-health';
 import { buildWebDavShareLink, parseWebDavShareLink } from '../lib/share-link';
 import { useToast } from '../composables/useToast';
@@ -137,6 +139,32 @@ const handleLogout = () => {
   showToast('已退出登录并清除本地保存的 WebDAV 配置', 'info');
 };
 
+// ⚙️ 云同步自动轮询开关与周期：与全局任务中心页脚「后台轮询」同款芯片摆法，
+//    即改即生效（写 kisama_task_poll_prefs 并即时重启/停用循环）。同页原先只有
+//    「立即同步/登录首同步」这类显式动作，这里补齐该页缺失的开关管辖入口。
+//    cs 两个字段的唯一写入方是本组件，挂载时读一次 daemon（其 start() 已对账存储）即可，
+//    无需在 visible 打开时再 hydrate。
+const POLL_MINUTE_OPTIONS = [1, 2, 3, 5, 10, 15, 30, 60];
+const csPolling = ref(taskDaemon.getPollPrefs().configSyncEnabled);
+const csIntervalMin = ref(taskDaemon.getPollPrefs().configSyncIntervalMin);
+const csToggleTitle = computed(() =>
+  `⚡ 云同步自动轮询（周期 ${csIntervalMin.value} 分钟，另含「改动后数秒自动上云」与切页前冲刷）——开关为总闸：` +
+  '关闭则三通道一并停止，重新开启时自动补一轮对齐；「☁️ 立即同步」与登录首同步为显式动作，不受本开关影响'
+);
+watch(csPolling, (on) => {
+  taskDaemon.applyPollPrefs({ configSyncEnabled: on });
+  showToast(
+    on
+      ? '已开启云同步自动轮询（启动即拉补齐停用期间积压的对齐）'
+      : '已停用云同步自动轮询（周期/变更驱动/切页冲刷一并停止；☁️ 立即同步与登录不受影响）',
+    on ? 'success' : 'info'
+  );
+});
+watch(csIntervalMin, (min) => {
+  taskDaemon.applyPollPrefs({ configSyncIntervalMin: min });
+  showToast(`已应用：云同步周期改为每 ${min} 分钟一轮（下一节拍起生效）`, 'success');
+});
+
 // ☁️ 立即同步：怀疑双机配置分叉时的人工一键收敛入口
 // （平时靠变更即触发/定时轮询，此按钮用于"我现在就要对齐"的场景）
 const syncingNow = ref(false);
@@ -153,8 +181,12 @@ const handleSyncNow = async () => {
   }
 };
 
-// 🔗 分享链接导入：粘贴 kisama://dav?... 链接自动填充表单，后续仍走「测试连接 → 登录」校验链路
+// 🔗 分享链接导入：粘贴 kisama://dav?... 链接自动填充表单，后续仍走「测试连接 → 登录」校验链路。
+// 💡 该输入框兼作「复制链接」的备用载体：HTTP 页面 navigator.clipboard 不可用（剪贴板 API
+//    仅限安全上下文）时，分享链接会落在这里形成可全选、可 Ctrl+C 手工复制的纯文本；
+//    因此解析成功后不再清空原文（清空会连带抹掉备用链接）。
 const davImportText = ref('');
+const davImportInputRef = ref<HTMLInputElement | null>(null);
 
 const applyDavShareLink = (text: string): boolean => {
   const parsed = parseWebDavShareLink(text);
@@ -172,22 +204,28 @@ const applyDavShareLink = (text: string): boolean => {
 
 const handleDavImport = () => {
   const text = davImportText.value.trim();
-  if (!text) return; // 空输入直接忽略（避免重复触发时误报“无法识别”）
-  if (applyDavShareLink(text)) {
-    davImportText.value = '';
-  } else {
-    showToast('无法识别的 WebDAV 分享链接', 'error');
-  }
+  if (!text) return; // 空输入直接忽略（避免重复触发时误报）
+  if (!applyDavShareLink(text)) showToast('无法识别的 WebDAV 分享链接', 'error');
+  // 💡 解析成功也不清空原文：输入框兼作备用复制链接的可见载体（HTTP 页面剪贴板受限场景）
 };
 
 const handleDavImportPaste = (e: ClipboardEvent) => {
   const text = e.clipboardData?.getData('text') || '';
   if (!text) return;
-  if (applyDavShareLink(text)) {
-    davImportText.value = '';
-    e.preventDefault();
-  }
-  // 解析失败不拦截粘贴：原文留在输入框，用户可手动点「解析」或核对内容
+  applyDavShareLink(text);
+  // 💡 不 preventDefault、不清原文：粘贴后的链接文字留在输入框（备用复制载体），被覆盖的
+  //    表单值已填充；解析失败同样保留，用户可手动点「解析」或核对内容
+};
+
+/** 🌐 HTTPS 之外兜底：把分享链接置入下方导入输入框并全选聚焦，用户 Ctrl+C 即得（不依赖剪贴板 API） */
+const backupLinkToImportBox = (link: string): void => {
+  davImportText.value = link;
+  nextTick(() => {
+    const el = davImportInputRef.value;
+    if (!el) return;
+    el.focus();
+    el.select();
+  });
 };
 
 // 🔗 分享：把已登录保存的 WebDAV 配置生成分享链接复制（含账号密码明文）
@@ -199,7 +237,10 @@ const handleCopyDavShareLink = async () => {
     await navigator.clipboard.writeText(link);
     showToast('分享链接已复制（含账号密码明文，请妥善保管）', 'success');
   } catch {
-    showToast('复制失败，请检查浏览器剪贴板权限', 'error');
+    // 🌐 navigator.clipboard 仅在安全上下文可用（HTTP 面板/受限浏览器）——兜底把链接置入
+    //    下方导入输入框（自动全选聚焦），Ctrl+C 手工复制即可，无需任何权限
+    backupLinkToImportBox(link);
+    showToast('浏览器剪贴板不可用（HTTP 页面受限），链接已置入下方输入框——全选后 Ctrl+C 手动复制（含账号密码明文，请妥善保管）', 'info');
   }
 };
 </script>
@@ -228,14 +269,46 @@ const handleCopyDavShareLink = async () => {
           </div>
         </div>
 
+        <!-- ⚙️ 云同步自动轮询开关与周期：仅在已登录时展示（未登录引擎本就零开销跳过）；
+             与全局任务中心页脚「后台轮询」同款芯片摆法，即改即生效（设备本地设置） -->
+        <div v-if="loggedIn" class="sync-poll-row animate-fade">
+          <label class="daemon-poll-toggle" :title="csToggleTitle">
+            <input
+              v-model="csPolling"
+              type="checkbox"
+              data-ai-id="ai-webdav-cs-toggle"
+            />
+            <span>{{ csPolling ? '⚡ 云同步自动轮询：进行中' : '⏸️ 云同步自动轮询：已停用' }}</span>
+          </label>
+          <label
+            class="daemon-poll-toggle daemon-interval-box"
+            title="⏱️ 云同步周期轮询间隔（可调）：选择即生效重排节拍，欠账时间戳保留；「改动后数秒自动上云」不受此周期影响"
+          >
+            <span>⏱️</span>
+            <select
+              v-model.number="csIntervalMin"
+              data-ai-id="ai-webdav-cs-interval"
+              class="daemon-interval-select"
+              :disabled="!csPolling"
+            >
+              <option v-for="m in POLL_MINUTE_OPTIONS" :key="m" :value="m">每 {{ m }} 分钟</option>
+            </select>
+          </label>
+          <span class="sync-poll-hint">变更即时上云、登录首同步与「☁️ 立即同步」不受开关影响</span>
+        </div>
+
         <p class="hint">用于配置文件的云端备份与同步。账号与密码仅保存在本机浏览器中，不会上传到任何第三方。</p>
 
-        <!-- 🔗 分享链接导入：粘贴 kisama:// WebDAV 链接自动填充表单 -->
+        <!-- 🔗 分享链接导入：粘贴 kisama:// WebDAV 链接自动填充表单；
+             💡 兼作「分享链接」的备用复制载体（HTTP 页面剪贴板受限时链接自动落在这里，
+             全选 Ctrl+C 手工复制），故解析后不清空原文 -->
         <div class="share-import">
           <input
+            ref="davImportInputRef"
             v-model="davImportText"
             type="text"
             placeholder="粘贴 kisama:// WebDAV 分享链接，自动填充下方表单"
+            title="粘贴导入；兼作复制链接备用区——剪贴板受限（HTTP 页面）时「🔗 分享链接」会把链接置入此处，全选后 Ctrl+C 即可"
             @paste="handleDavImportPaste"
             @keyup.enter="handleDavImport"
           />
@@ -318,6 +391,63 @@ const handleCopyDavShareLink = async () => {
   flex-shrink: 0;
 }
 
+/* ⚙️ 云同步自动轮询芯片行：开关 + 周期选择器 + 静态说明（观感对齐全局任务中心页脚） */
+.sync-poll-row {
+  display: flex;
+  align-items: center;
+  gap: 8px 10px;
+  flex-wrap: wrap;
+  margin: 0 0 12px;
+}
+.sync-poll-hint {
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+.daemon-poll-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  font-size: 0.8rem;
+  color: var(--text);
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  cursor: pointer;
+  user-select: none;
+}
+.daemon-poll-toggle input {
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.daemon-poll-toggle.paused {
+  color: var(--muted);
+  background: transparent;
+  border-style: dashed;
+}
+.daemon-interval-box {
+  gap: 4px;
+}
+.daemon-interval-select {
+  background: transparent;
+  border: none;
+  color: inherit;
+  font: inherit;
+  font-size: 0.8rem;
+  cursor: pointer;
+  padding: 0 2px;
+  outline: none;
+  max-width: 120px;
+}
+.daemon-interval-select:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+.daemon-interval-select option {
+  color: var(--text);
+  background: var(--surface-2);
+}
+
 /* 🔗 分享链接导入行 */
 .share-import {
   display: flex;
@@ -396,5 +526,10 @@ const handleCopyDavShareLink = async () => {
     flex-direction: column;
     gap: 0;
   }
+  /* ⚙️ 云同步轮询芯片行：窄屏下说明文字独占一行，控件达到 36px 触控目标 */
+  .sync-poll-row { gap: 6px; }
+  .sync-poll-hint { flex-basis: 100%; }
+  .daemon-poll-toggle { min-height: 36px; }
+  .daemon-interval-select { min-height: 36px; min-width: 128px; }
 }
 </style>

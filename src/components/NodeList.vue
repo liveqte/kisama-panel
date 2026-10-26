@@ -108,20 +108,25 @@ const handleConfirmDelete = () => {
     <div v-else-if="nodes.length === 0" class="empty-state">
       <div class="empty-icon">📦</div>
       <h3>暂无节点</h3>
-      <p>三步快速上手，一分钟接入您的第一台 Agent</p>
+      <p>四步快速上手，一分钟接入您的第一台 Agent</p>
       <div class="empty-steps">
         <div class="empty-step">
           <span class="step-num">1</span>
-          <span class="step-text">下载探针程序到您的服务器</span>
-          <button class="btn secondary" @click="$emit('download')">⬇️ 探针下载</button>
+          <span class="step-text">生成密钥对（在设置中一键生成）</span>
+          <button class="btn secondary" data-ai-id="ai-guide-genkeys" @click="$emit('settings')">🔑 生成密钥</button>
         </div>
         <div class="empty-step">
           <span class="step-num">2</span>
+          <span class="step-text">下载探针程序到您的服务器（公钥自动注入定制包）</span>
+          <button class="btn secondary" @click="$emit('download')">⬇️ 探针下载</button>
+        </div>
+        <div class="empty-step">
+          <span class="step-num">3</span>
           <span class="step-text">添加节点并配置密钥</span>
           <button class="btn primary" @click="$emit('add')">➕ 添加节点</button>
         </div>
         <div class="empty-step">
-          <span class="step-num">3</span>
+          <span class="step-num">4</span>
           <span class="step-text">一键同步，开始监控</span>
           <button class="btn secondary" @click="$emit('sync')">🔄 全部同步</button>
         </div>

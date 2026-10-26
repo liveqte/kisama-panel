@@ -5,7 +5,7 @@ import { isMobile } from '../composables/useViewport';
 
 const { filterStatus, sortKey, sortOrder, viewMode, keepIpInfo, searchQuery, loading } = useNodes();
 
-defineEmits<{ (e: 'sync'): void }>();
+defineEmits<{ (e: 'sync'): void; (e: 'sync-offline'): void }>();
 
 const toggleOrder = () => {
   sortOrder.value = sortOrder.value === 'asc' ? 'desc' : 'asc';
@@ -73,6 +73,17 @@ const handlePreviewChange = () => {
         title="全部同步：刷新所有节点的状态信息"
       >
         🔃
+      </button>
+      <!-- 📴 紧随全部同步：只重探离线主机（status === 'offline'，与「离线」筛选同口径），
+           在线主机零打扰；无离线节点时上层提示「无需刷新」。同组共同换行适配窄屏 -->
+      <button
+        class="sync-btn"
+        data-ai-id="ai-filter-sync-offline"
+        @click="$emit('sync-offline')"
+        :disabled="loading"
+        title="只刷新离线主机：仅重新探测离线状态的节点，在线主机不重复探测"
+      >
+        📡
       </button>
     </div>
 

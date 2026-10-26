@@ -113,7 +113,7 @@ const terminalWsUrl = ref('');
 
 const {
   nodes, loading, onlineCount,
-  addNode, updateNode, syncAllNodes, syncNodeBaseInfo,
+  addNode, updateNode, syncAllNodes, syncNodeBaseInfo, syncOfflineNodes,
   importConfig,
   globalConfig, saveGlobalConfig
 } = useNodes();
@@ -322,6 +322,19 @@ const handleSyncAll = async () => {
     showToast('部分节点同步失败', 'error');
   }
 };
+// 📴 只刷新离线主机：仅重探已判定离线的节点；一轮扫空时明确提示无需刷新
+const handleSyncOffline = async () => {
+  try {
+    const result = await syncOfflineNodes();
+    if (result.total === 0) {
+      showToast('当前没有离线节点，无需刷新', 'info');
+      return;
+    }
+    showToast(`离线节点同步完成: ${result.success}/${result.total} 成功`, 'success');
+  } catch {
+    showToast('部分离线节点同步失败', 'error');
+  }
+};
 // ===== 弹窗开窗注册表：6 组 show/selected ref 与 6 个开窗工厂收敛为一张表 =====
 type PanelName = 'terminal' | 'terminal2' | 'fileManager' | 'taskManager' | 'aiPrompt' | 'argoTunnel';
 const panels = reactive<Record<PanelName, { visible: boolean; node: AgentNode | null }>>({
@@ -524,7 +537,7 @@ const getTerminalWsUrl = (node: AgentNode) => {
       </div>
     </Transition>
 
-    <NodeFilterSort @sync="handleSyncAll" />
+    <NodeFilterSort @sync="handleSyncAll" @sync-offline="handleSyncOffline" />
 
     <main class="main">
       <NodeList 
@@ -539,6 +552,7 @@ const getTerminalWsUrl = (node: AgentNode) => {
           @add="showForm = true"
           @download="showAgentDownload = true"
           @sync="handleSyncAll"
+          @settings="showGlobalSettings = true"
       />
       
     </main>
@@ -679,6 +693,23 @@ const getTerminalWsUrl = (node: AgentNode) => {
   --chip-error-border: #fecdd3;
   --chip-error-text: #be123c;
 
+  /* 🏷 主机能力标记胶囊（baseinfo.marks）：root/KVM/翼龙/systemd/FUSE 各一枚专属色 */
+  --chip-mark-root-bg: #fffbeb;
+  --chip-mark-root-border: #fcd34d;
+  --chip-mark-root-text: #b45309;
+  --chip-mark-kvm-bg: #f5f3ff;
+  --chip-mark-kvm-border: #c4b5fd;
+  --chip-mark-kvm-text: #6d28d9;
+  --chip-mark-ptero-bg: #f0fdfa;
+  --chip-mark-ptero-border: #5eead4;
+  --chip-mark-ptero-text: #0f766e;
+  --chip-mark-systemd-bg: #eff6ff;
+  --chip-mark-systemd-border: #93c5fd;
+  --chip-mark-systemd-text: #1d4ed8;
+  --chip-mark-fuse-bg: #fdf2f8;
+  --chip-mark-fuse-border: #fbcfe8;
+  --chip-mark-fuse-text: #be185d;
+
   --hover-tint-green: #f0fdf4;
   --hover-tint-purple: #f5f3ff;
   --hover-tint-teal: #f0fdfa;
@@ -722,6 +753,23 @@ const getTerminalWsUrl = (node: AgentNode) => {
   --chip-error-bg: rgba(244, 63, 94, 0.15);
   --chip-error-border: rgba(244, 63, 94, 0.4);
   --chip-error-text: #fb7185;
+
+  /* 🏷 主机能力标记胶囊（深色档）：半透明底 + 亮字，投影在暗色卡片上自动适配 */
+  --chip-mark-root-bg: rgba(245, 158, 11, 0.15);
+  --chip-mark-root-border: rgba(245, 158, 11, 0.4);
+  --chip-mark-root-text: #fbbf24;
+  --chip-mark-kvm-bg: rgba(124, 58, 237, 0.16);
+  --chip-mark-kvm-border: rgba(124, 58, 237, 0.45);
+  --chip-mark-kvm-text: #c4b5fd;
+  --chip-mark-ptero-bg: rgba(13, 148, 136, 0.15);
+  --chip-mark-ptero-border: rgba(13, 148, 136, 0.4);
+  --chip-mark-ptero-text: #2dd4bf;
+  --chip-mark-systemd-bg: rgba(59, 130, 246, 0.15);
+  --chip-mark-systemd-border: rgba(59, 130, 246, 0.4);
+  --chip-mark-systemd-text: #60a5fa;
+  --chip-mark-fuse-bg: rgba(236, 72, 153, 0.14);
+  --chip-mark-fuse-border: rgba(236, 72, 153, 0.4);
+  --chip-mark-fuse-text: #f9a8d4;
 
   --hover-tint-green: rgba(16, 185, 129, 0.12);
   --hover-tint-purple: rgba(124, 58, 237, 0.18);
@@ -1163,6 +1211,32 @@ body {
   text-decoration: underline;
 }
 
+/* ========================================================
+   6.5 🏷 主机能力标记胶囊（baseinfo.marks，agent 0.6.0+）
+       全局基类 + 五色修饰：NodeCard（全量五枚）/ NodeTable（单枚身份）
+       / NodePreview（预览能力行）三处共用，大小覆写见各组件 scoped
+   ======================================================== */
+.mark-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: help;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+}
+.mark-chip.mark-root        { background: var(--chip-mark-root-bg); border-color: var(--chip-mark-root-border); color: var(--chip-mark-root-text); }
+.mark-chip.mark-kvm         { background: var(--chip-mark-kvm-bg); border-color: var(--chip-mark-kvm-border); color: var(--chip-mark-kvm-text); }
+.mark-chip.mark-pterodactyl { background: var(--chip-mark-ptero-bg); border-color: var(--chip-mark-ptero-border); color: var(--chip-mark-ptero-text); }
+.mark-chip.mark-systemd     { background: var(--chip-mark-systemd-bg); border-color: var(--chip-mark-systemd-border); color: var(--chip-mark-systemd-text); }
+.mark-chip.mark-fuse        { background: var(--chip-mark-fuse-bg); border-color: var(--chip-mark-fuse-border); color: var(--chip-mark-fuse-text); }
+
 
 /* ========================================================
    7. 🔮 模态弹窗与动态反馈系统（Modal, Toast）
@@ -1375,11 +1449,6 @@ body {
 :root[data-theme='dark'] .custom-file-zone h4 { color: var(--text); }
 :root[data-theme='dark'] .form-group label,
 :root[data-theme='dark'] .form-section h4 { color: var(--text); }
-:root[data-theme='dark'] .bg-warm-paper {
-  background: rgba(245, 158, 11, 0.1);
-  border-color: rgba(245, 158, 11, 0.3);
-  color: #fbbf24;
-}
 :root[data-theme='dark'] .bg-danger-capsule {
   background: rgba(239, 68, 68, 0.12);
   border-color: rgba(239, 68, 68, 0.35);
@@ -1389,11 +1458,6 @@ body {
   background: var(--chip-error-bg);
   border-color: var(--chip-error-border);
   color: var(--chip-error-text);
-}
-:root[data-theme='dark'] .success-banner {
-  background: var(--chip-online-bg);
-  border-color: var(--chip-online-border);
-  color: var(--chip-online-text);
 }
 :root[data-theme='dark'] .picker-item {
   color: var(--text-soft);

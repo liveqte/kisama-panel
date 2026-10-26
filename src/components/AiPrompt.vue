@@ -83,8 +83,8 @@ const copiedEcdsa = ref(false);
 const copiedEcies = ref(false);
 const copiedShare = ref(false);
 
-// ✅ 节点运行模式（握手后由 x-encrypted 模式位判定）：'encrypted' | 'plain' | 'debug'
-// 仅用于 UI 模式徽标与 DEBUG 跳过 tempkey；连接方式说明不再写入提示词（由技能包承载）
+// ✅ 节点运行模式（x-encrypted 模式位随真实响应嗅探落定）：'encrypted' | 'plain' | 'debug'
+// 仅用于 UI 模式徽标与 DEBUG 免凭证判定；连接方式说明不再写入提示词（由技能包承载）
 const connMode = ref<'encrypted' | 'plain' | 'debug'>('encrypted');
 
 // 展示时的密钥（sanitize 后保证显示与“一键复制”均为干净格式；ECDSA 为 64 位 hex 短格式）
@@ -154,6 +154,13 @@ const buildPrompt = (): string => {
 // 💡 请求序列号：防止快速开关/切换不同节点时，上一次慢请求的结果覆盖最新一次的结果
 let loadSeq = 0;
 
+/**
+ * 网络层失败粗判（超时/断网）：catch 中直接上抛不再重复补握手，
+ * 保持离线节点只挂一轮超时（等同旧握手失败路径），避免双倍等待。
+ */
+const isNetworkishError = (err: any): boolean =>
+  /请求超时|timeout|Failed to fetch|NetworkError|Network request failed|ERR_\w+/i.test(String(err?.message || err || ''));
+
 const load = async () => {
   const seq = ++loadSeq;
   loading.value = true;
@@ -164,17 +171,39 @@ const load = async () => {
       throw new Error('该节点缺少 ECDSA/ECIES 控制端密钥配置，无法通过认证获取临时密钥');
     }
     const client = createClientForNode(props.node, props.globalConfig);
-    // 🌐 必须先建立会话握手：调用 /api/baseinfo 获取 session_key 并完成会话认证，
-    // 否则后续 /api/tempkey 会因服务器尚未建立会话而失败（表现为窗口轮询不到临时密钥）
-    await client.getBaseInfo();
-    // 🌟 握手后由 x-encrypted 模式位判定节点运行模式（UI 徽标展示 + DEBUG 免密钥判定）
-    connMode.value = client.isPlaintextMode ? 'debug' : (client.isPlainAuthMode ? 'plain' : 'encrypted');
-    // 🌟 DEBUG 模式认证形同虚设，无需任何密钥——跳过 /api/tempkey 请求
+    /** 会话模式同步：x-encrypted 模式位随任一真实响应嗅探落定（含失败的 tempkey 响应），返回值供窄化判定 */
+    const syncConnMode = (): 'encrypted' | 'plain' | 'debug' => {
+      connMode.value = client.isPlaintextMode ? 'debug' : (client.isPlainAuthMode ? 'plain' : 'encrypted');
+      return connMode.value;
+    };
+    // 🔀 零预备请求策略：直接请求 /api/tempkey —— 会话新鲜（工厂按 lastConnected 预热/共享
+    //    会话归档命中）时一发直达 0 条预备请求；缺会话/过期无法解密时 AgentClient 内部单飞
+    //    补握手并重试，调用方无感。仅当一发失败才下钻：
+    //    - DEBUG 节点（x-encrypted: false，无 tempkey 端点）→ 失败响应头本身已可判定，免凭证收场
+    //    - 网络层失败（超时/断网）→ 直接上抛，离线不双倍等待
+    //    - 其余（旧版无此端点等）→ 显式真实握手拿权威模式位（缓存命中不含模式位），非 DEBUG 补发
     let key: TempKeyResponse | null = null;
-    if (connMode.value !== 'debug') {
-      key = await client.getTempKey(24);
+    try {
+      const first = await client.getTempKey(24);
+      if (seq !== loadSeq) return;
+      key = first;
+    } catch (firstErr: any) {
+      const failedMode = syncConnMode();
+      if (isNetworkishError(firstErr)) throw firstErr;
+      if (failedMode !== 'debug') {
+        await client.getBaseInfo();
+        if (seq !== loadSeq) return;
+        if (syncConnMode() !== 'debug') {
+          // tempkey 有效期内幂等（重复请求返回同一份密钥），补发安全
+          const retried = await client.getTempKey(24);
+          if (seq !== loadSeq) return;
+          key = retried;
+        }
+      }
     }
-    if (seq !== loadSeq) return; // 已有更新的请求，丢弃本次过期结果
+    if (seq !== loadSeq) return;
+    // 🌟 模式位最终落定：UI 徽标展示 + DEBUG 免凭证语义（认证形同虚设，即便拿到 key 也视作无凭证）
+    if (syncConnMode() === 'debug') key = null;
     tempKey.value = key;
     // 🔒 密钥净化：展示与一键复制均为干净格式（ECDSA 归一为 64 位 hex 短格式；debug 模式无密钥）
     ecdsaKey.value = key ? sanitizeKeyInput(key.ecdsa.private_key, 'ecdsa') : '';

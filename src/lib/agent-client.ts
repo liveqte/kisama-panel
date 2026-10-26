@@ -113,6 +113,14 @@ export interface BaseInfo {
   swap_total: number;
   version: string;
   virtualization: string;
+  /**
+   * 🏷 主机能力标记（agent 0.6.0 additive，P 级进程级静态，整份 baseinfo 随节点自动落盘/云同步）。
+   * 契约（API.MD 第十五节）：已确认成立的能力短名集合，值域当前
+   * root / kvm / pterodactyl / systemd / fuse（顺序固定，可同时多项）；
+   * 字段缺失 = 未探测或不适用（旧版代理 / 非 Linux / 低权限副本），客户端按"未知"处理不得猜测；
+   * [] = 已探测且无命中；null 非法按缺失处理；未知取值必须忽略；不得用 virtualization 反推。
+   */
+  marks?: string[];
   session_key: string; 
   noise_key?: {
     controller: { private: string; };
@@ -400,6 +408,24 @@ export async function aesGcmDecryptResponse(base64Payload: string, keyBytes: Uin
   return new TextDecoder().decode(plainBytes);
 }
 
+/**
+ * aesGcmDecryptResponse 的二进制变体 (0.6.1 下载加密契约): 解密后不做 UTF-8 文本化,
+ * 直接返回原始字节 —— 文件下载的密文容器可能承载任意二进制 (zip/密钥/软件), 经
+ * TextDecoder 往返会损坏非 UTF-8 字节。
+ */
+export async function aesGcmDecryptResponseBytes(base64Payload: string, keyBytes: Uint8Array): Promise<Uint8Array> {
+  const container = parseAesContainerText(base64Payload);
+  if (!container) throw new Error('下载响应不是 session_key AES 密文容器');
+  const nonce = b64ToBytes(container.nonce);
+  const tag = b64ToBytes(container.tag);
+  const ciphertext = b64ToBytes(container.ciphertext);
+  if (!nonce.length || !tag.length || !ciphertext.length) throw new Error('AES 密文容器字段缺失');
+  const combined = new Uint8Array(ciphertext.length + tag.length);
+  combined.set(ciphertext);
+  combined.set(tag, ciphertext.length);
+  return gcm(keyBytes, nonce).decrypt(combined);
+}
+
 export async function eciesDecryptResponse(base64Payload: string, privateKeyHex: string, debug = false) {
   try {
     let rawB64 = base64Payload.trim().replace(/[\s\n\r]/g, '');
@@ -420,6 +446,59 @@ export async function eciesDecryptResponse(base64Payload: string, privateKeyHex:
     const hint = `ECIES 解密失败 (${err?.message || err})：解密私钥与代理端加密所用公钥不匹配。请检查是否使用与签名来源配套的 ECIES 私钥 —— 静态签名 → 静态 ECIES 私钥；临时签名（getTempKey）→ 同一份响应中的临时 ECIES 私钥，且密钥未过期。`;
     throw new Error(hint);
   }
+}
+
+// ==================== 会话缓存与惰性握手（零预备请求策略） ====================
+
+/**
+ * 🔮 跨实例共享会话缓存（模块级，按节点信标 hostKey 归档）：
+ * 面板内多个组件（任务/文件/终端/Argo 等）各自 new AgentClient，原先每个实例都要
+ * 独立跑一遍 /api/baseinfo 握手。现改为：任一实例握手成功后把会话要素写入此处，
+ * 其余新实例在可信窗口内直接种子化复用，首个请求零预备直达。
+ * 仅存内存（不落盘），页面刷新即清零；过期由 safeFetch 惰性重握手自愈兜底。
+ */
+interface SharedNodeSession {
+  baseinfo: BaseInfo;
+  sessionKeyB64?: string;
+  agentVersion?: string;
+  plaintextMode: boolean;
+  plainAuthMode: boolean;
+  fetchedAt: number;
+}
+const sharedSessionCache = new Map<string, SharedNodeSession>();
+const SHARED_SESSION_CACHE_MAX = 48;
+
+/**
+ * 上次握手/同步的新鲜度信任窗口（毫秒）。
+ * createClientForNode 按 node.lastConnected（最近一次成功同步=真实回包）预热会话：
+ * 窗口内信任 baseinfo 缓存（含 session_key/noise_key），窗口外回退到每次真实握手。
+ * 窗口内的最大风险是节点侧发生密钥轮换 —— 由 safeFetch 的惰性补握手自愈兜底，
+ * 代价仅为多一次透明重试，不阻塞不报错。
+ */
+export const BASEINFO_TRUST_TTL_MS = 5 * 60_000;
+
+/** getBaseInfo({ maxAgeMs }) 允许的最大缓存信任期，防止调用方传入过大窗口放大密钥轮换风险 */
+const BASEINFO_MAX_TRUST_MS = BASEINFO_TRUST_TTL_MS;
+
+/** 🏷 错误标记：目标端点直接调用时发现会话缺失/过期无法解密 —— 可经重拉 baseinfo 自愈 */
+function markSessionNeeded(err: Error): Error {
+  (err as any).sessionNeeded = true;
+  return err;
+}
+
+function saveSharedSession(hostKey: string, entry: SharedNodeSession): void {
+  if (!hostKey) return;
+  sharedSessionCache.set(hostKey, entry);
+  // 简易容量淘汰：Map 迭代序即插入序，超限时淘汰最旧归档
+  if (sharedSessionCache.size > SHARED_SESSION_CACHE_MAX) {
+    const oldest = sharedSessionCache.keys().next().value;
+    if (oldest !== undefined) sharedSessionCache.delete(oldest);
+  }
+}
+
+/** 查询节点的共享会话归档（可信窗口判断交由调用方按 fetchedAt 决定） */
+export function getSharedNodeSession(hostKey: string): SharedNodeSession | null {
+  return sharedSessionCache.get(hostKey) || null;
 }
 
 // ==================== 核心类 ====================
@@ -461,6 +540,12 @@ export class AgentClient {
   private sessionKey?: Uint8Array;
   /** 密钥轮换恢复：本轮是否已重拉过 baseinfo（成功请求后复位），防循环 */
   private keyRefreshedInFlight: boolean = false;
+  /** 会话补握手单飞：并发请求（如打开任务面板的 6 个并行读取同时失败）只触发一次真实 baseinfo 拉取 */
+  private sessionRefreshing?: Promise<BaseInfo>;
+  /** 实例内缓存的最近一次 baseinfo 回包：惰性握手与 getBaseInfo({ maxAgeMs }) 缓存读取共用 */
+  private baseinfoCache?: { info: BaseInfo; fetchedAt: number };
+  /** 共享会话缓存归档键：baseURL + PHP 反代目标（x-target-host），同源不同后端的节点不互相污染 */
+  private readonly hostKey: string;
   /**
    * 节点 DEBUG 模式：当节点回应包携带 x-encrypted: false 时置位
    * (docs/API.MD 第十节 x-encrypted 模式位规范：false 仅属于 DEBUG 模式)。
@@ -487,11 +572,16 @@ export class AgentClient {
   }
 
   /** 代理端版本：来自 baseinfo 响应与 x-agent-version 响应头（先到先得，用于特性路由） */
-  private agentVersion?: string;
+  private agentVersionHint?: string;
+
+  /** 已知代理端版本快照：可由预热会话/任意响应头得知，无需先行握手；未知返回 undefined */
+  get knownAgentVersion(): string | undefined {
+    return this.agentVersionHint;
+  }
 
   /** 是否 PHP 代理：PHP 独有路由（如 POST /api/file/delete）的判定依据 */
   get isPhpAgent(): boolean {
-    return !!this.agentVersion && this.agentVersion.toLowerCase().includes('php');
+    return !!this.agentVersionHint && this.agentVersionHint.toLowerCase().includes('php');
   }
 
   constructor(options: AgentClientOptions) {
@@ -509,6 +599,8 @@ export class AgentClient {
       if (tPath) base += tPath;
     }
     this.baseURL = base;
+    // 共享会话缓存归档键：同源不同 PHP 反代目标（x-target-host）视为不同节点归档，避免会话污染
+    this.hostKey = base + (tHost ? `#${tHost}` : '');
     this.isPhpProxyNode = options.domain.includes("#");
     this.forceProxy = options.forceProxy?.trim() || undefined;
     this.relayMode = options.relayMode ?? 'auto';
@@ -537,12 +629,17 @@ export class AgentClient {
     return pickProxyTunnelFor(url, this.relayMode === 'auto' ? undefined : { relayMode: this.relayMode });
   }
 
-  // src/lib/agent-client.ts (只修改静态 uploadStatusPage 方法)
-
+  /**
+   * 状态页上报：POST {phpUrl}?token=...，text/plain 简单请求绕过 CORS 预检。
+   * 载荷两种形态：
+   * - StatusPageNodeSummary[]（useNodes 自动推送，仅节点名单）；
+   * - { nodes, proxies }（Setting 大保存/手动同步的合并信封，proxies 为全局中转站点池）。
+   * 节点摘要中的 relayMode 仅在不跟随全局（force/direct）时输出，供监控站按字段选择路由。
+   */
   static async uploadStatusPage(
-    phpUrl: string, 
-    token: string, 
-    nodesSummary: { id: string; name: string; domain: string }[]
+    phpUrl: string,
+    token: string,
+    nodesSummary: StatusPageNodeSummary[] | { nodes: StatusPageNodeSummary[]; proxies: string[] }
   ): Promise<any> {
     const targetUrl = new URL(phpUrl);
     targetUrl.searchParams.set('token', token);
@@ -584,14 +681,15 @@ export class AgentClient {
     const looksLikeCipher = /^[A-Za-z0-9+/=]{100,}$/.test(rawText.trim()) && !rawText.trim().startsWith('{');
     if (!opts.isEncryptedHeader && !looksLikeCipher) return rawText;
 
-    const versionAtLeastSessionAes = !this.agentVersion || isVersionAtLeast(this.agentVersion, AGENT_SESSION_AES_VERSION);
-    const knownSessionAesAgent = !!this.agentVersion && isVersionAtLeast(this.agentVersion, AGENT_SESSION_AES_VERSION);
+    const versionAtLeastSessionAes = !this.agentVersionHint || isVersionAtLeast(this.agentVersionHint, AGENT_SESSION_AES_VERSION);
+    const knownSessionAesAgent = !!this.agentVersionHint && isVersionAtLeast(this.agentVersionHint, AGENT_SESSION_AES_VERSION);
     const sessionAesHint = 'session_key 解密失败：该节点为 0.5.6+，响应使用 baseinfo 下发的 session_key 加密。'
       + '可能原因：会话密钥已被服务端轮换（临时密钥过期）或面板与 Agent 版本未成对升级，请重连节点刷新会话。';
 
     // 已知 0.5.6+ 节点且响应已加密，但当前会话没有 session_key：直接给出明确指引，不误入 ECIES 报错
+    // 🏷 该错误可由重拉 baseinfo 自愈（惰性握手），标记后交由 safeFetch 自动恢复
     if (!opts.isBaseInfoEndpoint && knownSessionAesAgent && opts.isEncryptedHeader && !this.sessionKey) {
-      throw new Error('节点为 0.5.6+ 且响应已加密，但当前会话缺少 session_key：请重连节点完成 baseinfo 握手后再操作');
+      throw markSessionNeeded(new Error('节点为 0.5.6+ 且响应已加密，但当前会话缺少 session_key：请重连节点完成 baseinfo 握手后再操作'));
     }
 
     // 0.5.6+ 主路径（baseinfo 除外）：AES-256-GCM(session_key)
@@ -599,7 +697,7 @@ export class AgentClient {
       try {
         return await aesGcmDecryptResponse(rawText, this.sessionKey);
       } catch (aesErr) {
-        if (knownSessionAesAgent && opts.isEncryptedHeader) throw new Error(sessionAesHint);
+        if (knownSessionAesAgent && opts.isEncryptedHeader) throw markSessionNeeded(new Error(sessionAesHint));
         // 版本未知 / 盲测误判：回落 ECIES 继续尝试
       }
     }
@@ -608,9 +706,10 @@ export class AgentClient {
     if (this.eciesSkPem) {
       try {
         return await eciesDecryptResponse(rawText, this.eciesSkPem);
-      } catch (decryptErr) {
+      } catch (decryptErr: any) {
         // 仅当 Header 明确声明加密却解密失败时才抛出异常；如果是盲测误判，则保持原样输出
-        if (opts.isEncryptedHeader) throw decryptErr;
+        // 🏷 解密失败 = 会话密钥缺失/过期（服务端轮换），可经重拉 baseinfo 取新密钥自愈
+        if (opts.isEncryptedHeader) throw markSessionNeeded(decryptErr instanceof Error ? decryptErr : new Error(String(decryptErr)));
       }
     }
     return rawText;
@@ -669,8 +768,8 @@ export class AgentClient {
       }
       // 记录代理端版本（PHP 无条件发送该头，其余版本加密响应携带），供 PHP 独有路由判定
       const agentVersionHeader = res.headers.get("x-agent-version") || res.headers.get("X-Agent-Version");
-      if (agentVersionHeader && !this.agentVersion) {
-        this.agentVersion = agentVersionHeader;
+      if (agentVersionHeader && !this.agentVersionHint) {
+        this.agentVersionHint = agentVersionHeader;
       }
 
       // 1. 标准判定：从 Header 读取
@@ -701,73 +800,105 @@ export class AgentClient {
     const isBaseInfoCall = (() => { try { return new URL(url).pathname.endsWith('/api/baseinfo'); } catch { return false; } })();
     const canSign = !this.plaintextMode && !!this.ecdsaSkPem;
 
-    let { res, data } = await this.doFetch(url, options);
-    if (res.ok) this.keyRefreshedInFlight = false;
-
-    // ── 旧版 agent 识别（≤0.4.7 白名单"静默验签失败"）──
-    // 旧版 /api/baseinfo 是验签失败匿名放行白名单：签名无效时也返回 HTTP 200，但响应
-    // 明文且剔除 session_key 等动态密钥（非 401，401 分支捕获不到）。面板 0.6.0 起不再
-    // 兼容旧协议，此处不做降级重试，直接给出升级指引。
-    // （canSign 在 doFetch 前计算，此处必须复核 !this.plaintextMode：DEBUG 节点首个响应
-    //   已携带 x-encrypted: false 置位明文模式，缺 session_key 属正常，不得误入本分支）
-    if (res.ok && canSign && !this.plaintextMode && isBaseInfoCall) {
-      let parsed: any = null;
-      try { parsed = typeof data === 'string' ? JSON.parse(data) : null; } catch { parsed = null; }
-      const isBaseInfoShape = !!parsed && typeof parsed === 'object' && ('arch' in parsed || 'os' in parsed);
-      if (isBaseInfoShape && !parsed.session_key) {
-        // 🌟 生产明文认证模式（x-encrypted: plain，PHP 独有）：服务端恒不下发 session_key
-        //（docs/API.MD 第十节），缺 session_key 属正常；plain 头本身即"已认证"（验签通过才回 plain）。
-        if (this.plainAuthMode) return { res, data };
-        // 现行 agent ECDSA 密钥配置错误时同样表现为 200 无 session_key，按版本号区分两种原因：
-        const ver = typeof parsed.version === 'string' ? parsed.version : '';
-        if (ver && !isVersionAtLeast(ver, MIN_SUPPORTED_AGENT_VERSION)) {
-          throw new Error(`该节点运行旧版 Agent（${ver}），面板 0.6.0 起已停止支持且无法连接，请手动升级 Agent 至 ${MIN_SUPPORTED_AGENT_VERSION} 以上`);
+    // 🔀 会话自愈循环（零预备请求策略核心）：不预热 /api/baseinfo，直接打目标端点。
+    // 最多两轮 —— 首轮失败若属于「会话缺失/过期无法解密」（sessionNeeded 标记），单飞补握手
+    // 一次（并发请求共享同一次拉取）后重试；其它错误（含 baseinfo 自身）原样上抛。
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let res: Response;
+      let data: any;
+      try {
+        ({ res, data } = await this.doFetch(url, options));
+      } catch (err: any) {
+        if (attempt === 0 && (err as any)?.sessionNeeded && !isBaseInfoCall) {
+          try {
+            await this.refreshSessionOnce();
+          } catch (refreshErr: any) {
+            // 补握手失败 = 更可诊断的真实原因（超时/网络 = 离线；验签/解密 = 密钥配置），
+            // 让位抛出：调用方可直接据此判离线，无需再原地挂满一轮重试超时。
+            throw refreshErr instanceof Error ? refreshErr : new Error(String(refreshErr));
+          }
+          continue;
         }
-        // 按模式位规范：带签名请求拿不到 session_key 且响应头未声明 DEBUG（false）
-        // → 生产模式验签未通过（ECDSA 被拒 / 密钥不匹配），绝不置位明文模式（防误降级）。
-        const resHeader = res.headers.get("x-encrypted") || res.headers.get("X-Encrypted");
-        if (resHeader === "false") {
-          console.warn(`[AgentClient] 节点 ${this.baseURL} 返回 x-encrypted: false 却缺失 session_key：旧版违规实现，请升级代理端`);
-        } else {
-          console.warn(`[AgentClient] 节点 ${this.baseURL} 签名被拒绝（baseinfo 匿名放行且无 session_key）：请检查 ECDSA/ECIES 密钥配置，或 Agent 版本过旧（≤0.4.7）`);
-        }
-        // 保持原响应返回（匿名 baseinfo 数据仍可供 UI 展示基础信息，session_key 门禁交由调用方把关）
+        throw err;
       }
-    }
+      if (res.ok) this.keyRefreshedInFlight = false;
 
-    // ── 密钥轮换恢复（agent 0.4.8：tempkey 过期会轮换 session_key）──
-    // 遇 401 且此前启用过 AES 体加密（缓存有 session_key）时，作废缓存 session_key、
-    // 重拉 baseinfo 取新密钥后重试一次（每轮仅一次，防循环）。
-    if (
-      res.status === 401 && canSign && !isBaseInfoCall &&
-      !this.keyRefreshedInFlight && this.sessionKey
-    ) {
-      this.keyRefreshedInFlight = true;
-      this.sessionKey = undefined;
-      try { await this.getBaseInfo(); } catch { /* 刷新失败则按原错误返回 */ }
-      const retry = await this.doFetch(url, options);
-      if (retry.res.ok) this.keyRefreshedInFlight = false;
-      return retry;
-    }
+      // ── 旧版 agent 识别（≤0.4.7 白名单"静默验签失败"）──
+      // 旧版 /api/baseinfo 是验签失败匿名放行白名单：签名无效时也返回 HTTP 200，但响应
+      // 明文且剔除 session_key 等动态密钥（非 401，401 分支捕获不到）。面板 0.6.0 起不再
+      // 兼容旧协议，此处不做降级重试，直接给出升级指引。
+      // （canSign 在 doFetch 前计算，此处必须复核 !this.plaintextMode：DEBUG 节点首个响应
+      //   已携带 x-encrypted: false 置位明文模式，缺 session_key 属正常，不得误入本分支）
+      if (res.ok && canSign && !this.plaintextMode && isBaseInfoCall) {
+        let parsed: any = null;
+        try { parsed = typeof data === 'string' ? JSON.parse(data) : null; } catch { parsed = null; }
+        const isBaseInfoShape = !!parsed && typeof parsed === 'object' && ('arch' in parsed || 'os' in parsed);
+        if (isBaseInfoShape && !parsed.session_key) {
+          // 🌟 生产明文认证模式（x-encrypted: plain，PHP 独有）：服务端恒不下发 session_key
+          //（docs/API.MD 第十节），缺 session_key 属正常；plain 头本身即"已认证"（验签通过才回 plain）。
+          if (this.plainAuthMode) return { res, data };
+          // 现行 agent ECDSA 密钥配置错误时同样表现为 200 无 session_key，按版本号区分两种原因：
+          const ver = typeof parsed.version === 'string' ? parsed.version : '';
+          if (ver && !isVersionAtLeast(ver, MIN_SUPPORTED_AGENT_VERSION)) {
+            throw new Error(`该节点运行旧版 Agent（${ver}），面板 0.6.0 起已停止支持且无法连接，请手动升级 Agent 至 ${MIN_SUPPORTED_AGENT_VERSION} 以上`);
+          }
+          // 按模式位规范：带签名请求拿不到 session_key 且响应头未声明 DEBUG（false）
+          // → 生产模式验签未通过（ECDSA 被拒 / 密钥不匹配），绝不置位明文模式（防误降级）。
+          const resHeader = res.headers.get("x-encrypted") || res.headers.get("X-Encrypted");
+          if (resHeader === "false") {
+            console.warn(`[AgentClient] 节点 ${this.baseURL} 返回 x-encrypted: false 却缺失 session_key：旧版违规实现，请升级代理端`);
+          } else {
+            console.warn(`[AgentClient] 节点 ${this.baseURL} 签名被拒绝（baseinfo 匿名放行且无 session_key）：请检查 ECDSA/ECIES 密钥配置，或 Agent 版本过旧（≤0.4.7）`);
+          }
+          // 保持原响应返回（匿名 baseinfo 数据仍可供 UI 展示基础信息，session_key 门禁交由调用方把关）
+        }
+      }
+      // ── 密钥轮换恢复（agent 0.4.8：tempkey 过期会轮换 session_key）──
+      // 遇 401 且此前启用过 AES 体加密（缓存有 session_key）时，作废缓存 session_key、
+      // 重拉 baseinfo 取新密钥后重试一次（每轮仅一次，防循环）。
+      if (
+        res.status === 401 && canSign && !isBaseInfoCall &&
+        !this.keyRefreshedInFlight && this.sessionKey
+      ) {
+        this.keyRefreshedInFlight = true;
+        this.sessionKey = undefined;
+        try { await this.refreshSessionOnce(); } catch { /* 刷新失败则按原错误返回 */ }
+        const retry = await this.doFetch(url, options);
+        if (retry.res.ok) this.keyRefreshedInFlight = false;
+        return retry;
+      }
 
-    // ── 0.5.6 session_key 轮换恢复（docs/API.MD 十二）──
-    // 签名与 session_key 无关：服务端轮换后签名仍验通过，但请求体 AES 解密失败，
-    // agent 返回 400 "AES Decrypt failed"（非 401）。作废缓存 session_key、重拉
-    // baseinfo 取新密钥后重试一次（doFetch 会对重试请求体用新密钥重新加密）。
-    if (
-      res.status === 400 && canSign && !isBaseInfoCall &&
-      !this.keyRefreshedInFlight && this.sessionKey &&
-      typeof data === 'string' && data.includes('AES Decrypt failed')
-    ) {
-      this.keyRefreshedInFlight = true;
-      this.sessionKey = undefined;
-      try { await this.getBaseInfo(); } catch { /* 刷新失败则按原错误返回 */ }
-      const retry = await this.doFetch(url, options);
-      if (retry.res.ok) this.keyRefreshedInFlight = false;
-      return retry;
-    }
+      // ── 0.5.6 session_key 轮换恢复（docs/API.MD 十二）──
+      // 签名与 session_key 无关：服务端轮换后签名仍验通过，但请求体 AES 解密失败，
+      // agent 返回 400 "AES Decrypt failed"（非 401）。作废缓存 session_key、重拉
+      // baseinfo 取新密钥后重试一次（doFetch 会对重试请求体用新密钥重新加密）。
+      if (
+        res.status === 400 && canSign && !isBaseInfoCall &&
+        !this.keyRefreshedInFlight && this.sessionKey &&
+        typeof data === 'string' && data.includes('AES Decrypt failed')
+      ) {
+        this.keyRefreshedInFlight = true;
+        this.sessionKey = undefined;
+        try { await this.refreshSessionOnce(); } catch { /* 刷新失败则按原错误返回 */ }
+        const retry = await this.doFetch(url, options);
+        if (retry.res.ok) this.keyRefreshedInFlight = false;
+        return retry;
+      }
 
-    return { res, data };
+      return { res, data };
+    }
+    // 理论不可达（循环内所有分支均已 return）
+    throw new Error('safeFetch 重试上限意外穿透');
+  }
+
+  /** 会话补握手单飞：并发请求（如任务面板 6 个并行读取同时解密失败）共享同一次 baseinfo 拉取 */
+  private refreshSessionOnce(): Promise<BaseInfo> {
+    if (!this.sessionRefreshing) {
+      this.sessionRefreshing = this.getBaseInfo().finally(() => {
+        this.sessionRefreshing = undefined;
+      });
+    }
+    return this.sessionRefreshing;
   }
 
   // 💡 【彻底修复 vue-tsc 编译隐患】：移除了可选问号，转为标准的确定性公共方法
@@ -809,10 +940,76 @@ export class AgentClient {
       return data as unknown as T;
     }
   }
-  async getBaseInfo(): Promise<BaseInfo> {
-    const res = await this.request<BaseInfo>("GET", "/api/baseinfo");
+  /**
+   * 🔮 预置会话（工厂与重连复用场景）：把可信的旧 baseinfo / 模式位 / 版本直接种入实例，
+   * 后续请求若会话仍有效则零握手直达；密钥已轮换时由 safeFetch 惰性补握手自愈兜底。
+   * baseinfo 缺 session_key 且无明文模式标记时（不可信种子）仅作为展示缓存，不落共享归档。
+   */
+  seedSession(seed: {
+    baseinfo?: BaseInfo | null;
+    sessionKeyB64?: string;
+    agentVersion?: string;
+    plaintextMode?: boolean;
+    plainAuthMode?: boolean;
+    fetchedAt?: number;
+  }): void {
+    const fetchedAt = seed.fetchedAt ?? Date.now();
+    const info = seed.baseinfo;
+    const isUsableBaseinfo = !!info && typeof info === 'object' && ('arch' in info);
+    if (seed.sessionKeyB64) {
+      try { this.sessionKey = b64ToBytes(seed.sessionKeyB64); } catch { /* 非法种子忽略 */ }
+    } else if (isUsableBaseinfo && info!.session_key) {
+      try { this.sessionKey = b64ToBytes(info!.session_key); } catch { /* 非法种子忽略 */ }
+    }
+    if (isUsableBaseinfo && info!.version) this.agentVersionHint = info!.version;
+    else if (seed.agentVersion) this.agentVersionHint = seed.agentVersion;
+    if (seed.plaintextMode) this.plaintextMode = true;
+    if (seed.plainAuthMode) this.plainAuthMode = true;
+    if (isUsableBaseinfo) this.baseinfoCache = { info: info!, fetchedAt };
+  }
+
+  /** 会话要素落账：成功拿到 baseinfo 后同步实例状态、实例缓存与跨实例共享归档 */
+  private absorbBaseinfo(res: BaseInfo): void {
     if (res.session_key) this.sessionKey = b64ToBytes(res.session_key);
-    if (res.version) this.agentVersion = res.version;
+    if (res.version) this.agentVersionHint = res.version;
+    this.baseinfoCache = { info: res, fetchedAt: Date.now() };
+    if (typeof res === 'object' && res !== null && ('arch' in res || 'os' in res)) {
+      saveSharedSession(this.hostKey, {
+        baseinfo: res,
+        sessionKeyB64: res.session_key,
+        agentVersion: res.version || this.agentVersionHint,
+        plaintextMode: this.plaintextMode,
+        plainAuthMode: this.plainAuthMode,
+        fetchedAt: Date.now(),
+      });
+    }
+  }
+
+  /**
+   * 🔀 节点信息获取（零预备请求策略的「读」路径）：
+   * - 不传 maxAgeMs（缺省）：恒走网络实时握手/刷新（语义与旧版一致，状态探测/版本比对类调用方使用）；
+   * - 传 maxAgeMs：先查实例缓存（工厂已按 node.lastConnected 预热），命中即零网络返回，
+   *   未命中再查跨实例共享归档（同节点其它面板刚握手过），仍可用后直接种入实例并返回；
+   *   两级都过期/缺失才走网络。命中缓存时同样恢复 session_key/版本/模式位，保证后续请求直接可用。
+   */
+  async getBaseInfo(opts?: { maxAgeMs?: number }): Promise<BaseInfo> {
+    const maxAgeMs = Math.max(0, Math.min(opts?.maxAgeMs ?? 0, BASEINFO_MAX_TRUST_MS));
+    if (maxAgeMs > 0) {
+      const now = Date.now();
+      const cached = this.baseinfoCache;
+      if (cached?.info && now - cached.fetchedAt < maxAgeMs) {
+        if (cached.info.session_key) this.sessionKey = this.sessionKey || b64ToBytes(cached.info.session_key);
+        if (cached.info.version && !this.agentVersionHint) this.agentVersionHint = cached.info.version;
+        return cached.info;
+      }
+      const shared = getSharedNodeSession(this.hostKey);
+      if (shared?.baseinfo && now - shared.fetchedAt < maxAgeMs) {
+        this.seedSession({ ...shared, fetchedAt: shared.fetchedAt });
+        return shared.baseinfo;
+      }
+    }
+    const res = await this.request<BaseInfo>("GET", "/api/baseinfo");
+    this.absorbBaseinfo(res);
     return res;
   }
   async getStatus(): Promise<SystemStatus> { return this.request<SystemStatus>("GET", "/api/status"); }
@@ -903,11 +1100,26 @@ export class AgentClient {
     }
   }
   async downloadFile(path: string): Promise<{ headers: Record<string, string>, blob: Blob }> {
-    const { res, data } = await this.safeFetch(`${this.baseURL}/api/file/download`, { method: "POST", body: JSON.stringify({ path }), responseType: 'blob' });
+    // 🔐 0.6.1 下载加密契约 (docs/API.MD 下载加密小节): 请求带 x-dl-enc:1 opt-in, 文件
+    // ≤ DOWNLOAD_ENCRYPT_MAX(缺省 4MiB) 的响应为 AES-GCM(session_key) 容器 (x-encrypted:
+    // true) → 解密回原始字节; 超阈值 / 旧代理 / DEBUG 节点 → 原始字节直返。一律按
+    // x-encrypted 响应头分支, 旧代理零适配。
+    const { res, data } = await this.safeFetch(`${this.baseURL}/api/file/download`,
+      { method: "POST", body: JSON.stringify({ path }), responseType: 'blob', headers: { 'x-dl-enc': '1' } });
     if (!res.ok) throw new AgentAPIError(`Download failed`, res.status, data);
     const headers: Record<string, string> = {};
     res.headers.forEach((v, k) => (headers[k] = v));
-    return { headers, blob: data }; 
+    const encHeader = headers['x-encrypted'] || headers['X-Encrypted'];
+    if (encHeader === 'true' && !this.plaintextMode && !this.plainAuthMode) {
+      if (!this.sessionKey) throw markSessionNeeded(new Error('加密下载响应但会话缺少 session_key：请重连节点刷新会话后重试'));
+      const rawText = await (data as Blob).text();
+      const bytes = await aesGcmDecryptResponseBytes(rawText, this.sessionKey);
+      // 拷贝到新 Uint8Array (确持有独立 ArrayBuffer) 以满足 BlobPart 类型
+      const out = new Uint8Array(bytes.length);
+      out.set(bytes);
+      return { headers, blob: new Blob([out]) };
+    }
+    return { headers, blob: data };
   }
   async deleteFiles(paths: string[]): Promise<FileDeleteResponse> {
     // 🌟 PHP 代理优先走 POST /api/file/delete（部分主机/网关禁用 DELETE 方法，
@@ -1001,15 +1213,47 @@ export function effectiveNodeDomain(node: Pick<AgentNode, 'domain' | 'resolvedUr
 }
 
 /**
+ * 状态页资产摘要（上报给监控站的非敏感字段集合）：
+ * useNodes.autoPushToStatusPage 与 Setting.triggerStatusPageUpload 共用本助手，保证两处口径一致。
+ * relayMode 为节点级路由策略，仅当节点不跟随全局（force 强制中转 / direct 强制直连）时下发；
+ * 字段缺省 = auto（跟随全局中转设置），监控站结合 proxies 中转名单自行选路。
+ */
+export interface StatusPageNodeSummary {
+  id: string;
+  name: string;
+  domain: string;
+  relayMode?: Exclude<NodeRelayMode, 'auto'>;
+}
+
+/** 从节点剥离出状态页摘要：锁定 id/name/有效域名 + 不跟随全局时的显式中转策略 */
+export function statusPageNodeSummary(
+  node: Pick<AgentNode, 'id' | 'name' | 'domain' | 'resolvedUrl' | 'relayMode'>
+): StatusPageNodeSummary {
+  const summary: StatusPageNodeSummary = {
+    id: node.id,
+    name: node.name,
+    domain: effectiveNodeDomain(node)
+  };
+  if (node.relayMode === 'force' || node.relayMode === 'direct') {
+    summary.relayMode = node.relayMode;
+  }
+  return summary;
+}
+
+/**
  * 节点客户端工厂：收敛「节点级密钥优先、全局配置兜底 + new AgentClient」的重复样板
- * （原先在 useNodes / task-daemon / App / FileManager / Terminal / Terminal2 / UpdateModal / AiPrompt 八处各写一份）
+ * （原先在 useNodes / task-daemon / App / FileManager / Terminal / Terminal2 / UpdateModal 八处各写一份）
+ * 🔮 零预备请求预热：节点在 BASEINFO_TRUST_TTL_MS 内成功同步过（lastConnected 新鲜）时，
+ *    其 baseinfo（含 session_key/noise_key/版本/明文模式位，由 useNodes 同步实时落账）
+ *    大概率依然有效 —— 直接种入实例，首个业务请求零预备直达；
+ *    密钥已被节点轮换时由 safeFetch 惰性补握手自愈（代价仅为一次透明重试）。
  */
 export function createClientForNode(
-  node: Pick<AgentNode, 'domain' | 'resolvedUrl' | 'ecdsaPrivateKey' | 'eciesPrivateKey' | 'relayMode'>,
+  node: Pick<AgentNode, 'domain' | 'resolvedUrl' | 'ecdsaPrivateKey' | 'eciesPrivateKey' | 'relayMode' | 'baseinfo' | 'lastConnected'>,
   globalConfig?: { ecdsaPrivateKey?: string; eciesPrivateKey?: string },
   opts: { timeout?: number; Encryption?: boolean; forceProxy?: string } = {}
 ): AgentClient {
-  return new AgentClient({
+  const client = new AgentClient({
     domain: effectiveNodeDomain(node),
     eciesPrivateKey: node.eciesPrivateKey || globalConfig?.eciesPrivateKey || '',
     ecdsaPrivateKey: node.ecdsaPrivateKey || globalConfig?.ecdsaPrivateKey || '',
@@ -1018,4 +1262,15 @@ export function createClientForNode(
     forceProxy: opts.forceProxy,
     relayMode: node.relayMode,
   });
+  // 🔮 零预备请求预热：仅当节点持有的 baseinfo 带 session_key（常规加密会话，此前的成功回包）
+  //    且 lastConnected 在新鲜窗口内时种入 —— DEBUG（x-encrypted: false）与生产明文认证
+  //    （x-encrypted: plain）节点的会话身份无法从裸 baseinfo 判定，必须交给真实响应的模式
+  //    位嗅探，故不做预热（走网络握手，与旧语义一致）。
+  if (
+    node.lastConnected && node.baseinfo && node.baseinfo.session_key &&
+    Date.now() - node.lastConnected <= BASEINFO_TRUST_TTL_MS
+  ) {
+    client.seedSession({ baseinfo: node.baseinfo, fetchedAt: node.lastConnected });
+  }
+  return client;
 }

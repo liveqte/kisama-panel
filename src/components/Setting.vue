@@ -7,12 +7,14 @@ const loadKeyLib = () => (keyLib ??= import('../lib/generate_key'));
 import { validatePemKey } from "../lib/validatePemKey";
 import { sanitizeKeyInput } from '../lib/key-normalize';
 // 💡 ✨ 引入刚才升级好的安保网络层单例
-import { AgentClient, effectiveNodeDomain } from '../lib/agent-client'; //
+import { AgentClient, statusPageNodeSummary } from '../lib/agent-client'; //
 import { readProxyConfig, probeDomains } from '../lib/proxy-health'; //
 import { useConfirm } from '../composables/useConfirm';
 // ☁️ 状态页推送节点名单统一取自 useNodes（单一数据源）
 import { useNodes } from '../composables/useNodes';
 import { useToast } from '../composables/useToast';
+// ⚙️ 后台轮询可调参数（三循环开关+周期的开机读取与保存应用）
+import { taskDaemon, type PollPrefs } from '../lib/task-daemon';
 const { showToast } = useToast();
 const { confirmDialog } = useConfirm();
 
@@ -66,6 +68,17 @@ const statusPageUrl = ref(''); //
 const statusPageToken = ref(''); //
 const statusPageSyncStatus = ref<'idle' | 'syncing' | 'success' | 'error'>('idle'); //
 
+// ---- ⚙️ 节点在线探测轮询（开关+周期；任务维护在任务中心页脚、云同步在 WebDAV 登录弹窗配调） ----
+// 初始值从 daemon 单例读取（其 start() 前已与 localStorage 对账）；开门时保存一次即生效
+const POLL_MINUTE_OPTIONS = [1, 2, 3, 5, 10, 15, 30, 60];
+const pollProbeEnabled = ref(true);
+const pollProbeIntervalMin = ref(10);
+const hydratePollPrefs = () => {
+  const p: PollPrefs = taskDaemon.getPollPrefs();
+  pollProbeEnabled.value = p.probeEnabled;
+  pollProbeIntervalMin.value = p.probeIntervalMin;
+};
+
 // ---- 中转代理探针检测（探测原语统一走 lib/proxy-health，本组件只负责 UI 状态） ----
 const checkAllDomains = () => {
   // 💡 进入设置页面时豁免冷却：中转可能已启用但尚未保存生效（localStorage 仍为旧值），
@@ -102,13 +115,9 @@ const triggerStatusPageUpload = async (url: string, token: string) => {
     // 1. 取当前时刻的资产名录（useNodes 模块级单例内存态，单一数据源）
     const { nodes } = useNodes();
 
-    // 🔒【安保核心】：严格过滤，仅隔离提取三项非敏感字段，彻底熔断密钥泄漏
-    // 🔄 domain 发布实际连接地址（与 useNodes.autoPushToStatusPage 一致）：shz 节点发解析出的隧道地址
-    const cleanNodes = nodes.value.map((n) => ({
-      id: n.id,
-      name: n.name,
-      domain: effectiveNodeDomain(n)
-    })); //
+    // 🔒【安保核心】：严格隔离提取非敏感字段（id/名称/有效域名/路由策略），彻底熔断密钥泄漏
+    // （口径统一走 statusPageNodeSummary：🧭 relayMode 仅对不跟随全局的节点携带，供监控站选路）
+    const cleanNodes = nodes.value.map(statusPageNodeSummary); //
 
     // 💡 ✨【核心优化】：彻底移除多余的 local 变量和对全局状态产生副作用的 localStorage 覆写块。
     // 直接组装大信封，proxies 刚性绑定组件原生、处于最新状态的 proxyDomains.value 即可！
@@ -117,8 +126,7 @@ const triggerStatusPageUpload = async (url: string, token: string) => {
       proxies: proxyDomains.value // 🎯 直接使用原装响应式数据，既安全又干净
     };
 
-    // 使用 as any 强行绕过原有旧参数类型的静态类型检查，执行打包投递
-    await AgentClient.uploadStatusPage(url, token, bigEnvelope as any);
+    await AgentClient.uploadStatusPage(url, token, bigEnvelope);
     return true; //
   } catch (e) { //
     console.error('[Status Page Sync] 资产上报发布管道破裂失败:', e); //
@@ -176,6 +184,8 @@ watch(() => props.visible, (val) => { //
       } else { statusPageEnabled.value = false; statusPageUrl.value = ''; statusPageToken.value = ''; } //
     } catch { statusPageEnabled.value = false; statusPageUrl.value = ''; statusPageToken.value = ''; } //
     statusPageSyncStatus.value = 'idle'; //
+    // ⚙️ 读取后台轮询可调参数（daemon 单例已在启动时与 localStorage 对账）
+    hydratePollPrefs();
   } //
 }); //
 
@@ -270,6 +280,14 @@ const handleSaveSettings = () => { //
     url: statusPageUrl.value.trim(), //
     token: statusPageToken.value.trim() //
   })); //
+
+  // 2.5 ⚙️ 应用「节点在线探测轮询」开关与周期：task-daemon 负责钳制/落盘/重启
+  // 受影响循环并即时生效；键为设备本地运行态（不随备份漫游），不触发云同步。
+  // 云同步/任务维护的字段不在此触碰（partial 合并，留由各自管辖入口写入）
+  taskDaemon.applyPollPrefs({
+    probeEnabled: pollProbeEnabled.value,
+    probeIntervalMin: pollProbeIntervalMin.value,
+  });
 
   // 3.【大联动】：由于中转代理的落盘行为发生在上方的第 1 步，此时 triggerStatusPageUpload 会完美抓取到最新修改后的中转池数据并合并上报！
   if (statusPageEnabled.value && statusPageUrl.value.trim()) { //
@@ -434,9 +452,8 @@ watch(() => globalForm.value.eciesPrivateKey, (newVal) => {
           <div v-if="activeTab === 'general'" class="tab-pane animate-fade">
             <div class="form-section">
               <h4>⚙️ 全局网络中转配置</h4>
-              <p class="hint" style="margin-bottom: 16px;">提示：主要用于绕过浏览器的安全策略拦截，并解决**节点在内部网络下“连不上外网自己”**的奇特现象。当控制端是 HTTPS 时，浏览器严禁直接勾连明文的 HTTP 节点；同时中转机制还能充当外部桥梁，帮那些被内网路由困住的节点从外网顺利“跨越”访问到自身，保障 100% 互通。💡 需要单独控制某个节点（如证书无效的 HTTPS 节点）时，可在该节点的「高级设置 → 网络中转模式」中强制中转或强制直连，不受本全局开关限制。</p>
               <div class="form-group checkbox-group" style="background:var(--card); padding:12px 14px; border-radius:12px; border:1px solid var(--border)">
-                <label class="checkbox-label" style="display:flex; align-items:center; gap:10px; cursor:pointer;">
+                <label class="checkbox-label" style="display:flex; align-items:center; gap:10px; cursor:pointer;" title="提示：主要用于绕过浏览器的安全策略拦截，并解决节点在内部网络下“连不上外网自己”的奇特现象。当控制端是 HTTPS 时，浏览器严禁直接勾连明文的 HTTP 节点；同时中转机制还能充当外部桥梁，帮那些被内网路由困住的节点从外网顺利“跨越”访问到自身，保障 100% 互通。💡 需要单独控制某个节点（如证书无效的 HTTPS 节点）时，可在该节点的「高级设置 → 网络中转模式」中强制中转或强制直连，不受本全局开关限制。">
                   <input type="checkbox" v-model="proxyEnabled" style="width:18px; height:18px; accent-color:var(--primary)" />
                   <span class="checkbox-text" style="font-size:0.95rem; font-weight:600;">启动全局中转连接域名功能</span>
                 </label>
@@ -477,10 +494,8 @@ watch(() => globalForm.value.eciesPrivateKey, (newVal) => {
             <hr class="divider" />
             <div class="form-section">
               <h4>📊 全局状态监控页面发布设置</h4>
-              <p class="hint" style="margin-bottom: 16px;">启用后，可将当前控制端管理的节点资产名录（仅提取 ID、名称和域名）安全推送到外部的 PHP 接收端，用于在公共或私有状态面板上进行无感展示。</p>
-              
               <div class="form-group checkbox-group" style="background:var(--card); padding:12px 14px; border-radius:12px; border:1px solid var(--border)">
-                <label class="checkbox-label" style="display:flex; align-items:center; gap:10px; cursor:pointer;">
+                <label class="checkbox-label" style="display:flex; align-items:center; gap:10px; cursor:pointer;" title="启用后，可将当前控制端管理的节点资产名录（仅提取 ID、名称和域名）安全推送到外部的 PHP 接收端，用于在公共或私有状态面板上进行无感展示。">
                   <input type="checkbox" v-model="statusPageEnabled" style="width:18px; height:18px; accent-color:var(--primary)" />
                   <span class="checkbox-text" style="font-size:0.95rem; font-weight:600;">启动资产状态监控自动同步发布</span>
                 </label>
@@ -503,6 +518,23 @@ watch(() => globalForm.value.eciesPrivateKey, (newVal) => {
                   </span>
                   <button type="button" class="btn secondary btn-sm" style="border-radius:8px;" :disabled="statusPageSyncStatus === 'syncing' || !statusPageUrl" @click="handleManualStatusUpload">🚀 立即同步</button>
                 </div>
+              </div>
+            </div>
+
+            <hr class="divider" />
+            <div class="form-section">
+              <h4>🔄 节点在线探测轮询</h4>
+              <div class="form-group checkbox-group poll-row" style="background:var(--card); padding:12px 14px; border-radius:12px; border:1px solid var(--border); display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
+                <label class="checkbox-label" style="display:flex; align-items:center; gap:10px; cursor:pointer;" title="仅作用于后台自动轮询：手动刷新、任务保存推送不受影响；每台浏览器独立生效（不随备份/云同步漫游）；开启后逐节点核对 baseinfo 在线状态与隧道解析，上次成功探测不足周期的节点自动跳过；关闭后状态停留在本地缓存，可随时手动「🔄 全部同步」。">
+                  <input type="checkbox" v-model="pollProbeEnabled" data-ai-id="ai-setting-poll-probe-toggle" style="width:18px; height:18px; accent-color:var(--primary)" />
+                  <span class="checkbox-text" style="font-size:0.95rem; font-weight:600;">启用节点在线探测轮询</span>
+                </label>
+                <label style="display:flex; align-items:center; gap:6px; margin-left:auto;">
+                  <span style="font-size:0.8rem; color:var(--muted);">周期</span>
+                  <select v-model.number="pollProbeIntervalMin" data-ai-id="ai-setting-poll-probe-interval" :disabled="!pollProbeEnabled" style="padding:6px 10px; border-radius:8px; border:1px solid var(--border); background:var(--btn-bg); color:var(--text);">
+                    <option v-for="m in POLL_MINUTE_OPTIONS" :key="`probe-${m}`" :value="m">每 {{ m }} 分钟</option>
+                  </select>
+                </label>
               </div>
             </div>
           </div>
@@ -574,7 +606,12 @@ watch(() => globalForm.value.eciesPrivateKey, (newVal) => {
   .tab-btn { padding: 10px 14px; font-size: 0.95rem; }
   /* 📱 触控目标放大 */
   .setting-close-btn { width: 40px; height: 40px; }
+  /* ⚙️ 后台轮询设置行：窄屏下开关与周期选择器独占一行，说明文字收纳在行尾 */
+  .poll-row { align-items: flex-start; }
+  .poll-row > label:nth-child(2) { margin-left: 0 !important; width: 100%; }
+  .poll-row select { min-height: 36px; min-width: 148px; }
 }
+.poll-row select:disabled { opacity: 0.6; cursor: not-allowed; }
 .tab-btn:hover { color: var(--text); }
 .tab-btn.active { color: var(--primary); }
 .tab-btn.active::after { content: ''; position: absolute; bottom: -5px; left: 0; width: 100%; height: 3px; background: var(--primary); border-radius: 2px; }

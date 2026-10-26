@@ -241,6 +241,9 @@ function downloadBlob(filename: string, blob: Blob) {
   URL.revokeObjectURL(url);
 }
 
+// 🔑 公钥就绪状态（状态行与下载按钮 disabled 链共 8 处复用；未配置时禁用视觉由 .btn.primary:disabled 呈现）
+const keysReady = computed(() => Boolean(props.globalConfig.ecdsaPublicKey && props.globalConfig.eciesPublicKey));
+
 // 计算 Go 和 Java 部署通用的 33字节 压缩版 Base64 格式 ECDSA 公钥
 const compressedEcdsaB64 = computed(() => {
   if (!props.globalConfig.ecdsaPublicKey) return '';
@@ -694,8 +697,8 @@ const copyCommand = (cmd: string) => {
               <div class="key-status">
                 <div class="status-item">
                   <span>ECDSA / ECIES 公钥:</span>
-                  <span :class="(props.globalConfig.ecdsaPublicKey && props.globalConfig.eciesPublicKey) ? 'text-success' : 'text-error'">
-                    {{ (props.globalConfig.ecdsaPublicKey && props.globalConfig.eciesPublicKey) ? '✅ 已就绪' : '❌ 未在“设置”中配置' }}
+                  <span :class="keysReady ? 'text-success' : 'text-error'">
+                    {{ keysReady ? '✅ 已就绪' : '❌ 未在“设置”中配置' }}
                   </span>
                 </div>
               </div>
@@ -703,7 +706,7 @@ const copyCommand = (cmd: string) => {
                 class="btn primary full-width" 
                 data-ai-id="ai-download-generate-nodejs"
                 @click="handleDownloadNodejs"
-                :disabled="!props.globalConfig.ecdsaPublicKey || !props.globalConfig.eciesPublicKey || kmodeInvalid || sourceInvalid"
+                :disabled="!keysReady || kmodeInvalid || sourceInvalid"
               >
                 📥 生成并下载 Node.js 定制包 (.zip)
               </button>
@@ -770,8 +773,8 @@ const copyCommand = (cmd: string) => {
               <div class="key-status">
                 <div class="status-item">
                   <span>ECDSA / ECIES 公钥:</span>
-                  <span :class="(props.globalConfig.ecdsaPublicKey && props.globalConfig.eciesPublicKey) ? 'text-success' : 'text-error'">
-                    {{ (props.globalConfig.ecdsaPublicKey && props.globalConfig.eciesPublicKey) ? '✅ 已就绪' : '❌ 未在“设置”中配置' }}
+                  <span :class="keysReady ? 'text-success' : 'text-error'">
+                    {{ keysReady ? '✅ 已就绪' : '❌ 未在“设置”中配置' }}
                   </span>
                 </div>
               </div>
@@ -780,7 +783,7 @@ const copyCommand = (cmd: string) => {
                 class="btn primary full-width" 
                 data-ai-id="ai-download-generate-python"
                 @click="handleDownloadPython"
-                :disabled="!props.globalConfig.ecdsaPublicKey || !props.globalConfig.eciesPublicKey || kmodeInvalid || sourceInvalid"
+                :disabled="!keysReady || kmodeInvalid || sourceInvalid"
               >
                 📥 生成并下载 Python 定制包 (.zip)
               </button>
@@ -854,8 +857,8 @@ const copyCommand = (cmd: string) => {
               <div class="key-status">
                 <div class="status-item">
                   <span>ECDSA / ECIES 公钥:</span>
-                  <span :class="(props.globalConfig.ecdsaPublicKey && props.globalConfig.eciesPublicKey) ? 'text-success' : 'text-error'">
-                    {{ (props.globalConfig.ecdsaPublicKey && props.globalConfig.eciesPublicKey) ? '✅ 已就绪' : '❌ 未在“设置”中配置' }}
+                  <span :class="keysReady ? 'text-success' : 'text-error'">
+                    {{ keysReady ? '✅ 已就绪' : '❌ 未在“设置”中配置' }}
                   </span>
                 </div>
               </div>
@@ -864,7 +867,7 @@ const copyCommand = (cmd: string) => {
                 class="btn primary full-width" 
                 data-ai-id="ai-download-generate-go"
                 @click="handleDownloadGo"
-                :disabled="!props.globalConfig.ecdsaPublicKey || !props.globalConfig.eciesPublicKey || sourceInvalid"
+                :disabled="!keysReady || sourceInvalid"
               >
                 📥 生成并下载 Go 定制包 (.zip)
               </button>
@@ -912,8 +915,8 @@ const copyCommand = (cmd: string) => {
               <div class="key-status">
                 <div class="status-item">
                   <span>ECDSA / ECIES 公钥:</span>
-                  <span :class="(props.globalConfig.ecdsaPublicKey && props.globalConfig.eciesPublicKey) ? 'text-success' : 'text-error'">
-                    {{ (props.globalConfig.ecdsaPublicKey && props.globalConfig.eciesPublicKey) ? '✅ 已就绪' : '❌ 未在“设置”中配置' }}
+                  <span :class="keysReady ? 'text-success' : 'text-error'">
+                    {{ keysReady ? '✅ 已就绪' : '❌ 未在“设置”中配置' }}
                   </span>
                 </div>
               </div>
@@ -922,7 +925,7 @@ const copyCommand = (cmd: string) => {
                 class="btn primary full-width" 
                 data-ai-id="ai-download-generate-java"
                 @click="handleDownloadJava"
-                :disabled="!props.globalConfig.ecdsaPublicKey || !props.globalConfig.eciesPublicKey || kmodeInvalid || sourceInvalid"
+                :disabled="!keysReady || kmodeInvalid || sourceInvalid"
               >
                 📥 生成并下载 Java 定制包 (.zip)
               </button>
@@ -1039,6 +1042,10 @@ const copyCommand = (cmd: string) => {
 .text-success { color: #16a34a; font-weight: 600; }
 .text-error { color: #dc2626; font-weight: 600; }
 .full-width { width: 100%; justify-content: center; padding: 12px; font-weight: 600; }
+/* 🔒 生成按钮禁用态（ECDSA/ECIES 公钥未配置、KMODE/源不合法）：原生 disabled 拦截点击，
+   此处补上可辨识视觉——否则主色按钮保持饱和底色 + hover 缩放，形似可点（与 UpdateModal 同款约定） */
+.btn.primary:disabled,
+.btn.primary:disabled:hover { opacity: 0.55; cursor: not-allowed; transform: none; background: var(--primary); }
 .code-block {
   display: flex;
   align-items: flex-start;

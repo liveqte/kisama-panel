@@ -156,8 +156,8 @@ watch(() => props.node?.id, async (newId, oldId) => {
     expandedCronLogs.value = {}
     
     if (props.visible) {
+      // 🔀 initClient 已内含 loadAllData（直接打目标接口，不再二次拉取）
       await initClient()
-      await loadAllData()
     }
   }
 })
@@ -175,20 +175,32 @@ const taskStatus = ref<any>(null)
 const logSummary = ref<any>(null)
 
 // -------------------- 初始化客户端 --------------------
+/** 会话运行模式（x-encrypted 嗅探结果）同步到响应式 ref 驱动状态徽章显示 */
+function applyConnMode() {
+  if (!client.value) { connMode.value = 'unknown'; return }
+  if (client.value.isPlaintextMode) connMode.value = 'debug'
+  else if (client.value.isPlainAuthMode) connMode.value = 'plain'
+  else connMode.value = 'encrypted'
+}
+
 async function initClient() {
-  // 🔁 统一走工厂（节点级密钥优先、全局配置兜底、resolvedUrl 优先于 domain），替代手写 new AgentClient
   client.value = createClientForNode(props.node, props.globalConfig, { timeout: 30000 })
+  // 🔀 零预备请求策略：不再预热 /api/baseinfo —— 会话新鲜（工厂按 lastConnected 预热/共享
+  //    会话归档命中）时首个业务请求直达，0 条多余请求；缺会话/过期无法解密时 AgentClient
+  //    内部单飞补握手并重试一次，调用方无感；真离线时首轮即失败（并行超时），不再先把
+  //    baseinfo 挂满 30s。失败按旧握手失败语义置空客户端走本地缓存渲染。
   try {
-    await client.value.getBaseInfo()
-    // 🔄 握手完成：模式位已在 doFetch 内嗅探落定，同步进响应式 ref 驱动状态显示
-    if (client.value.isPlaintextMode) connMode.value = 'debug'
-    else if (client.value.isPlainAuthMode) connMode.value = 'plain'
-    else connMode.value = 'encrypted'
-    isOffline.value = false
+    await loadAllData()
+    if (isOffline.value) {
+      // 首轮即失败：等同旧握手失败，写操作直接走本地待同步路径
+      client.value = null
+      connMode.value = 'unknown'
+    } else {
+      // 会话模式位随首个响应落定 → 同步进响应式 ref 驱动状态显示
+      applyConnMode()
+    }
   } catch (e) {
     console.error('任务管理器初始化失败:', e)
-    // 🔌 握手失败 = 主机离线：置空客户端让 loadAllData 直接走本地缓存渲染，
-    // 不再让 6 个请求各自挂满 30s 超时把界面钉死在「加载中」
     client.value = null
     connMode.value = 'unknown'
     isOffline.value = true
@@ -538,14 +550,17 @@ function close() {
 watch(() => props.visible, async (val) => {
   if (val) {
     restoreSnapshot()
+    // 🔀 initClient 已内含 loadAllData（直接打目标接口，不再二次拉取）
     await initClient()
-    await loadAllData()
   }
 }, { immediate: true })
 
 async function refresh() {
-  // 🔌 离线状态下刷新 = 重试连接：重新握手成功后再拉远端数据
-  if (!client.value) await initClient()
+  // 🔌 离线状态下刷新 = 重试连接：重建客户端并直接拉取远端数据（initClient 内含 loadAllData）
+  if (!client.value) {
+    await initClient()
+    return
+  }
   await loadAllData()
 }
 </script>

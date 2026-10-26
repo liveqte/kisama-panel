@@ -25,7 +25,7 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
-
+*.lnk
 # ZCode session data
 .zcode/
 .zcodeignore

@@ -7,6 +7,7 @@ import { probeProxyPoolHealth } from './proxy-health';
 import { AgentClient, createClientForNode, effectiveNodeDomain } from './agent-client';
 import { withRetry, mapWithConcurrency } from './retry';
 import { runConfigSync } from './configsync';
+import { registerConfigSyncAutoGate } from './config-sync-scheduler';
 import { getNodeBackoff, setNodeBackoff, clearNodeBackoff } from './node-backoff';
 import type { AgentNode } from '../types';
 
@@ -18,6 +19,46 @@ interface MinimalGlobalConfig {
 // 🎛️ 「后台任务轮询」总开关的持久化键：全局任务中心页脚一键暂停/恢复全部周期轮询。
 //    暂停态跨刷新保持——App 挂载时的常规 start() 会被拦截，仅手动恢复或面板开关闭合时重新拉起。
 const DAEMON_PAUSED_KEY = 'kisama_task_daemon_paused';
+
+// ⚙️ 「后台轮询」三循环的可调参数（设置-通用设置 / 全局任务中心页脚可调）。
+//    设备本地运行态（kisama_task_poll_prefs）：控制的是"这台浏览器"的后台自动行为，
+//    已列入导出/云备份排除清单（configsync BUNDLE_EXCLUDED_KEYS + 还原端硬跳过），
+//    他机继承会造成无声的停摆/加速，换设备回落默认值才是安全状态（同 paused 键的裁决）。
+export interface PollPrefs {
+  taskIntervalMin: number;        // 🛡️ 任务维护周期（默认 5 分钟，全局任务中心页脚可调；暂停开关同页）
+  probeEnabled: boolean;          // 🔄 节点在线探测轮询开关（手动刷新不受影响）
+  probeIntervalMin: number;       // 🔄 节点在线探测周期（默认 10 分钟）
+  configSyncEnabled: boolean;     // ☁️ 配置云同步周期轮询开关（总闸：变更驱动防抖/隐藏冲刷一并受管；登录首同步为显式动作不受管）
+  configSyncIntervalMin: number;  // ☁️ 配置云同步周期（默认 10 分钟）
+}
+const POLL_PREFS_KEY = 'kisama_task_poll_prefs';
+const DEFAULT_POLL_PREFS: PollPrefs = {
+  taskIntervalMin: 5,
+  probeEnabled: true,
+  probeIntervalMin: 10,
+  configSyncEnabled: true,
+  configSyncIntervalMin: 10,
+};
+/** 周期钳制：1..360 分钟整数，非法按字段回落默认（不整包重置，单字段脏数据不牵连其余） */
+function clampMin(v: unknown, fallback: number): number {
+  const n = Math.floor(Number(v));
+  return Number.isFinite(n) && n >= 1 && n <= 360 ? n : fallback;
+}
+function readPollPrefs(): PollPrefs {
+  try {
+    const raw = localStorage.getItem(POLL_PREFS_KEY);
+    if (!raw) return { ...DEFAULT_POLL_PREFS };
+    const p = JSON.parse(raw) as Partial<PollPrefs> | null;
+    if (!p || typeof p !== 'object') return { ...DEFAULT_POLL_PREFS };
+    return {
+      taskIntervalMin: clampMin(p.taskIntervalMin, DEFAULT_POLL_PREFS.taskIntervalMin),
+      probeEnabled: p.probeEnabled !== false,
+      probeIntervalMin: clampMin(p.probeIntervalMin, DEFAULT_POLL_PREFS.probeIntervalMin),
+      configSyncEnabled: p.configSyncEnabled !== false,
+      configSyncIntervalMin: clampMin(p.configSyncIntervalMin, DEFAULT_POLL_PREFS.configSyncIntervalMin),
+    };
+  } catch { return { ...DEFAULT_POLL_PREFS }; }
+}
 
 class TaskDaemon {
   private taskTimer: number | null = null;
@@ -37,9 +78,12 @@ class TaskDaemon {
   private nodeSyncRunning = false;
   private configSyncRunning = false;
 
-  // 💡 上次节点同步发起时间：可见性补跑的欠账判据
+  // 💡 欠账驱动调度：周期 tick 只「查账」——now - lastRunAt ≥ 各自门槛才执行，发起即记账，
+  //    hidden 跳过不记账（欠账持续累计）。节流唤醒、冻结恢复的积压 tick、切回补跑
+  //    共用同一判据，任何唤醒形态至多放行一轮（配合单飞锁双保险）
+  private lastTaskMaintenanceAt = 0;
   private lastNodeSyncAt = 0;
-  // ☁️ 上次配置云同步发起时间：可见性补跑的欠账判据（云同步只 1 次 GET，
+  // ☁️ 上次配置云同步发起时间：切回补跑的欠账判据（云同步只 1 次 GET，
   //    补拉门槛远小于节点探测——后者一轮要对全部节点发起真实连接）
   private lastConfigSyncAt = 0;
 
@@ -49,95 +93,177 @@ class TaskDaemon {
   private syncBootTimer: number | null = null;
   private configBootTimer: number | null = null;
 
+  // 💡 唤醒分化：立探只摸离线节点（不推进探测轮时钟，1 分钟后的全量欠账补跑照常可判），
+  //    与 runNodeSync 共用 nodeSyncRunning/本锁双闸互斥；欠账补跑 timer 句柄随唤醒重置
+  private wakeOfflineProbeRunning = false;
+  private nodeCatchupTimer: number | null = null;
+
   private visibilityHandler: (() => void) | null = null;
 
   // 🎛️ 面板「后台任务轮询」开关：暂停时 start() 直接跳过，全部周期轮询保持关闭。
   //    内存态在 start() 入口与 localStorage 对账（覆盖冷启动/模块热重载两种场景）。
   private paused = false;
 
-  private readonly TASK_INTERVAL_MS = 5 * 60 * 1000;
-  private readonly SYNC_INTERVAL_MS = 10 * 60 * 1000;
-  private readonly CONFIG_SYNC_INTERVAL_MS = 10 * 60 * 1000; // ☁️ 配置云同步周期
-  private readonly CONFIG_SYNC_VISIBLE_CATCHUP_MS = 2 * 60 * 1000; // ☁️ 切回标签页的补拉欠账门槛
+  constructor() {
+    // ⚙️ 云同步轮询开关注册为「变更驱动云同步」总闸：调度器 fire / hidden 冲刷时查询，
+    //    关闭即静默丢弃（防抖不重试）；重新开启由启动即拉(0)补齐关闭期间的变更对齐。
+    //    登录首同步是显式动作，直接调执行器，不经本闸（config-sync-scheduler 保持零依赖叶）
+    registerConfigSyncAutoGate(() => this.prefs.configSyncEnabled);
+  }
+
+  // ⚙️ 可调轮询参数（设置-通用设置 / 任务中心页脚保存后经 applyPollPrefs 即时生效；
+  //    start() 入口对账 localStorage，覆盖冷启动与模块热重载）
+  private prefs: PollPrefs = readPollPrefs();
+  private readonly CONFIG_SYNC_VISIBLE_CATCHUP_MS = 2 * 60 * 1000; // ☁️ 切回标签页的补拉欠账门槛（固定 2 分钟，< 任一可调周期）
+  private readonly WAKE_NODE_CATCHUP_DELAY_MS = 60 * 1000; // 🔄 回前台 1 分钟后才补全量探测欠账（立即只摸离线，不打扰）
   private readonly BACKOFF_MAX_MS = 12 * 60 * 60 * 1000; // 最长退却12小时
   private readonly CLIENT_TTL_MS = 9 * 60 * 1000; // 会话缓存约覆盖两轮维护周期
   private readonly MAX_CONCURRENCY = 4; // 节点并发上限，避免打满浏览器并发连接
 
+  // 📐 可调周期的毫秒换算速查（欠账查账门槛 / 逐节点新鲜度门禁 / interval 节拍共源）
+  private get taskIntervalMs(): number { return this.prefs.taskIntervalMin * 60_000; }
+  private get probeIntervalMs(): number { return this.prefs.probeIntervalMin * 60_000; }
+  private get configIntervalMs(): number { return this.prefs.configSyncIntervalMin * 60_000; }
+
   public start() {
     // 🎛️ 面板「后台轮询」开关处于暂停：仅任务维护循环不启动；
-    //    节点 baseinfo 在线探测同步与配置云同步与该开关无关，照常启动（面板在线状态与配置对齐不依赖它）
+    //    节点探测与配置云同步由各自 pollPrefs 开关管辖（默认开，设置-通用设置可调）
     this.paused = this.readPaused();
     if (this.paused) {
-      console.log('🎛️ [TaskDaemon] 任务维护轮询已由面板开关暂停（节点探测/云同步照常启动）');
+      console.log('🎛️ [TaskDaemon] 任务维护轮询已由面板开关暂停（探测/云同步照常启动）');
     }
     this.ensureTaskLoop();
+    this.ensureSyncLoop();
+    this.ensureConfigLoop();
 
-    if (!this.syncTimer) {
-      console.log('🔄 [TaskDaemon] 节点同步进程已启动，周期: 10分钟');
-      this.syncBootTimer = window.setTimeout(() => {
-        this.runNodeSync();
-      }, 20000);
-
-      this.syncTimer = window.setInterval(() => {
-        this.runNodeSync();
-      }, this.SYNC_INTERVAL_MS);
-    }
-
-    if (!this.configSyncTimer) {
-      console.log('☁️ [TaskDaemon] 配置云同步进程已启动，周期: 10分钟');
-      this.configBootTimer = window.setTimeout(() => {
-        this.runConfigSyncJob();
-      }, 5000); // ☁️ 启动即拉：打开面板数秒内先对齐云端一次（仅 1 次 GET，
-      // 与节点探测的初始化无资源冲突；心跳已不污染内容指纹，早跑无副作用）
-
-      this.configSyncTimer = window.setInterval(() => {
-        this.runConfigSyncJob();
-      }, this.CONFIG_SYNC_INTERVAL_MS);
-    }
-
-    // 💡 页面可见性门禁：后台标签页期间周期 tick 全部跳过（省请求）；
-    //    回到前台仅在「欠账」时补跑一次。节点探测欠账门槛 = 一个完整周期
-    //    （一轮探测要对全部节点发起真实连接，必须克制）；配置云同步欠账门槛
-    //    仅 2 分钟（补拉只花 1 次 GET，几 KB，分叉窗口越小越好）
+    // 💡 回到前台的欠账补跑（唤醒分化，不让整轮探测打扰刚回前台的页面）：
+    //   - 📴 节点探测：只立即重探「离线」节点（status==='offline'，与筛选栏「离线」分段、
+    //     手动「📡 只刷新离线主机」同口径；无离线节点直接短路，一条请求都不发）——
+    //     这是用户回到面板最想立刻确认的一批。该轮独立于 lastNodeSyncAt 记账（不推进
+    //     探测轮时钟），1 分钟后的全量欠账补跑照常按「距上次发起 ≥ 完整周期」查账自决，
+    //     未欠账则零动作；多次唤醒会重置分钟计时（连续频繁切窗期间不打扰）
+    //   - 任务维护：门槛=完整周期，立即查账放行一轮；
+    //   - ☁️ 配置云同步：单独 2 分钟补跑门槛（补拉只 1 次 GET，几 KB，让分叉窗口尽量小）。
+    //   后台被冻结期间欠账照常累计，回来一次补齐动过的部分
+    //   （任务维护此前不在补跑清单——后台/冻结挂起期间丢失恢复完全停摆，本版补上该缺口）
     if (typeof document !== 'undefined' && !this.visibilityHandler) {
       this.visibilityHandler = () => {
         if (document.visibilityState !== 'visible') return;
-        if (Date.now() - this.lastNodeSyncAt >= this.SYNC_INTERVAL_MS) {
-          this.runNodeSync();
-        }
-        if (Date.now() - this.lastConfigSyncAt >= this.CONFIG_SYNC_VISIBLE_CATCHUP_MS) {
-          this.runConfigSyncJob();
-        }
+        this.runWakeOfflineProbe();
+        this.armDeferredNodeCatchup();
+        this.runTaskMaintenance();
+        this.runConfigSyncJob(this.CONFIG_SYNC_VISIBLE_CATCHUP_MS);
       };
       document.addEventListener('visibilitychange', this.visibilityHandler);
     }
   }
 
-  /** 任务维护循环（受面板「后台轮询」开关管辖，这是唯一被开关控制的循环）：已启动则幂等跳过 */
-  private ensureTaskLoop() {
+  /**
+   * 📴 回前台立即重探离线节点：复用 useNodes.syncOfflineNodes（与手动「📡 只刷新离线主机」
+   * 同一条路：目标收窄 status==='offline'，在线主机零打扰，内部自带 probeProxyPoolHealth
+   * 预热＋并发限制 4＋单节点重试 1 次＋状态页合批推送；无离线节点短路返回零请求）。
+   * 不走 runNodeSync 的退却门禁——离线节点多半正带失败退却，等下轮重试会错过"刚被唤醒
+   * 想立刻确认"的场景；本动作也不碰退却账本（成功/失败状态均回写，退避曲线仍由例行轮管理）。
+   * 与常规轮共用 nodeSyncRunning 单飞锁防并发堆积；gate 探测开关（关探测＝状态停在本地缓存，
+   * 与旧 wake 行为一致）。
+   */
+  private async runWakeOfflineProbe() {
+    if (!this.prefs.probeEnabled || this.wakeOfflineProbeRunning || this.nodeSyncRunning || this.isPageHidden()) return;
+    this.wakeOfflineProbeRunning = true;
+    try {
+      const { syncOfflineNodes } = useNodes();
+      const { success, total } = await syncOfflineNodes();
+      if (total > 0) console.log(`📴 [TaskDaemon] 回前台立即重探离线节点: ${success}/${total}`);
+    } catch (e) {
+      console.error('[TaskDaemon] 回前台离线节点重探异常:', e);
+    } finally {
+      this.wakeOfflineProbeRunning = false;
+    }
+  }
+
+  /**
+   * 🔄 回前台 1 分钟后才补全量探测欠账：延后而非立即，避免整轮探测（对全部欠账节点发真实
+   * 连接）刚回前台就开跑打扰页面。每次唤醒重置计时（连续切窗期间只认最后一次）；
+   * 到点交回 runNodeSync 的欠账查账（≥ 完整周期才动，未欠账到此即止、不记账）。
+   * 立探轮只摸离线节点不记账，因此该补跑不会被立探轮误判为"刚跑过"。
+   */
+  private armDeferredNodeCatchup() {
+    if (!this.prefs.probeEnabled) return;
+    if (this.nodeCatchupTimer) { clearTimeout(this.nodeCatchupTimer); this.nodeCatchupTimer = null; }
+    this.nodeCatchupTimer = window.setTimeout(() => {
+      this.nodeCatchupTimer = null;
+      void this.runNodeSync();
+    }, this.WAKE_NODE_CATCHUP_DELAY_MS);
+  }
+
+  /** 任务维护循环（受面板「后台轮询」开关 + 可调周期管辖）：已启动则幂等跳过。
+   *  boot=false：改周期重排节拍用——不安排错峰 force 首跑（调间距不应立刻触发一轮） */
+  private ensureTaskLoop(boot = true) {
     if (this.paused || this.taskTimer) return;
-    console.log('🛡️ [TaskDaemon] 任务守护进程已启动，周期: 5分钟');
-    this.taskBootTimer = window.setTimeout(() => {
-      this.runTaskMaintenance();
-    }, 10000);
+    console.log(`🛡️ [TaskDaemon] 任务守护进程已启动，周期: ${this.prefs.taskIntervalMin}分钟`);
+    if (boot) {
+      this.taskBootTimer = window.setTimeout(() => {
+        this.runTaskMaintenance(true);
+      }, 10000);
+    }
 
     this.taskTimer = window.setInterval(() => {
       this.runTaskMaintenance();
-    }, this.TASK_INTERVAL_MS);
+    }, this.taskIntervalMs);
   }
 
-  /** 仅停止任务维护循环——节点探测同步与云配置同步两条循环不受面板开关影响 */
+  /** 仅停止任务维护循环——节点探测同步与云配置同步两条循环由各自 pollPrefs 开关管辖 */
   private stopTaskLoop() {
     if (this.taskBootTimer) { clearTimeout(this.taskBootTimer); this.taskBootTimer = null; }
     if (this.taskTimer) { clearInterval(this.taskTimer); this.taskTimer = null; }
   }
 
+  /** 🔄 节点在线探测循环（pollPrefs.probeEnabled 管辖）：已启动则幂等跳过。boot=false 为改周期重排节拍 */
+  private ensureSyncLoop(boot = true) {
+    if (!this.prefs.probeEnabled || this.syncTimer) return;
+    console.log(`🔄 [TaskDaemon] 节点同步进程已启动，周期: ${this.prefs.probeIntervalMin}分钟`);
+    if (boot) {
+      this.syncBootTimer = window.setTimeout(() => {
+        this.runNodeSync(true);
+      }, 20000);
+    }
+
+    this.syncTimer = window.setInterval(() => {
+      this.runNodeSync();
+    }, this.probeIntervalMs);
+  }
+
+  private stopSyncLoop() {
+    if (this.syncBootTimer) { clearTimeout(this.syncBootTimer); this.syncBootTimer = null; }
+    if (this.syncTimer) { clearInterval(this.syncTimer); this.syncTimer = null; }
+  }
+
+  /** ☁️ 配置云同步循环（pollPrefs.configSyncEnabled 管辖）：已启动则幂等跳过。boot=false 为改周期重排节拍 */
+  private ensureConfigLoop(boot = true) {
+    if (!this.prefs.configSyncEnabled || this.configSyncTimer) return;
+    console.log(`☁️ [TaskDaemon] 配置云同步进程已启动，周期: ${this.prefs.configSyncIntervalMin}分钟`);
+    if (boot) {
+      this.configBootTimer = window.setTimeout(() => {
+        this.runConfigSyncJob(0);
+      }, 5000); // ☁️ 启动即拉（欠账门槛 0，无条件执行）：打开面板数秒内先对齐云端一次（仅 1 次 GET，
+      // 与节点探测的初始化无资源冲突；心跳已不污染内容指纹，早跑无副作用）
+    }
+
+    this.configSyncTimer = window.setInterval(() => {
+      this.runConfigSyncJob();
+    }, this.configIntervalMs);
+  }
+
+  private stopConfigLoop() {
+    if (this.configBootTimer) { clearTimeout(this.configBootTimer); this.configBootTimer = null; }
+    if (this.configSyncTimer) { clearInterval(this.configSyncTimer); this.configSyncTimer = null; }
+  }
+
   public stop() {
     this.stopTaskLoop();
-    if (this.syncBootTimer) { clearTimeout(this.syncBootTimer); this.syncBootTimer = null; }
-    if (this.configBootTimer) { clearTimeout(this.configBootTimer); this.configBootTimer = null; }
-    if (this.syncTimer) { clearInterval(this.syncTimer); this.syncTimer = null; }
-    if (this.configSyncTimer) { clearInterval(this.configSyncTimer); this.configSyncTimer = null; }
+    this.stopSyncLoop();
+    this.stopConfigLoop();
+    if (this.nodeCatchupTimer) { clearTimeout(this.nodeCatchupTimer); this.nodeCatchupTimer = null; }
     if (this.visibilityHandler) {
       document.removeEventListener('visibilitychange', this.visibilityHandler);
       this.visibilityHandler = null;
@@ -155,8 +281,8 @@ class TaskDaemon {
    * 🎛️ 面板一键切换「任务维护轮询」的暂停/恢复（只影响任务相关的定时轮询）：
    *  - 暂停 → 仅停任务维护循环（5 分钟例行核对节点任务 + 远端丢失恢复）；
    *    节点 baseinfo 在线探测同步（10 分钟）与配置云同步（10 分钟）照常运行；
-   *  - 恢复 → start() 幂等拉起全部循环（任务维护走启动错峰 10s 后首跑 + 周期节拍）；
-   *    可见性欠账补跑只覆盖节点同步/云配置同步，任务维护本就不在补跑清单里。
+   *  - 恢复 → start() 幂等拉起全部循环（任务维护走启动错峰 10s 后 force 首跑 + 周期节拍）；
+   *    可见性欠账补跑覆盖全部三条（维护/探测门槛=完整周期，云同步=2 分钟）。
    *  状态写入 localStorage：暂停期间刷新页面/重开面板，任务维护循环也保持关闭。
    */
   public setPaused(paused: boolean) {
@@ -183,7 +309,58 @@ class TaskDaemon {
     }
   }
 
-  /** 页面处于后台标签页时跳过本轮，避免白白打满所有节点 */
+  /** ⚙️ 当前生效的后台轮询参数（UI 初始化读取用，返回副本） */
+  public getPollPrefs(): PollPrefs {
+    return { ...this.prefs };
+  }
+
+  /**
+   * ⚙️ 应用「后台轮询」可调参数（设置-通用设置保存 / 全局任务中心页脚调周期 的共同入口）：
+   * 钳制归一 → 持久化（best-effort）→ 即时重启受影响循环；欠账时间戳跨调整保留。
+   *  - 周期变化：仅重排 interval，下一新节拍生效（不做 force 首跑——调间距不应立刻触发一轮）；
+   *  - 开关翻转：关 → 停对应循环；开 → 错峰 force 首跑恢复循环（探测逐节点新鲜度门禁会
+   *    自动跳过刚探测过的，云同步启动即拉补齐关闭期间积压的变更）；
+   *  - ☁️ 云同步开关是变更驱动通道的总闸（gate 注册于 config-sync-scheduler，含 hidden 冲刷）。
+   */
+  public applyPollPrefs(partial: Partial<PollPrefs>) {
+    const prev = this.prefs;
+    const merged: PollPrefs = {
+      taskIntervalMin: clampMin(partial.taskIntervalMin ?? prev.taskIntervalMin, DEFAULT_POLL_PREFS.taskIntervalMin),
+      probeEnabled: partial.probeEnabled ?? prev.probeEnabled,
+      probeIntervalMin: clampMin(partial.probeIntervalMin ?? prev.probeIntervalMin, DEFAULT_POLL_PREFS.probeIntervalMin),
+      configSyncEnabled: partial.configSyncEnabled ?? prev.configSyncEnabled,
+      configSyncIntervalMin: clampMin(partial.configSyncIntervalMin ?? prev.configSyncIntervalMin, DEFAULT_POLL_PREFS.configSyncIntervalMin),
+    };
+    this.prefs = merged;
+    try {
+      localStorage.setItem(POLL_PREFS_KEY, JSON.stringify(merged));
+    } catch { /* 存储不可用时仅本次会话生效 */ }
+    console.log('⚙️ [TaskDaemon] 后台轮询参数已应用:', merged);
+
+    // 🛡️ 任务维护只可调周期（暂停/恢复走 setPaused）；进行中才需重排
+    if (merged.taskIntervalMin !== prev.taskIntervalMin && this.taskTimer) {
+      this.stopTaskLoop();
+      this.ensureTaskLoop(false);
+    }
+    // 🔄 探测：开关翻转停/拉起；纯周期变化仅重排节拍
+    if (merged.probeEnabled !== prev.probeEnabled) {
+      this.stopSyncLoop();
+      if (merged.probeEnabled) this.ensureSyncLoop();
+    } else if (merged.probeIntervalMin !== prev.probeIntervalMin && this.syncTimer) {
+      this.stopSyncLoop();
+      this.ensureSyncLoop(false);
+    }
+    // ☁️ 云同步：同上；重新开启时用启动即拉补齐关闭期间积压的变更
+    if (merged.configSyncEnabled !== prev.configSyncEnabled) {
+      this.stopConfigLoop();
+      if (merged.configSyncEnabled) this.ensureConfigLoop();
+    } else if (merged.configSyncIntervalMin !== prev.configSyncIntervalMin && this.configSyncTimer) {
+      this.stopConfigLoop();
+      this.ensureConfigLoop(false);
+    }
+  }
+
+  /** 页面处于后台标签页时跳过本轮（分级后台策略：仅任务维护/节点探测使用，云同步豁免），避免白白打满所有节点 */
   private isPageHidden(): boolean {
     return typeof document !== 'undefined' && document.visibilityState === 'hidden';
   }
@@ -225,9 +402,14 @@ class TaskDaemon {
    * ☁️ 定时配置同步：委托 configsync 引擎自动识别三种局面
    * （远端缺失推送 / 本地缺失拉取 / 双方分域合并）。
    * 静默运行：不传 notify，仅 console 记录；未登录时引擎内部直接跳过。
+   * 欠账查账：距上次发起 < minGapMs 则 no-op，调用方各传各的门槛——
+   * 周期 tick 传默认完整周期；切回补跑传 2 分钟；启动错峰首跑传 0（启动即拉）。
+   * 分级后台：云同步一轮仅 1 次 GET（几 KB），后台未冻结时 tick 醒来照常查账执行，
+   * 不走 isPageHidden 豁免（与任务维护/节点探测不同）——后台也能更新，前台欠账更少。
+   * pollPrefs.configSyncEnabled 关闭时静默跳过（总闸同时管变更驱动通道，注册于 config-sync-scheduler）。
    */
-  private async runConfigSyncJob() {
-    if (this.configSyncRunning || this.isPageHidden()) return;
+  private async runConfigSyncJob(minGapMs: number = this.configIntervalMs) {
+    if (!this.prefs.configSyncEnabled || this.configSyncRunning || Date.now() - this.lastConfigSyncAt < minGapMs) return;
     this.configSyncRunning = true;
     this.lastConfigSyncAt = Date.now();
     try {
@@ -243,8 +425,19 @@ class TaskDaemon {
   }
 
   // ==================== 任务 1：同步节点基础信息 (10分钟) ====================
-  private async runNodeSync() {
-    if (this.nodeSyncRunning || this.isPageHidden()) return;
+  /**
+   * 💡 欠账查账：距上次发起 ≥ 一个完整轮询周期（可调，默认 10 分钟）才执行——轮级门槛只是第一道粗筛，
+   * 节流唤醒/切回补跑/冻结恢复的积压 tick 共用判据，至多放行一轮。
+   * 回前台分化：立探轮只摸离线节点（runWakeOfflineProbe，不记账），全量欠账补跑由
+   * armDeferredNodeCatchup 延后 1 分钟唤起本方法、仍按本门槛查账自决。
+   * 逐节点新鲜度门禁：lastConnected（随节点持久化的最后成功探测时刻，含手动刷新写入）
+   * 距今 < 轮询周期的节点直接跳过——刷新后的错峰首跑对"刚同步过"的节点零请求。
+   * 分级后台：isPageHidden 期间本轮直接跳过且不记账（欠账累计到切回时补）；
+   * 启动错峰首跑 force 直通轮级查账（逐节点门禁照常生效）。
+   */
+  private async runNodeSync(force = false) {
+    if (!this.prefs.probeEnabled || this.nodeSyncRunning || this.isPageHidden()) return;
+    if (!force && Date.now() - this.lastNodeSyncAt < this.probeIntervalMs) return;
     this.nodeSyncRunning = true;
     this.lastNodeSyncAt = Date.now();
     try {
@@ -259,10 +452,20 @@ class TaskDaemon {
       let eligibleCount = 0;
       let successCount = 0;
       let skipCount = 0;
+      let freshSkipCount = 0;
 
       console.log(`[TaskDaemon] 开始节点同步检查 (共${nodeList.length}个节点)...`);
 
       await mapWithConcurrency(nodeList, this.MAX_CONCURRENCY, async (node) => {
+        // 💡 逐节点新鲜度门禁：上次成功探测（lastConnected，随节点持久化）距今不足一个
+        //    轮询周期则跳过——刷新后的错峰首跑/切回补跑对"刚同步过"的节点零请求，
+        //    手动刷新成功的劳动跨刷新被尊重。只有成功才写 lastConnected（失败不写），
+        //    所以该门禁天然不会吞掉失败/中断轮的节点；从未探测（无记录）视为欠账必探
+        if (node.lastConnected && now - node.lastConnected < this.probeIntervalMs) {
+          freshSkipCount++;
+          return;
+        }
+
         // 检查退却：尚未到达下一次重试时间则跳过
         const backoff = getNodeBackoff(node.id);
         if (backoff && now < backoff.nextRetryAt) {
@@ -294,6 +497,7 @@ class TaskDaemon {
 
       console.log(
         `[TaskDaemon] 节点同步完成: ${successCount}/${eligibleCount} 个节点在线` +
+        (freshSkipCount > 0 ? ` (跳过${freshSkipCount}个刚刷新节点)` : '') +
         (skipCount > 0 ? ` (跳过${skipCount}个退却中节点)` : '')
       );
     } finally {
@@ -302,8 +506,16 @@ class TaskDaemon {
   }
 
   // ==================== 任务 2：维护节点脚本任务 (5分钟) ====================
-  private async runTaskMaintenance() {
-    if (this.taskMaintenanceRunning || this.isPageHidden()) return;
+  /**
+   * 🛡️ 欠账查账：距上次发起 ≥ 一个完整轮询周期（可调，默认 5 分钟）才执行，周期 tick 退化为查表。
+   * 切回补跑共用同一判据（补上此前「本就不在补跑清单」的缺口：后台/冻结挂起期间
+   * 丢失恢复完全停摆，回来要干等下一节拍）。
+   * 分级后台与节点探测一致：isPageHidden 期间跳过且不记账；启动错峰首跑 force 直通。
+   */
+  private async runTaskMaintenance(force = false) {
+    // 🎛️ 暂停总闸：切回补跑也算任务维护轮询，暂停面板轮询时不因 visibility 补跑破例
+    if (this.paused || this.taskMaintenanceRunning || this.isPageHidden()) return;
+    if (!force && Date.now() - this.lastTaskMaintenanceAt < this.taskIntervalMs) return;
     this.taskMaintenanceRunning = true;
     try {
       // 💡 执行前，先过一遍中传站健康洗牌

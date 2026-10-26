@@ -18,6 +18,9 @@ export const ANNOUNCEMENTS_URL = 'https://gbjs.sld.tw/kisama/notification.php';
 // toast 历史上限，超出丢弃最旧的
 const MAX_TOAST_HISTORY = 100;
 
+// 系统公告展示上限：只取文本源中最新的 4 条（notification.txt 按最新在前排序）
+const MAX_ANNOUNCEMENTS = 4;
+
 const announcements = ref<NotificationItem[]>([]);
 const toastHistory = ref<NotificationItem[]>([]);
 
@@ -53,7 +56,7 @@ export function useNotificationCenter() {
     toastHistory.value = [];
   };
 
-  // 拉取系统公告：一行非空文本即一条公告，每次整体替换公告列表
+  // 拉取系统公告：一行非空文本即一条公告，每次整体替换公告列表；只保留最新 4 条
   const fetchAnnouncements = async () => {
     if (announcementsLoading.value) return;
     announcementsLoading.value = true;
@@ -62,7 +65,7 @@ export function useNotificationCenter() {
       const res = await fetch(`${ANNOUNCEMENTS_URL}${ANNOUNCEMENTS_URL.includes('?') ? '&' : '?'}_t=${Date.now()}`, { cache: 'no-store' });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const text = await res.text();
-      const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+      const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean).slice(0, MAX_ANNOUNCEMENTS);
       announcements.value = lines.map(line => ({
         id: nextId++,
         kind: 'announcement' as const,

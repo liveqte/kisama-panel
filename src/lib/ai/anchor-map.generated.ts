@@ -117,6 +117,7 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-gtcenter-cmd",
     "ai-gtcenter-cron-editor",
     "ai-gtcenter-cron-preset",
+    "ai-gtcenter-daemon-interval",
     "ai-gtcenter-daemon-poll",
     "ai-gtcenter-disabled-zone",
     "ai-gtcenter-filter",
@@ -161,6 +162,7 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-filter-search",
     "ai-filter-sort",
     "ai-filter-sync-all",
+    "ai-filter-sync-offline",
     "ai-view-card",
     "ai-view-table"
   ],
@@ -180,6 +182,7 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-nodeform-submit"
   ],
   "components/NodeList.vue": [
+    "ai-guide-genkeys",
     "ai-node-list"
   ],
   "components/NodeTable.vue": [
@@ -212,6 +215,8 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-setting-close",
     "ai-setting-ecdsa-priv",
     "ai-setting-ecies-priv",
+    "ai-setting-poll-probe-interval",
+    "ai-setting-poll-probe-toggle",
     "ai-setting-proxy-add",
     "ai-setting-proxy-input",
     "ai-setting-save",
@@ -248,21 +253,49 @@ export const ANCHOR_MAP: Record<string, string[]> = {
   ],
   "components/Terminal.vue": [
     "ai-terminal-close",
+    "ai-terminal-cmdlib-toggle",
     "ai-terminal-output",
     "ai-terminal-title"
   ],
   "components/Terminal2.vue": [
     "ai-terminal2-close",
+    "ai-terminal2-cmdlib-toggle",
     "ai-terminal2-status"
   ],
+  "components/TerminalCmdLibrary.vue": [
+    "ai-terminal2-cmdlib",
+    "ai-terminal2-cmdlib-add-cmd",
+    "ai-terminal2-cmdlib-add-group",
+    "ai-terminal2-cmdlib-cancel",
+    "ai-terminal2-cmdlib-close",
+    "ai-terminal2-cmdlib-cmd",
+    "ai-terminal2-cmdlib-edit",
+    "ai-terminal2-cmdlib-form",
+    "ai-terminal2-cmdlib-group-new",
+    "ai-terminal2-cmdlib-group-rename",
+    "ai-terminal2-cmdlib-group-select",
+    "ai-terminal2-cmdlib-groups",
+    "ai-terminal2-cmdlib-item-del",
+    "ai-terminal2-cmdlib-item-edit",
+    "ai-terminal2-cmdlib-list",
+    "ai-terminal2-cmdlib-name",
+    "ai-terminal2-cmdlib-save"
+  ],
   "components/UpdateModal.vue": [
+    "ai-dialog-cancel",
+    "ai-dialog-confirm",
     "ai-update-browse",
     "ai-update-picker-back",
-    "ai-update-picker-close"
+    "ai-update-picker-close",
+    "ai-update-version"
+  ],
+  "components/WebDavLogin.vue": [
+    "ai-webdav-cs-interval",
+    "ai-webdav-cs-toggle"
   ]
 };
 
-export const ANCHOR_COUNT = 217;
+export const ANCHOR_COUNT = 246;
 
 /** 全部锚点平铺列表（提示词注入用） */
 export const ALL_ANCHORS: string[] = Object.values(ANCHOR_MAP).flat();

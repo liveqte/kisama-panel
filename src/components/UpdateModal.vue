@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { ref, shallowRef, watch, computed, onMounted } from 'vue';
 import DialogModal from './DialogModal.vue';
-import { AgentClient, createClientForNode } from '../lib/agent-client';
-import { getVersionSuffix } from '../lib/version';
+import { AgentClient, createClientForNode, BASEINFO_TRUST_TTL_MS } from '../lib/agent-client';
+import { getVersionSuffix, isVersionGreater } from '../lib/version';
+import { isSourceConfigInvalid, readAgentSourceConfig, resolveSourceRef } from '../lib/agent-source';
 import { useDirPicker } from '../composables/useDirPicker';
 import { useToast } from '../composables/useToast';
 
@@ -30,6 +31,61 @@ const detectedType = ref<'nodejs' | 'python' | 'go' | 'java' | 'unknown'>('unkno
 
 const selectedPrimaryFile = ref('');   // 主脚本/二进制
 const selectedSecondaryFile = ref(''); // 配套依赖环境
+
+// ==================== 🔁 版本对齐（从哪个版本升到哪个版本） ====================
+// 💡 当前版本以节点 /api/baseinfo 实时回包为准——旧版 agent 的面板缓存 baseinfo 可能滞后，
+//    探测握手时顺手无脑取回包里的 version（失败则回退节点缓存的 baseinfo 版本）
+const currentVersion = ref(props.node.baseinfo?.version || '');
+// 目标轨道版本：与 update.ts 执行器完全同源（共用 Agent 下载设置的渠道解析）
+const targetVersion = ref('');
+const targetState = ref<'loading' | 'ok' | 'failed' | 'unconfigured'>('loading');
+/** 目标轨道是否为可比较的版本号（release tag / 自定义渠道填了版本样式 tag；纯分支名如 main 不可比） */
+const targetIsVersion = ref(false);
+
+/** 版本号展示统一补 v 前缀（节点回包 "0.4.6-js" → "v0.4.6-js"） */
+const fmtVersion = (v: string) => (!v || /^v/i.test(v) ? v : `v${v}`);
+/** 轨道 ref 是否是版本样式（允许一个 - 后缀，"0.5.1-rc1" 可比、"main" 不可比） */
+const isVersionLikeRef = (refStr: string) => /^v?\d+(\.\d+){1,2}(-[A-Za-z0-9._-]+)?$/i.test(refStr.trim());
+
+/** 解析云端目标轨道：渠道由 Agent 下载设置（localStorage）决定，与执行器 resolveSourceRef 同源 */
+const resolveTargetVersion = async () => {
+  targetState.value = 'loading';
+  const cfg = readAgentSourceConfig();
+  if (isSourceConfigInvalid(cfg)) {
+    targetVersion.value = '';
+    targetState.value = 'unconfigured';
+    return;
+  }
+  try {
+    const refStr = await resolveSourceRef(cfg);
+    targetVersion.value = refStr;
+    targetIsVersion.value = isVersionLikeRef(refStr);
+    targetState.value = 'ok';
+  } catch (err) {
+    console.warn('[Update Probe] 云端目标版本解析失败:', err);
+    targetState.value = 'failed';
+  }
+};
+
+// 版本号展示文案
+const currentVersionDisplay = computed(() => (currentVersion.value ? fmtVersion(currentVersion.value) : '未知'));
+const targetVersionDisplay = computed(() => {
+  switch (targetState.value) {
+    case 'loading': return '解析中…';
+    case 'failed': return '解析失败（启动升级时会重试）';
+    case 'unconfigured': return '下载源未配置（启动升级会被中止）';
+    default: return targetIsVersion.value ? fmtVersion(targetVersion.value) : `自定义轨道 ${targetVersion.value}`;
+  }
+});
+
+// 🚫 同版本锁定：目标为可比版本且不高于当前版本（节点已对齐或领先于云端轨道）→ 全表单 + 确认钮禁用
+//    当前/目标任一未知或目标为分支轨道时不锁定（无法判定，交由执行器原有流程）
+const sameVersion = computed(() =>
+  targetState.value === 'ok'
+  && targetIsVersion.value
+  && !!currentVersion.value
+  && !isVersionGreater(targetVersion.value, currentVersion.value)
+);
 
 // 远程 file 浏览器：显隐状态本地维护；路径/条目/加载态/历史由 useDirPicker 提供
 const showFilePicker = ref(false);
@@ -71,7 +127,7 @@ const probeRemoteEnvironment = async () => {
   selectedPrimaryFile.value = '';
   selectedSecondaryFile.value = '';
 
-  const versionStr = props.node.baseinfo?.version || '';
+  const versionStr = currentVersion.value || '';
   if (versionStr.includes('-')) {
     const suffix = getVersionSuffix(versionStr);
     if (suffix === 'js' || suffix === 'nodejs') {
@@ -90,7 +146,9 @@ const probeRemoteEnvironment = async () => {
     envClient.value = client;
 
     try {
-      await client.getBaseInfo();
+      // 💡 旧版本以 /api/baseinfo 实时回包为准：回包 version 即当前版本（回包比面板缓存新鲜）
+      const info = await client.getBaseInfo();
+      if (info?.version) currentVersion.value = info.version;
       const res = await client.listFiles('./', false);
       remoteFiles.value = (res.files || []).map((f: any) => f.name);
     } catch (fileErr) {
@@ -149,9 +207,11 @@ const { currentPath: pickerPath, entries: pickerFiles, loading: isPickerLoading,
 
 const openRemoteFilePicker = async () => {
   if (!envClient.value) {
-    // 环境探测尚未建立会话（如探针被跳过）时补一次握手
+    // 环境探测尚未建立会话（如探针被跳过）时补一次握手。
+    // 🔀 带新鲜度窗口的补握手：本轮探测刚刚实时拉过 baseinfo 时直接命中实例缓存，零网络；
+    //    真缺失/过期才走网络握手（不改变探测阶段"实时版本号"语义——那里的调用不走缓存）。
     envClient.value = createClientForNode(props.node, props.globalConfig);
-    await envClient.value.getBaseInfo();
+    await envClient.value.getBaseInfo({ maxAgeMs: BASEINFO_TRUST_TTL_MS });
   }
   showFilePicker.value = true;
   await filePicker.open('./');
@@ -207,9 +267,15 @@ watch(detectedType, () => {
 
 onMounted(() => {
   probeRemoteEnvironment();
+  // 目标轨道版本解析与节点探测并行互不阻塞（解析失败只影响展示与同版本判定，不拦升级）
+  resolveTargetVersion();
 });
 
 const handleConfirm = () => {
+  if (sameVersion.value) {
+    showToast('⛔ 节点已与云端目标版本对齐，同版本禁止重复升级！', 'info');
+    return;
+  }
   if (detectedType.value === 'unknown') {
     showToast('请先手动选择该节点的运行环境类型！', 'info');
     return;
@@ -237,38 +303,50 @@ const handleCancel = () => {
   <DialogModal
     :model-value="visible"
     title="远端代理端全自动在线热升级"
-    width="large" 
+    width="large"
+    auto-height
     confirm-text="锁定目标并启动升级"
     cancel-text="暂缓操作"
     @confirm="handleConfirm"
     @cancel="handleCancel"
     @update:model-value="emit('update:visible', $event)"
   >
+    <!-- 🔒 自定义底栏：同版本时确认钮禁用并改写文案（AI 助手按 ai-dialog-confirm 锚点定位） -->
+    <template #actions>
+      <button class="btn secondary" data-ai-id="ai-dialog-cancel" @click="handleCancel">暂缓操作</button>
+      <button class="btn primary" data-ai-id="ai-dialog-confirm" :disabled="sameVersion" @click="handleConfirm">
+        {{ sameVersion ? '✅ 已对齐，无需升级' : '锁定目标并启动升级' }}
+      </button>
+    </template>
+
     <div class="update-panel-container">
       
       <div class="audit-section">
-        <div v-if="isLoading" class="loading-bar">
-          <span class="spinner">⏳</span> 正在流式审计远端根目录环境资产名录，请稍候...
-        </div>
-        <div v-else-if="errorMsg" class="error-banner">
-          {{ errorMsg }}
-        </div>
-        <div v-else class="success-banner">
-          <span class="badge-type" :class="detectedType">
+        <!-- 🎯 合并行：探测状态/轨道徽章 + 版本对齐（当前 ➜ 目标）——旧啰嗦装配文案已删除 -->
+        <div class="audit-row" data-ai-id="ai-update-version" :class="{ locked: sameVersion }">
+          <div v-if="isLoading" class="loading-bar">
+            <span class="spinner">⏳</span> 正在审计远端根目录环境资产名录，请稍候...
+          </div>
+          <div v-else-if="errorMsg" class="error-banner">
+            {{ errorMsg }}
+          </div>
+          <span v-else class="badge-type" :class="detectedType">
             轨道：{{ detectedType.toUpperCase() }} 体系
           </span>
-          <span class="text">
-            {{ remoteFiles.length > 0 ? '远端环境扫描对齐成功，已解锁高级文件深度路由。' : '已通过双端版本号智能锚定导轨，已为您装填默认值。' }}
-          </span>
+          <span class="v-note node-name">📡 {{ node?.name }}</span>
+          <span class="v-chip v-current" title="以节点 /api/baseinfo 实时回包为准，探测失败时回退面板缓存的 baseinfo 版本">当前 {{ currentVersionDisplay }}</span>
+          <span class="v-arrow">➜</span>
+          <span class="v-chip v-target" title="目标轨道与 Agent 下载设置的版本渠道完全同源：正式版最新 / 预发布最新 / 自定义 tag 或分支">目标 {{ targetVersionDisplay }}</span>
+          <span v-if="sameVersion" class="v-note">🔒 当前版本已不落后于目标轨道，同版本禁止重复升级（面板已锁定）</span>
         </div>
       </div>
 
-      <div v-if="!isLoading" class="custom-file-zone">
+      <div v-if="!isLoading" class="custom-file-zone" :class="{ locked: sameVersion }">
         <h4>🎯 覆盖目标资产指定</h4>
-        
+
         <div class="form-group">
           <label>1. 目标运行环境轨道体系：</label>
-          <select v-model="detectedType" class="custom-select">
+          <select v-model="detectedType" class="custom-select" :disabled="sameVersion">
             <option value="unknown" disabled>⚠️ 未能识别，请手动选择...</option>
             <option value="nodejs">Node.js 导轨 (在线热织入公钥特征)</option>
             <option value="python">Python 导轨 (Unicode转译混淆封装)</option>
@@ -283,24 +361,26 @@ const handleCancel = () => {
             <label>2. 主实体核心文件覆盖对象：</label>
             
             <div class="input-group">
-              <select 
-                v-if="filteredPrimaryOptions.length > 0 && (!selectedPrimaryFile || filteredPrimaryOptions.includes(selectedPrimaryFile))" 
-                v-model="selectedPrimaryFile" 
+              <select
+                v-if="filteredPrimaryOptions.length > 0 && (!selectedPrimaryFile || filteredPrimaryOptions.includes(selectedPrimaryFile))"
+                v-model="selectedPrimaryFile"
                 class="custom-select-grouped"
+                :disabled="sameVersion"
               >
                 <option v-for="name in filteredPrimaryOptions" :key="name" :value="name">
                   {{ name }} (根目录检测存在)
                 </option>
               </select>
-              
-              <input  
-                v-else 
-                type="text" 
-                v-model="selectedPrimaryFile" 
-                class="custom-input-grouped" 
+
+              <input
+                v-else
+                type="text"
+                v-model="selectedPrimaryFile"
+                class="custom-input-grouped"
                 placeholder="例如: main.py / server.jar"
+                :disabled="sameVersion"
               />
-              <button type="button" class="file-browse-btn" data-ai-id="ai-update-browse" @click="openRemoteFilePicker">
+              <button type="button" class="file-browse-btn" data-ai-id="ai-update-browse" :disabled="sameVersion" @click="openRemoteFilePicker">
                 📁 浏览服务器
               </button>
             </div>
@@ -308,11 +388,12 @@ const handleCancel = () => {
 
           <div v-if="detectedType === 'nodejs' || detectedType === 'python'" class="form-group flex-1">
             <label>3. 配套环境依赖清单（自动对齐）：</label>
-            <input 
-              type="text" 
-              v-model="selectedSecondaryFile" 
-              class="custom-input readonly-style" 
+            <input
+              type="text"
+              v-model="selectedSecondaryFile"
+              class="custom-input readonly-style"
               placeholder="不需要更新依赖文件可留空"
+              :disabled="sameVersion"
             />
           </div>
         </div>
@@ -324,20 +405,11 @@ const handleCancel = () => {
 
       <hr class="panel-divider" />
 
-      <div class="info-section bg-warm-paper">
-        <h4>⚙️ 自动化热编译与推送原理</h4>
-        <p class="desc-text">
-          系统将直接建立与节点 <strong>[{{ node?.name }}]</strong> 的全密文高可靠传输管道。首先从云端总控仓库拉取当前最新发行的底层主程序轨道代码，随后在控制端内部执行<b>无感就地特征编译</b>，将您当前在面板配置的不可逆核心授权公钥动态织入源码中，最后通过分块断点续传（2MB级联滑动窗口）无缝灌录覆盖远端代理 core，实现全自动版本对齐。
+      <!-- ⚠️ 精简注意事项（原「自动化热编译与推送原理」板块已移除，确保弹窗一页显示） -->
+      <div class="info-section bg-danger-capsule compact">
+        <p class="risk-line">
+          ⚠️ 覆盖前请确保远端有守护机制（<code>systemd</code> / <code>pm2</code>）能拉起进程，否则文件覆盖后可能失联；NAT/回环网络中升级瞬时波动会造成重连间隙；依赖清单重写后若三方依赖缺失且无法自动热修复，进程可能初始化失败。
         </p>
-      </div>
-
-      <div class="info-section bg-danger-capsule">
-        <h4>⚠️ 运维风险与注意事项</h4>
-        <ul>
-          <li><strong>回环路由隔离：</strong>部分节点处于复杂的 NAT 网络或回环路由沙箱中，升级中瞬时波动可能造成重连间隙。</li>
-          <li><strong>文件死锁冲突：</strong>如果远端未配置自动热拉起守护机制（如 <code>systemd</code>、<code>pm2</code>），文件覆盖可能导致突发连不上，操作前请确保有守护环境。</li>
-          <li><strong>动态依赖项变动：</strong>Node.js/Python 重写依赖清单（package.json/requirements.txt）后若远端缺失三方依赖且无法自动热修复，可能造成进程初始化失败。</li>
-        </ul>
       </div>
 
     </div>
@@ -390,7 +462,7 @@ const handleCancel = () => {
 </template>
 
 <style scoped>
-.update-panel-container { display: flex; flex-direction: column; gap: 16px; color: var(--text); width: 740px; max-width: 100%; }
+.update-panel-container { display: flex; flex-direction: column; gap: 12px; color: var(--text); width: 740px; max-width: 100%; }
 .form-row { display: flex; flex-wrap: wrap; gap: 16px; width: 100%; margin-top: 12px; }
 /* 📱 窄屏：并排放不下时主文件组/依赖组各自独占一行 */
 .form-row > * { min-width: 240px; }
@@ -398,7 +470,6 @@ const handleCancel = () => {
   .form-row > * { min-width: 100%; }
 }
 .flex-1 { flex: 1; }
-.desc-text { text-align: justify; text-justify: inter-word; }
 
 .input-group { display: flex; width: 100%; gap: 0; align-items: stretch; margin-top: 4px; }
 .custom-select-grouped, .custom-input-grouped { flex: 1; padding: 10px 12px; border-radius: 8px 0 0 8px; border: 1.5px solid var(--border-strong); border-right: none; background: var(--btn-bg); color: var(--text); font-size: 0.9rem; outline: none; }
@@ -406,26 +477,44 @@ const handleCancel = () => {
 .file-browse-btn { padding: 0 14px; background: var(--surface-3); border: 1.5px solid var(--border-strong); border-radius: 0 8px 8px 0; cursor: pointer; font-size: 0.82rem; font-weight: 600; color: var(--text-soft); transition: all 0.15s; white-space: nowrap; }
 .file-browse-btn:hover { background: var(--surface-2); color: var(--text); border-color: var(--muted); }
 
-.info-section { padding: 14px 18px; border-radius: 12px; border: 1px solid var(--border); font-size: 0.88rem; line-height: 1.6; color: var(--text-soft); }
-.info-section h4 { margin-bottom: 8px; font-size: 0.95rem; font-weight: 600; display: flex; align-items: center; gap: 6px; }
-.bg-warm-paper { background-color: rgba(245, 158, 11, 0.1); border-color: rgba(245, 158, 11, 0.3); color: #fbbf24; }
+.info-section { padding: 12px 14px; border-radius: 12px; border: 1px solid var(--border); font-size: 0.88rem; line-height: 1.6; color: var(--text-soft); }
 .bg-danger-capsule { background-color: rgba(239, 68, 68, 0.12); border-color: rgba(239, 68, 68, 0.35); color: #fca5a5; }
-.info-section ul { margin-left: 20px; margin-top: 6px; }
-.info-section li { margin-bottom: 6px; }
-.panel-divider { border: 0; border-top: 1px dashed var(--border-strong); margin: 6px 0; }
+.bg-danger-capsule code { font-family: monospace; opacity: .85; }
+/* ⚠️ 精简注意事项：单段排版，随 DialogModal 大窗一页显示 */
+.info-section.compact { padding: 10px 14px; }
+.risk-line { margin: 0; }
+.panel-divider { border: 0; border-top: 1px dashed var(--border-strong); margin: 4px 0; }
 .audit-section { padding: 4px 2px; font-size: 0.85rem; }
+/* 🎯 合并行：探测状态/轨道徽章 + 版本对齐（当前 ➜ 目标）；同版本锁定时整行呈绿色已对齐态 */
+.audit-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px 14px; border-radius: 10px; border: 1px dashed var(--border-strong); background: var(--surface-2); color: var(--text-soft); }
+.audit-row.locked { border-style: solid; background: var(--chip-online-bg); border-color: var(--chip-online-border); color: var(--chip-online-text); }
 .loading-bar { color: var(--primary); font-weight: 500; display: flex; align-items: center; gap: 8px; }
 .spinner { display: inline-block; animation: rotateSpinner 2s linear infinite; }
 @keyframes rotateSpinner { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 .error-banner { background: var(--chip-error-bg); border: 1px solid var(--chip-error-border); color: var(--chip-error-text); padding: 8px 12px; border-radius: 8px; font-weight: 500; }
-.success-banner { background: var(--chip-online-bg); border: 1px solid var(--chip-online-border); color: var(--chip-online-text); padding: 10px 14px; border-radius: 8px; display: flex; align-items: center; gap: 10px; }
 .badge-type { padding: 2px 8px; border-radius: 4px; font-size: 0.75rem; font-weight: 700; color: white; text-transform: uppercase; }
 .badge-type.nodejs { background: #0284c7; }
 .badge-type.python { background: #059669; }
 .badge-type.go { background: #7c3aed; }
 .badge-type.java { background: #b45309; }
 .badge-type.unknown { background: #64748b; }
-.custom-file-zone h4 { font-size: 0.95rem; font-weight: 600; margin-bottom: 12px; color: var(--text); }
+.v-arrow { opacity: .6; flex-shrink: 0; }
+.v-chip { padding: 3px 10px; border-radius: 999px; font-weight: 600; font-size: 0.8rem; font-family: monospace; border: 1px solid transparent; }
+.v-chip.v-current { background: var(--surface-3); color: var(--text-soft); }
+.v-chip.v-target { background: var(--chip-syncing-bg); color: var(--chip-syncing-text); border-color: var(--chip-syncing-border); }
+.v-note { font-size: 0.75rem; color: var(--muted); }
+/* 📡 节点名小签：超长截断，不挤占版本 chips */
+.v-note.node-name { font-family: monospace; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 已锁定态：整行纳入绿色对齐语义，标签统一继承绿色 */
+.audit-row.locked .v-chip { background: transparent; color: inherit; border-color: var(--chip-online-border); }
+.audit-row.locked .v-note { color: inherit; opacity: .85; }
+
+/* 🚫 同版本锁定：覆盖区整段禁用（disabled 控件自会失活，此处兜底 dim + 忽略鼠标） */
+.custom-file-zone.locked { opacity: .6; pointer-events: none; }
+
+/* 自定义底栏确认钮禁用态（全局按钮系统未定义 primary:disabled，此处补齐） */
+.btn.primary:disabled, .btn.primary:disabled:hover { opacity: .55; cursor: not-allowed; transform: none; background: var(--primary); }
+.custom-file-zone h4 { font-size: 0.95rem; font-weight: 600; margin-bottom: 8px; color: var(--text); }
 .form-group label { font-size: 0.88rem; font-weight: 500; color: var(--text-soft); margin-bottom: 6px; display: block; }
 .custom-select, .custom-input { width: 100%; padding: 10px 12px; border-radius: 8px; border: 1.5px solid var(--border-strong); background: var(--btn-bg); color: var(--text); font-size: 0.9rem; outline: none; transition: border-color 0.2s; margin-top: 4px; }
 .custom-select:focus, .custom-input:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1); }

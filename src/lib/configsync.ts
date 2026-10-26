@@ -117,6 +117,9 @@ const BUNDLE_EXCLUDED_KEYS = [
   // 暂停的是"这台浏览器的周期轮询"，随备份漫游会让它机在导入后静默停摆（被当成 bug）；
   // 换设备恢复后回落到默认「轮询进行中」才是安全默认值
   'kisama_task_daemon_paused',
+  // ⚙️ 「后台轮询参数」（三循环开关+周期，设置-通用设置 / 任务中心页脚）同为设备本地运行态：
+  // 周期/开关描述"这台浏览器的后台自动行为"，随包漫游会让它机导入后无声改变轮询节奏
+  'kisama_task_poll_prefs',
 ];
 
 /**
@@ -232,6 +235,9 @@ export const applyFullBackupBundle = (json: any, options: { fromCloudSync?: bool
       // 🎛️ 后台轮询暂停态不接受任何备份包还原（防旧包/他机备份混入）：
       // 导入备份后应回到默认轮询态，静默停摆比"N 秒后自动跑一轮"危险得多
       if (key === 'kisama_task_daemon_paused') return;
+      // ⚙️ 后台轮询参数（三循环开关+周期）同理不接受任何备份包还原，
+      // 防御旧版面板云同步的包把该键漂移进来覆盖本机设置
+      if (key === 'kisama_task_poll_prefs') return;
       localStorage.setItem(key, String(raw));
     });
     // 主题是少数有运行时热态的键，还原后立即生效（auto 档按当前时段判定）

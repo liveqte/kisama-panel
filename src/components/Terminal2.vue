@@ -6,9 +6,11 @@ import { FitAddon } from 'xterm-addon-fit';
 import { WebLinksAddon } from 'xterm-addon-web-links';
 import 'xterm/css/xterm.css';
 import { Noise } from '../lib/noise';
-import { AgentClient, createClientForNode, computeWsDowngradeToken } from '../lib/agent-client'
+import { AgentClient, createClientForNode, computeWsDowngradeToken, BASEINFO_TRUST_TTL_MS } from '../lib/agent-client'
 import type { AgentNode } from '../types'
 import { markRaw } from 'vue';
+import TerminalCmdLibrary from './TerminalCmdLibrary.vue';
+import { useToast } from '../composables/useToast';
 
 // ============ 类型定义 ============
 interface TerminalTab {
@@ -69,6 +71,7 @@ const emit = defineEmits<{
 }>();
 
 // ============ 响应式状态 ============
+const { showToast } = useToast();
 const containerRef = ref<HTMLElement | null>(null);
 const terminalContainerRef = ref<HTMLElement | null>(null);
 const settingsPanelRef = ref<HTMLElement | null>(null);
@@ -77,6 +80,8 @@ const tabs = ref<TerminalTab[]>([]);
 const activeTabId = ref<string>('');
 const isFullscreen = ref(false);
 const showSettings = ref(false);
+// 📚 自定义命令库抽屉（常用命令分组管理，点击把命令送入终端输入行）
+const showCmdLib = ref(false);
 
 // 🔹 新增：最小化状态
 const isMinimized = ref(false);
@@ -230,6 +235,12 @@ const fontSizeOptions = computed(() => {
 });
 
 const client = shallowRef<AgentClient | null>(null)
+/**
+ * 🔀 WS 建联缓存的 baseinfo 新鲜度窗口：比全局 5 分钟信任期收紧到 2 分钟。
+ * token（HMAC(session_key)）与 Noise 密钥都出自 baseinfo，过期被拒对 token 路径无自动
+ * 恢复（1008 即停），因此宁可多一次真实握手也不拿旧密钥硬建联。
+ */
+const WS_BASEINFO_CACHE_TTL_MS = Math.min(120_000, BASEINFO_TRUST_TTL_MS)
 // 核心：初始化或切换节点时，同步 Client 状态
 async function initTerminalClient2(tab: TerminalTab) {
   client.value?.destroy?.()
@@ -246,7 +257,13 @@ async function initTerminalClient2(tab: TerminalTab) {
   const newClient = createClientForNode(tab.nodeData, props.globalConfig, { timeout: 30000 });
   let baseinfo;
   try {
-    baseinfo = await newClient.getBaseInfo();
+    // 🔀 细粒度会话策略：WS 建联刚性依赖 baseinfo 内容（noise_key 建加密通道 / session_key
+    //    生成降级 token / os 预估 shell），不能像其它面板盲调目标接口 —— 改为带 TTL 的缓存读取：
+    //    实例预热（lastConnected 新鲜）或共享会话归档命中时零请求直达；过期/缺失才走真实握手。
+    //    注意 WS 的缓存窗口取 2 分钟（严格的 token/Noise 密钥新鲜度）：密钥已被节点轮换时
+    //    Noise 路径由 WS 1000 恢复路径（重跑此处取新密钥）兜底；token 路径无自动恢复，
+    //    保守窗口把「拿过期 token 被拒（1008 且无重试）」的概率压到最低。
+    baseinfo = await newClient.getBaseInfo({ maxAgeMs: WS_BASEINFO_CACHE_TTL_MS });
     client.value = newClient;
   } catch (err: any) {
     throw new Error(`[初始化失败] ${err.message}`);
@@ -942,6 +959,24 @@ const toggleSettings = () => {
   showSettings.value = !showSettings.value;
 };
 
+// 📚 命令库点击后把命令送进终端输入行：复用「粘贴」同一条切片串行通道
+//    （明文/Noise 加密都在函数内处理，且不追加回车 → 只输入、不自动执行，回车由用户决定）
+const insertCommandToTerminal = (text: string) => {
+  const tab = activeTab.value;
+  if (!tab) return;
+  if (!tab.ws || tab.ws.readyState !== WebSocket.OPEN) {
+    showToast('终端尚未连接，命令未输入；按 Enter 键重连后再试', 'error');
+    return;
+  }
+  sendLargeTextInChunks(text, tab);
+  tab.terminal.focus();
+};
+
+const toggleCmdLib = () => {
+  showCmdLib.value = !showCmdLib.value;
+  if (showCmdLib.value) showSettings.value = false;
+};
+
 const toggleFullscreen = () => {
   isFullscreen.value = !isFullscreen.value;
   
@@ -1175,6 +1210,13 @@ const scheduleViewportFit = () => {
                 </select>
               </div>
               
+              <!-- 命令库 -->
+              <button class="tool-btn" :class="{ active: showCmdLib }" data-ai-id="ai-terminal2-cmdlib-toggle" @click="toggleCmdLib" title="自定义命令库">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                  <path d="M9 1.5L3.5 9H7.5L7 14.5L12.5 7H8.5L9 1.5Z" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+
               <!-- 清空日志 -->
               <button class="tool-btn" @click="clearTerminal" title="清空日志">
                 <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
@@ -1276,6 +1318,14 @@ const scheduleViewportFit = () => {
                 style="height: 100%; width: 100%;"
               ></div>
             </div>
+
+            <!-- 📚 自定义命令库（右侧抽屉，移动端为底部抽屉） -->
+            <TerminalCmdLibrary
+              :visible="showCmdLib"
+              :theme="settings.theme"
+              @close="showCmdLib = false"
+              @insert="insertCommandToTerminal"
+            />
           </div>
         </div>
       </div>
@@ -1691,6 +1741,7 @@ const scheduleViewportFit = () => {
 
 /* ============ 终端主体 ============ */
 .terminal-body {
+  position: relative; /* 命令库抽屉的定位父级（覆盖在终端之上） */
   flex: 1;
   display: flex;
   overflow: hidden;

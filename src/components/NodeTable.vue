@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { inject, type Ref } from 'vue'; // 💡 ✨ 引入 inject 接口
+import { inject, computed, type Ref } from 'vue'; // 💡 ✨ 引入 inject 接口
 import type { AgentNode } from '../types';
 import { hoveredNode, showPreview, isPersistent } from '../composables/usePreview';
 import { isTouch } from '../composables/useViewport';
 import {
   isPhpNode, isLegacyAgent, hasAiAutomation, hasArgoTunnel,
-  formatRelativeTime, getOsIcon, formatArch
+  formatRelativeTime, getOsIcon, formatArch, getShortStatus,
+  getNodeTypeTag, formatMarksTooltip, formatMarkText
 } from '../lib/node-meta';
 
 const props = defineProps<{
@@ -18,6 +19,18 @@ const props = defineProps<{
 const updatingNodeIds = inject<Ref<Set<string>>>('updatingNodeIds');
 // 保留模板原有的函数命名
 const getFormattedArch = formatArch;
+
+// 🏷 marks 身份小胶囊（pterodactyl > kvm > root 取最优先一枚，紧凑表格不做全量铺排）：
+// 全量能力明细进卡片 marks 行与本胶囊 hover title。按节点 id 一次算好视图数据，
+// 模板内全部走可选链，避免重复调用与非空断言。
+const markTags = computed(() => {
+  const map: Record<string, { cls: string; text: string; title: string } | null> = {};
+  for (const n of props.nodes) {
+    const m = getNodeTypeTag(n);
+    map[n.id] = m ? { cls: `mark-${m.key}`, text: formatMarkText(m), title: formatMarksTooltip(n) } : null;
+  }
+  return map;
+});
 
 defineEmits<{
   (e: 'refresh', id: string): void;
@@ -39,16 +52,6 @@ const handleMouseEnter = (node: AgentNode) => {
 };
 const handleMouseLeave = () => {
   if (!isPersistent.value) hoveredNode.value = null;
-};
-
-const getShortStatus = (status?: string): string => {
-  if (!status) return 'OFF';
-  const s = status.toLowerCase();
-  if (s === 'online') return 'ON';
-  if (s === 'offline') return 'OFF';
-  if (s === 'syncing') return 'SYNC';
-  if (s === 'error') return 'ERR';
-  return 'OFF';
 };
 </script>
 
@@ -108,6 +111,13 @@ const getShortStatus = (status?: string): string => {
                 class="legacy-agent-chip"
                 title="旧版 Agent（≤0.4.7）：面板 0.6.0 起已停止支持且无法连接，请手动升级 Agent 至 0.4.8 以上"
               >旧版</span>
+              <!-- 🏷 marks 身份小胶囊（翼龙容器/KVM 主机/root 主机单枚标识，纯展示无 data-ai-id）：hover title 为全量能力说明 -->
+              <span
+                v-if="markTags[node.id]"
+                class="mark-chip"
+                :class="markTags[node.id]?.cls"
+                :title="markTags[node.id]?.title"
+              >{{ markTags[node.id]?.text }}</span>
             </div>
           </td>
           <td class="truncate-cell">
@@ -323,6 +333,14 @@ const getShortStatus = (status?: string): string => {
   border: 1px dashed var(--border, #e2e8f0);
   color: var(--muted, #64748b);
   cursor: help;
+}
+
+/* 🏷 marks 身份胶囊（基类在 App.vue 全局）：表格内收紧字号与内边距，永不收缩防挤压 */
+.name-cell .mark-chip {
+  flex-shrink: 0;
+  font-size: 0.65rem;
+  padding: 1px 6px;
+  border-radius: 4px;
 }
 .status-chip.offline { background: var(--chip-offline-bg); border-color: var(--chip-offline-border); color: var(--chip-offline-text); }
 .status-chip.syncing { background: var(--chip-syncing-bg); border-color: var(--chip-syncing-border); color: var(--chip-syncing-text); }

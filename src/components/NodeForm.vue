@@ -1,6 +1,6 @@
 <!-- src/components/NodeForm.vue -->
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, nextTick } from 'vue'
 import { validatePemKey } from '../lib/validatePemKey'
 import { isShzDomain } from '../lib/shz-resolver'
 import { useToast } from '../composables/useToast'
@@ -71,6 +71,10 @@ watch(
       showAdvanced.value = false
     }
     errors.value = { ecies: '', ecdsa: '' }
+    // 🧹 切换/重开弹窗时重置分享链接框的接管状态：编辑模式重新回到实时镜像预览，
+    //    上一节点留下的导入文本一并清掉（避免把他节点的旧链接当成本节点分享出去）
+    shareImportText.value = ''
+    importBoxTaken.value = false
   },
   { immediate: true }
 )
@@ -106,8 +110,49 @@ const handleSubmit = () => {
   })
 }
 
-// 🔗 分享链接导入（仅添加模式）：粘贴 kisama://node?... 链接自动填充表单
+// 🔗 分享链接输入框（双用途、两种模式长驻顶部）：
+//    添加模式＝粘贴 kisama://node?... 链接自动填充表单；
+//    编辑模式额外兼任「🔗 复制分享链接」的手动复制载体——实时镜像当前表单生成的分享
+//    链接，HTTP 页面 navigator.clipboard 不可用（剪贴板 API 仅限安全上下文）时全选后
+//    Ctrl+C 手工复制得手。用户一旦人工输入/粘贴（接管），即转为纯导入框语义；
+//    清空后自动解除接管，回到实时镜像。复用同一 <input>，不新增组件/锚点。
 const shareImportText = ref('')
+const importBoxTaken = ref(false)
+const shareImportInputRef = ref<HTMLInputElement | null>(null)
+
+// 密钥优先级（分享链接生成共用）：节点自身私钥优先，全局密钥兜底
+const shareLinkKeyPair = () => ({
+  ecdsaRaw: form.value.ecdsaPrivateKey?.trim() || props.globalConfig?.ecdsaPrivateKey || '',
+  eciesRaw: form.value.eciesPrivateKey?.trim() || props.globalConfig?.eciesPrivateKey || ''
+})
+
+/** 编辑模式实时生成的分享链接（表单任意字段变更即时反映；仅编辑模式有意义） */
+const editShareLink = computed(() => {
+  if (!props.isEdit) return ''
+  const { ecdsaRaw, eciesRaw } = shareLinkKeyPair()
+  return buildNodeShareLink({
+    name: form.value.name,
+    domain: form.value.domain,
+    ecdsaPrivateKey: ecdsaRaw ? sanitizeKeyInput(ecdsaRaw, 'ecdsa') : undefined,
+    eciesPrivateKey: eciesRaw ? sanitizeKeyInput(eciesRaw, 'ecies') : undefined,
+    forceNoiseWss: form.value.forceNoiseWss,
+    incognitoMode: form.value.incognitoMode,
+    relayMode: form.value.relayMode
+  })
+})
+
+/** 输入框展示值：编辑模式未接管时镜像实时分享链接，其余场景跟随用户输入 */
+const shareImportDisplay = computed(() => {
+  if (props.isEdit && !importBoxTaken.value) return editShareLink.value
+  return shareImportText.value
+})
+
+const handleImportTextInput = (e: Event) => {
+  const val = (e.target as HTMLInputElement).value
+  shareImportText.value = val
+  // 清空输入框即解除接管（编辑模式回到实时镜像）；其余任何输入都算接管
+  importBoxTaken.value = val.length > 0
+}
 
 const applyShareLink = (text: string): boolean => {
   const parsed = parseNodeShareLink(text)
@@ -160,38 +205,41 @@ const applyShareLink = (text: string): boolean => {
 }
 
 const handleImportInput = () => {
-  const text = shareImportText.value.trim()
-  if (!text) return // 空输入直接忽略（避免重复触发时误报“无法识别”）
-  if (applyShareLink(text)) {
-    shareImportText.value = ''
-  } else {
-    showToast('无法识别的节点分享链接', 'error')
-  }
+  const text = shareImportDisplay.value.trim()
+  if (!text) return // 空输入直接忽略（避免重复触发时误报）
+  // 编辑模式下解析的若正是“当前表单的实时链接”＝自应用（幂等无意义），直接跳过不弹提示
+  if (props.isEdit && text === editShareLink.value.trim()) return
+  if (!applyShareLink(text)) showToast('无法识别的节点分享链接', 'error')
+  // 💡 解析成功也不清空原文：输入框兼作分享链接的手动复制载体（HTTP 剪贴板受限场景）
 }
 
 const handleImportPaste = (e: ClipboardEvent) => {
   const text = e.clipboardData?.getData('text') || ''
   if (!text) return
-  if (applyShareLink(text)) {
-    shareImportText.value = ''
-    e.preventDefault()
-  }
-  // 解析失败不拦截粘贴：原文留在输入框，用户可手动点「解析」或核对内容
+  importBoxTaken.value = true
+  applyShareLink(text)
+  // 💡 不 preventDefault、不清原文：粘贴后的链接文字自然留在输入框（手动复制载体），
+  //    表单已同步填充；解析失败同样保留，用户可手动点「解析」或核对内容
 }
 
-// 🔗 编辑模式：按「节点自身优先、全局兜底」的密钥优先级生成分享链接并复制
-const handleCopyShareLink = async () => {
-  const ecdsaRaw = form.value.ecdsaPrivateKey?.trim() || props.globalConfig?.ecdsaPrivateKey || ''
-  const eciesRaw = form.value.eciesPrivateKey?.trim() || props.globalConfig?.eciesPrivateKey || ''
-  const link = buildNodeShareLink({
-    name: form.value.name,
-    domain: form.value.domain,
-    ecdsaPrivateKey: ecdsaRaw ? sanitizeKeyInput(ecdsaRaw, 'ecdsa') : undefined,
-    eciesPrivateKey: eciesRaw ? sanitizeKeyInput(eciesRaw, 'ecies') : undefined,
-    forceNoiseWss: form.value.forceNoiseWss,
-    incognitoMode: form.value.incognitoMode,
-    relayMode: form.value.relayMode
+/** 🌐 HTTPS 之外兜底：聚焦并全选上方分享链接框，用户 Ctrl+C 即得（不依赖剪贴板 API）。
+ *     编辑模式未接管时框内正镜像实时链接；接管中被覆盖内容亦可接受（用户主动点了复制） */
+const focusShareImportBox = (): void => {
+  importBoxTaken.value = false
+  shareImportText.value = ''
+  nextTick(() => {
+    const el = shareImportInputRef.value
+    if (!el) return
+    el.focus()
+    el.select()
   })
+}
+
+// 🔗 编辑模式：生成分享链接并复制（剪贴板不可用→兜底全选上方输入框手工复制）
+const handleCopyShareLink = async () => {
+  const link = editShareLink.value
+  if (!link) return
+  const { ecdsaRaw, eciesRaw } = shareLinkKeyPair()
   try {
     await navigator.clipboard.writeText(link)
     showToast(
@@ -201,22 +249,29 @@ const handleCopyShareLink = async () => {
       'success'
     )
   } catch {
-    showToast('复制失败，请检查浏览器剪贴板权限', 'error')
+    focusShareImportBox()
+    const keyNote = ecdsaRaw || eciesRaw ? '（含节点私钥，请妥善保管）' : ''
+    showToast(`浏览器剪贴板不可用（HTTP 页面受限），链接已在上输入框全选——按 Ctrl+C 手动复制${keyNote}`, 'info')
   }
 }
 </script>
 
 <template>
   <form @submit.prevent="handleSubmit" class="node-form">
-    <!-- 🔗 分享链接导入（仅添加模式）：粘贴 kisama:// 链接自动填充表单 -->
-    <div v-if="!isEdit" class="share-import">
+    <!-- 🔗 分享链接输入框（双用途、长驻）：添加＝粘贴链接自动填充表单；
+         编辑＝实时镜像本节点分享链接（手动复制载体，剪贴板受限时不失效）+ 导入替换 -->
+    <div class="share-import">
       <input
-        v-model="shareImportText"
+        ref="shareImportInputRef"
+        :value="shareImportDisplay"
         type="text"
         data-ai-id="ai-nodeform-share-import"
-        placeholder="粘贴 kisama:// 节点分享链接，自动填充下方表单"
+        :placeholder="isEdit ? '实时预览本节点分享链接，可全选 Ctrl+C 手动复制；也可粘贴其他链接导入替换' : '粘贴 kisama:// 节点分享链接，自动填充下方表单'"
+        :title="isEdit ? '双用途：实时预览本节点分享链接（HTTP 页面剪贴板受限时可全选 Ctrl+C 强制复制）；也可粘贴其他 kisama:// 链接导入替换表单' : '粘贴 kisama:// 节点分享链接，自动填充下方表单'"
+        @keydown.enter.prevent
         @paste="handleImportPaste"
         @keyup.enter="handleImportInput"
+        @input="handleImportTextInput"
       />
       <button type="button" class="btn secondary" data-ai-id="ai-nodeform-share-parse" @click="handleImportInput">解析</button>
     </div>

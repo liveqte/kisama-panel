@@ -59,14 +59,28 @@ const { nodes, updateNode } = useNodes()
 const { showToast } = useToast()
 const { confirmDialog } = useConfirm()
 
-// 🎛️ 后台任务轮询开关：暂停 TaskDaemon 全部周期轮询（任务维护/节点同步/云配置同步）。
-//    状态在 task-daemon 模块内持久化（localStorage），关闭后刷新页面/重开面板也不会自动恢复轮询；
-//    手动刷新与任务操作不走守护进程，暂停期间照常可用。
+// 🎛️ 后台任务轮询开关：暂停 TaskDaemon 的任务维护循环（唯一由本开关管辖的循环，跨刷新保持）；
+//    手动刷新与任务操作不走守护进程，暂停期间照常可用。节点探测的开关与周期
+//    在「设置 → 通用设置」，云同步的开关与周期在 WebDAV 登录弹窗，
+//    任务维护周期在下方「周期」选择器（同为设备本地运行态）。
 const daemonPolling = ref(!taskDaemon.isPaused())
+// ⚙️ 任务维护周期（可调，分钟档位）：保存即应用 daemon（重排节拍，欠账时间戳保留）
+const POLL_INTERVAL_OPTIONS = [1, 2, 3, 5, 10, 15, 30, 60]
+const daemonIntervalMin = ref(taskDaemon.getPollPrefs().taskIntervalMin)
+watch(daemonIntervalMin, (min) => {
+  taskDaemon.applyPollPrefs({ taskIntervalMin: min })
+  showToast(`已应用：任务维护改为每 ${min} 分钟一轮（下一节拍起生效）`, 'success')
+})
+// 页脚开关的悬停说明改为动态（跟随当前周期，说明另一处入口）
+const daemonPollToggleTitle = computed(() =>
+  `⚡ 后台任务轮询（只管任务维护）：每 ${daemonIntervalMin.value} 分钟例行核对在线节点的启动/定时任务，` +
+  '远端丢失时自动恢复；页面切后台时自动跳过。关闭即暂停该轮询且跨刷新保持；' +
+  '节点在线探测的开关与周期在「设置 → 通用设置」，云同步的在 WebDAV 登录弹窗；手动刷新与任务操作照常'
+)
 watch(daemonPolling, (on) => {
   taskDaemon.setPaused(!on)
   showToast(
-    on ? '已恢复后台任务轮询' : '已暂停后台任务轮询（仅任务维护；在线探测与云同步不受影响）',
+    on ? '已恢复后台任务轮询' : '已暂停后台任务轮询（仅任务维护；探测在设置-通用设置、云同步在 WebDAV 登录弹窗）',
     on ? 'success' : 'info'
   )
 })
@@ -1362,7 +1376,7 @@ watch(() => props.visible, (val) => {
             <label
               class="daemon-poll-toggle"
               :class="{ paused: !daemonPolling }"
-              title="⚡ 后台任务轮询（只管任务维护）：每 5 分钟例行核对在线节点的启动/定时任务，远端丢失时自动恢复；页面切后台时自动跳过。关闭即暂停该轮询且跨刷新保持；节点在线探测（baseinfo 同步）与配置云同步不受影响，手动刷新与任务操作照常"
+              :title="daemonPollToggleTitle"
             >
               <input
                 v-model="daemonPolling"
@@ -1370,6 +1384,21 @@ watch(() => props.visible, (val) => {
                 data-ai-id="ai-gtcenter-daemon-poll"
               />
               <span>{{ daemonPolling ? '⚡ 后台轮询：进行中' : '⏸️ 后台轮询：已暂停' }}</span>
+            </label>
+            <label
+              class="daemon-poll-toggle daemon-interval-box"
+              :class="{ paused: !daemonPolling }"
+              title="⏱️ 任务维护轮询周期（可调）：保存即生效重排节拍，欠账时间戳保留；节点探测周期在「设置 → 通用设置」、云同步开关与周期在 WebDAV 登录弹窗"
+            >
+              <span>⏱️</span>
+              <select
+                v-model.number="daemonIntervalMin"
+                data-ai-id="ai-gtcenter-daemon-interval"
+                class="daemon-interval-select"
+                :disabled="!daemonPolling"
+              >
+                <option v-for="m in POLL_INTERVAL_OPTIONS" :key="m" :value="m">每 {{ m }} 分钟</option>
+              </select>
             </label>
             <span>任务配置以面板为准（打开不轮询）；🔄 手动刷新核对全部在线节点，改动后仅核对被改节点</span>
             <span>{{ nodes.length }} 个节点 · 启动任务 {{ totalOnetime }} 条 · 定时任务 {{ totalCron }} 条<template v-if="totalDisabled"> · 🚪 已停用 {{ totalDisabled }} 条</template></span>
@@ -1883,6 +1912,29 @@ watch(() => props.visible, (val) => {
   color: var(--muted);
   background: transparent;
   border-style: dashed;
+}
+/* ⚙️ 页脚「周期」选择器：与开关芯片同款胶囊外观，暂停态同步弱化禁用 */
+.daemon-interval-box {
+  gap: 4px;
+}
+.daemon-interval-select {
+  background: transparent;
+  border: none;
+  color: inherit;
+  font: inherit;
+  font-size: 0.8rem;
+  cursor: pointer;
+  padding: 0 2px;
+  outline: none;
+  max-width: 120px;
+}
+.daemon-interval-select:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+.daemon-interval-select option {
+  color: var(--text);
+  background: var(--surface-2);
 }
 /* 🚪 停用任务仓库：虚框折叠区 + 弱化行 —— 内容只在面板镜像里，不下发/不上云之外的任何通道 */
 .gtc-disabled-zone {
