@@ -6,6 +6,7 @@
 <script setup lang="ts">
 import { ref, watch, computed } from 'vue';
 import { AgentClient, createClientForNode, type ArgoTunnel } from '../lib/agent-client';
+import { supportsArgoQuic } from '../lib/node-meta';
 import { useConfirm } from '../composables/useConfirm';
 
 const { confirmDialog } = useConfirm();
@@ -26,11 +27,14 @@ const creating = ref(false);
 const error = ref<string | null>(null);
 const tunnels = ref<ArgoTunnel[]>([]);
 const createError = ref<string | null>(null);
-const createSuccess = ref<{ tunnel_domain: string; port: number } | null>(null);
+const createSuccess = ref<{ tunnel_domain: string; port: number; transport?: 'quic' | 'h2' } | null>(null);
 
 // ⚠️ type="number" 输入框的 v-model 会自动将值转成 number，因此用 string | number 并统一 String() 归一化
 const portInput = ref<string | number>('');
 const duplicate = ref(false);
+// ⚡ agent 0.6.2 起 /api/argo 支持按隧道选择 QUIC 边缘传输（缺省 h2）；旧版节点不渲染该选项
+const quic = ref(false);
+const canQuic = computed(() => supportsArgoQuic(props.node));
 const copiedDomain = ref('');
 const deletingDomains = ref<Set<string>>(new Set());
 
@@ -90,16 +94,19 @@ const handleCreate = async () => {
   try {
     const client = buildClient();
     // 🔀 零预备请求策略：直接创建隧道，会话由 AgentClient 内部按需补握手（见 loadTunnels）
-    const req: { port?: number; duplicate: boolean } = { duplicate: duplicate.value };
+    const req: { port?: number; duplicate: boolean; quic?: boolean } = { duplicate: duplicate.value };
     const trimmed = String(portInput.value).trim();
     if (trimmed) req.port = Number(trimmed);
+    // ⚡ 仅在节点支持且用户勾选时附加 quic 字段（旧 agent 会忽略未知字段，但保持旧载荷原样更稳）
+    if (canQuic.value && quic.value) req.quic = true;
     const res = await client.createArgoTunnel(req);
     if (res.status !== 'ok' || !res.created) {
       throw new Error(res.message || `创建失败（HTTP 冲突或内部错误）`);
     }
-    createSuccess.value = { tunnel_domain: res.tunnel_domain || '', port: res.port };
+    createSuccess.value = { tunnel_domain: res.tunnel_domain || '', port: res.port, transport: res.transport };
     portInput.value = '';
     duplicate.value = false;
+    quic.value = false;
     await loadTunnels(true);
   } catch (err: any) {
     createError.value = err.message || '创建隧道失败';
@@ -207,6 +214,13 @@ watch(() => props.visible, (v) => {
                 </label>
                 <p class="field-hint">关闭时若端口已有隧道，创建会被拒绝 (409)</p>
               </div>
+              <div v-if="canQuic" class="form-field">
+                <label class="checkbox-label">
+                  <input v-model="quic" type="checkbox" data-ai-id="ai-argo-quic" />
+                  ⚡ 边缘传输走 QUIC（UDP/7844）
+                </label>
+                <p class="field-hint">0.6.2+：QUIC 连续建连失败时 Agent 自动回退 h2；目标机 UDP 出方向被拦截时不建议开启</p>
+              </div>
               <button class="btn primary btn-sm create-btn" @click="handleCreate" :disabled="creating || loading">
                 {{ creating ? '⏳ 正在创建...' : '🚀 创建隧道' }}
               </button>
@@ -215,6 +229,9 @@ watch(() => props.visible, (v) => {
             <div v-if="createSuccess" class="create-success">
               ✅ 隧道创建成功：<a :href="createSuccess.tunnel_domain" target="_blank" rel="noopener">{{ createSuccess.tunnel_domain }}</a>
               <span class="port-chip">端口 {{ createSuccess.port }}</span>
+              <span v-if="createSuccess.transport" class="port-chip transport-chip" :class="createSuccess.transport">
+                {{ createSuccess.transport === 'quic' ? '⚡ QUIC' : 'H2' }}
+              </span>
               <button class="btn secondary btn-sm" @click="copyDomain(createSuccess.tunnel_domain)">
                 {{ copiedDomain === createSuccess.tunnel_domain ? '✅ 已复制' : '📋 复制' }}
               </button>
@@ -248,6 +265,9 @@ watch(() => props.visible, (v) => {
                   </a>
                   <div class="tunnel-meta">
                     <span class="port-chip">端口 {{ t.port }}</span>
+                    <span v-if="t.transport" class="port-chip transport-chip" :class="t.transport">
+                      {{ t.transport === 'quic' ? '⚡ QUIC' : 'H2' }}
+                    </span>
                     <span class="time-chip">🕒 {{ formatTime(t.created_at) }}</span>
                   </div>
                 </div>
@@ -520,5 +540,10 @@ watch(() => props.visible, (v) => {
 .time-chip {
   font-size: 0.75rem;
   color: var(--muted, #64748b);
+}
+/* 传输徽章修饰：QUIC 用主题色高亮；h2 保持 port-chip 默认中性配色 */
+.transport-chip.quic {
+  color: var(--primary, #2563eb);
+  border-color: var(--primary, #2563eb);
 }
 </style>

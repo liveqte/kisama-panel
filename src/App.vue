@@ -572,6 +572,7 @@ const getTerminalWsUrl = (node: AgentNode) => {
     v-model:visible="panels.terminal.visible"
     :node="panels.terminal.node"
     :global-config="globalConfig"
+    :all-nodes="nodes"
     @close="closePanel('terminal')"
   />
   <FileManager
@@ -709,6 +710,16 @@ const getTerminalWsUrl = (node: AgentNode) => {
   --chip-mark-fuse-bg: #fdf2f8;
   --chip-mark-fuse-border: #fbcfe8;
   --chip-mark-fuse-text: #be185d;
+  /* 配置类标记（agent 0.6.4 起 kstore/kmode1/kmode2）：持久化=翠绿、KMODE·1=青、KMODE·2=靛蓝 */
+  --chip-mark-kstore-bg: #ecfdf5;
+  --chip-mark-kstore-border: #6ee7b7;
+  --chip-mark-kstore-text: #047857;
+  --chip-mark-kmode1-bg: #ecfeff;
+  --chip-mark-kmode1-border: #67e8f9;
+  --chip-mark-kmode1-text: #0e7490;
+  --chip-mark-kmode2-bg: #eef2ff;
+  --chip-mark-kmode2-border: #a5b4fc;
+  --chip-mark-kmode2-text: #4338ca;
 
   --hover-tint-green: #f0fdf4;
   --hover-tint-purple: #f5f3ff;
@@ -770,6 +781,15 @@ const getTerminalWsUrl = (node: AgentNode) => {
   --chip-mark-fuse-bg: rgba(236, 72, 153, 0.14);
   --chip-mark-fuse-border: rgba(236, 72, 153, 0.4);
   --chip-mark-fuse-text: #f9a8d4;
+  --chip-mark-kstore-bg: rgba(16, 185, 129, 0.15);
+  --chip-mark-kstore-border: rgba(16, 185, 129, 0.4);
+  --chip-mark-kstore-text: #34d399;
+  --chip-mark-kmode1-bg: rgba(6, 182, 212, 0.15);
+  --chip-mark-kmode1-border: rgba(6, 182, 212, 0.4);
+  --chip-mark-kmode1-text: #22d3ee;
+  --chip-mark-kmode2-bg: rgba(99, 102, 241, 0.16);
+  --chip-mark-kmode2-border: rgba(99, 102, 241, 0.45);
+  --chip-mark-kmode2-text: #a5b4fc;
 
   --hover-tint-green: rgba(16, 185, 129, 0.12);
   --hover-tint-purple: rgba(124, 58, 237, 0.18);
@@ -1236,6 +1256,9 @@ body {
 .mark-chip.mark-pterodactyl { background: var(--chip-mark-ptero-bg); border-color: var(--chip-mark-ptero-border); color: var(--chip-mark-ptero-text); }
 .mark-chip.mark-systemd     { background: var(--chip-mark-systemd-bg); border-color: var(--chip-mark-systemd-border); color: var(--chip-mark-systemd-text); }
 .mark-chip.mark-fuse        { background: var(--chip-mark-fuse-bg); border-color: var(--chip-mark-fuse-border); color: var(--chip-mark-fuse-text); }
+.mark-chip.mark-kstore      { background: var(--chip-mark-kstore-bg); border-color: var(--chip-mark-kstore-border); color: var(--chip-mark-kstore-text); }
+.mark-chip.mark-kmode1      { background: var(--chip-mark-kmode1-bg); border-color: var(--chip-mark-kmode1-border); color: var(--chip-mark-kmode1-text); }
+.mark-chip.mark-kmode2      { background: var(--chip-mark-kmode2-bg); border-color: var(--chip-mark-kmode2-border); color: var(--chip-mark-kmode2-text); }
 
 
 /* ========================================================

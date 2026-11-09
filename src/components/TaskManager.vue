@@ -11,9 +11,14 @@ import {
   addOnetimeTask,
   removeCronTask as removeCronEntry,
   removeOnetimeTask,
+  restampEditedTask,
+  mergeNodeTasks,
+  stripTaskMetaLine,
+  TASK_MERGE_AGENT_VERSION,
   updateOnetimeTask,
   upsertCronTask
 } from '../lib/task-tasks'
+import { isVersionAtLeast } from '../lib/version'
 
 const { showToast } = useToast()
 const { confirmDialog } = useConfirm()
@@ -255,6 +260,50 @@ async function loadAllData() {
         console.error('待同步任务推送失败:', pushErr)
         showToast(`离线期间的任务修改推送失败，已保留待同步标记: ${pushErr?.message || pushErr}`, 'error')
       }
+    } else if (isVersionAtLeast(props.node.baseinfo?.version, TASK_MERGE_AGENT_VERSION)) {
+      // 🔀 agent 0.6.2 任务元数据行契约：ID 感知双向合并（远端独有条目采纳回镜像、本地独有下发、
+      //    同任务按修改时间戳裁决、停用仓库拦截并从节点剔除；远端为空+本地非空自然并入=回灌）。
+      //    推送失败的表不回写镜像，留下轮重试。
+      const m = mergeNodeTasks({
+        localOnetime: onetimeTasks.value,
+        localCron: cronTasks.value,
+        remoteOnetime: remoteOnetime,
+        remoteCron: remoteCron,
+        vaultOnetime: props.node.disabledOnetimeTasks,
+        vaultCron: props.node.disabledCronTasks
+      })
+      let otPushOk = true
+      let ctPushOk = true
+      if (m.nodeOnetimeChanged) {
+        try {
+          await client.value.setOneTimeTasks(m.onetime)
+        } catch (pushErr: any) {
+          otPushOk = false
+          console.warn('启动任务合并结果推送失败:', pushErr)
+        }
+      }
+      if (m.nodeCronChanged) {
+        try {
+          await client.value.setCronTasks(m.cron)
+        } catch (pushErr: any) {
+          ctPushOk = false
+          console.warn('定时任务合并结果推送失败:', pushErr)
+        }
+      }
+      const patch: Partial<AgentNode> = {}
+      if (m.mirrorOnetimeChanged && (!m.nodeOnetimeChanged || otPushOk)) patch.onetimeTasks = m.onetime
+      if (m.mirrorCronChanged && (!m.nodeCronChanged || ctPushOk)) patch.cronTasks = m.cron
+      if (Object.keys(patch).length > 0) updateNode(props.node.id, patch)
+      onetimeTasks.value = m.onetime
+      cronTasks.value = m.cron
+      if (m.nodeOnetimeChanged || m.nodeCronChanged || m.mirrorOnetimeChanged || m.mirrorCronChanged) {
+        const parts: string[] = []
+        if (m.stats.adopted) parts.push(`采纳远端 ${m.stats.adopted} 条`)
+        if (m.stats.pushed) parts.push(`下发本地 ${m.stats.pushed} 条`)
+        if (m.stats.suppressed) parts.push(`拦停用重现 ${m.stats.suppressed} 条`)
+        if (m.stats.conflicts) parts.push(`冲突按修改时间裁决 ${m.stats.conflicts} 条`)
+        showToast(`任务对账：${parts.join('，')}`, 'info')
+      }
     } else if (!isRemoteEmpty) {
       // 🚪 防复活：与停用仓库命中（启动=脚本原文全等；定时=expr+脚本全等）的远端条目
       //    不写回启用表，并把剔除后的启用清单整表推回节点（本页刷新 = 面板为准对账），
@@ -367,7 +416,8 @@ async function saveAddOnetime() {
 function startEditOnetime(idx: number) {
   addingOnetime.value = false
   editingOnetime.value = idx
-  onetimeDraft.value = onetimeTasks.value[idx] ?? ''
+  // 🪪 编辑框不展示任务元数据行（内部身份约定），保存时从原条目接回
+  onetimeDraft.value = stripTaskMetaLine(onetimeTasks.value[idx] ?? '')
 }
 
 function cancelEditOnetime() {
@@ -383,7 +433,11 @@ async function saveEditOnetime(idx: number) {
   }
   editingOnetime.value = null
   onetimeDraft.value = ''
-  await applyOnetimeTasks(updateOnetimeTask(onetimeTasks.value, idx, cmd), '启动任务已保存')
+  // 🪪 保留原条目元数据行（id 不变、updated 刷为编辑时刻），防止合并把编辑前后当成两条任务
+  await applyOnetimeTasks(
+    updateOnetimeTask(onetimeTasks.value, idx, restampEditedTask(onetimeTasks.value[idx] || '', cmd)),
+    '启动任务已保存'
+  )
 }
 
 async function removeOnetime(idx: number) {
@@ -463,7 +517,7 @@ async function addCronTask() {
 function startEditCronTask(expr: string) {
   editingCronExpr.value = expr
   cronDraftExpr.value = expr
-  cronDraftCmd.value = cronTasks.value[expr] ?? ''
+  cronDraftCmd.value = stripTaskMetaLine(cronTasks.value[expr] ?? '')
 }
 
 function cancelEditCronTask() {
@@ -491,7 +545,11 @@ async function saveEditCronTask() {
   }
   const cleaned = removeCronEntry(cronTasks.value, original)
   cancelEditCronTask()
-  await applyCronTasks(upsertCronTask(cleaned, expr, cmd, props.node.disabledCronTasks), '定时任务已保存')
+  // 🪪 保留原条目元数据行（id 不变、updated 刷为编辑时刻）——同 id 跨表达式在合并时仍是同一条任务
+  await applyCronTasks(
+    upsertCronTask(cleaned, expr, restampEditedTask(cronTasks.value[original] ?? '', cmd), props.node.disabledCronTasks),
+    '定时任务已保存'
+  )
 }
 
 async function removeCronTask(expr: string) {

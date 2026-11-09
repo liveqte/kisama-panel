@@ -20,8 +20,13 @@ import {
   disableCronTask,
   disableOnetimeTask,
   enableCronTask,
-  enableOnetimeTask
+  enableOnetimeTask,
+  mergeNodeTasks,
+  restampEditedTask,
+  stripTaskMetaLine,
+  TASK_MERGE_AGENT_VERSION
 } from '../lib/task-tasks'
+import { isVersionAtLeast } from '../lib/version'
 import {
   TEMPLATES,
   addBlock,
@@ -227,8 +232,10 @@ async function runPool(items: string[], limit: number, worker: (nodeId: string) 
 }
 
 // -------------------- 加载策略（零轮询优先） --------------------
-// 任务配置以面板为准、单向下发至节点：打开弹窗只读 localStorage 镜像（零网络请求）。
-// 全量轮询仅在手动刷新时发生（核对节点实际配置与面板是否一致，远端非空有差异时采纳回镜像）；
+// 任务配置以面板为基准、打开只读 localStorage 镜像（零网络请求）。
+// 全量轮询仅在手动刷新时发生：agent ≥0.6.2 的节点做任务 ID 感知双向合并
+// （远端独有条目采纳、本地独有条目下发、同任务按修改时间戳裁决、停用仓库拦截），
+// 更老的节点维持「远端非空有差异时采纳回镜像」旧语义；
 // 本应用的任务增删改/转移后，只对被改动的节点做一次确认性重拉。
 const hasFetched = ref(false)
 
@@ -247,7 +254,10 @@ async function loadAll() {
 /**
  * 拉取单个节点的远端任务数据（含待同步回灌，语义与单节点 TaskManager.loadAllData 对齐）：
  *  - 有待同步标记 → 本地任务清单优先推送主机，成功后消除标记（本地未上送的增删改不被远端冲掉）
- *  - 正常拉取 → 远端任务清单非空时回写本地镜像；远端为空保留本地记录
+ *  - agent ≥0.6.2（任务元数据行契约）→ 任务 ID 感知双向合并：远端独有条目采纳回镜像、
+ *    本地独有条目下发节点、同任务按修改时间戳裁决、停用仓库条目拦截并从节点剔除；
+ *    远端为空 + 本地非空也自然并入合并（= 手动触发的丢失回灌）
+ *  - 旧版 agent → 维持既有语义：远端非空有差异时采纳回镜像（含防复活剔除）；远端为空保留本地记录
  *  - 握手/拉取失败 → offline 态，本地镜像渲染，可手动重试连接
  */
 async function loadNode(nodeId: string) {
@@ -293,35 +303,80 @@ async function loadNode(nodeId: string) {
       const remoteOt = ot.tasks || []
       const remoteCt = ct.tasks || {}
 
-      // 🚪 防复活：与停用仓库命中的远端条目（启动任务=脚本原文全等；定时=expr+脚本全等）
-      //    不回启用区——停用是面板本地语义，节点侧手工贴回、旧版本面板整表写回都不该使其复活。
-      //    命中时把剔除后的启用清单立即整表推送回节点（手动刷新 = 面板为准对账），
-      //    否则节点会一直执行一个面板已标停用的任务，镜像与节点同步收敛。
-      const vaultOtSet = new Set(node.disabledOnetimeTasks || [])
-      const vaultCt = node.disabledCronTasks || {}
-      const suppressedOt = remoteOt.filter(cmd => vaultOtSet.has(cmd))
-      const suppressedCtKeys = Object.keys(remoteCt).filter(e => vaultCt[e] !== undefined && vaultCt[e] === remoteCt[e])
-      if (suppressedOt.length > 0 || suppressedCtKeys.length > 0) {
-        const cleanOt = remoteOt.filter(cmd => !vaultOtSet.has(cmd))
-        const cleanCt: Record<string, string> = {}
-        for (const [e, script] of Object.entries(remoteCt)) {
-          if (!suppressedCtKeys.includes(e)) cleanCt[e] = script
+      if (isVersionAtLeast(node.baseinfo?.version, TASK_MERGE_AGENT_VERSION)) {
+        // 🔀 ID 感知双向合并：合并结果两端对齐，推送失败的表不回写镜像（留下轮重试）
+        const m = mergeNodeTasks({
+          localOnetime,
+          localCron,
+          remoteOnetime: remoteOt,
+          remoteCron: remoteCt,
+          vaultOnetime: node.disabledOnetimeTasks,
+          vaultCron: node.disabledCronTasks
+        })
+        let otPushOk = true
+        let ctPushOk = true
+        if (m.nodeOnetimeChanged) {
+          try {
+            await client.setOneTimeTasks(m.onetime)
+          } catch (err: any) {
+            otPushOk = false
+            console.warn(`[${node.name}] 启动任务合并结果推送失败:`, err)
+          }
         }
-        await Promise.all([client.setOneTimeTasks(cleanOt), client.setCronTasks(cleanCt)])
-        state.onetimeTasks = cleanOt
-        state.cronTasks = cleanCt
-        updateNode(nodeId, { onetimeTasks: cleanOt, cronTasks: cleanCt })
-        showToast(`[${node.name}] 剔除 ${suppressedOt.length + suppressedCtKeys.length} 个「已停用任务」在节点上的重现（保持停用）`, 'info')
-      } else if (remoteOt.length > 0 || Object.keys(remoteCt).length > 0) {
-        const remoteChanged =
-          JSON.stringify(remoteOt) !== JSON.stringify(localOnetime) ||
-          JSON.stringify(remoteCt) !== JSON.stringify(localCron)
-        // 仅在远端非空且回写有差异时才镜像，避免每次打开都无谓刷新 updatedAt / 触发云同步
-        if (remoteChanged) {
-          updateNode(nodeId, { onetimeTasks: remoteOt, cronTasks: remoteCt })
+        if (m.nodeCronChanged) {
+          try {
+            await client.setCronTasks(m.cron)
+          } catch (err: any) {
+            ctPushOk = false
+            console.warn(`[${node.name}] 定时任务合并结果推送失败:`, err)
+          }
         }
-        state.onetimeTasks = remoteOt
-        state.cronTasks = remoteCt
+        const patch: Partial<AgentNode> = {}
+        if (m.mirrorOnetimeChanged && (!m.nodeOnetimeChanged || otPushOk)) patch.onetimeTasks = m.onetime
+        if (m.mirrorCronChanged && (!m.nodeCronChanged || ctPushOk)) patch.cronTasks = m.cron
+        if (Object.keys(patch).length > 0) updateNode(nodeId, patch)
+        state.onetimeTasks = m.onetime
+        state.cronTasks = m.cron
+        if (m.nodeOnetimeChanged || m.nodeCronChanged || m.mirrorOnetimeChanged || m.mirrorCronChanged) {
+          const parts: string[] = []
+          if (m.stats.adopted) parts.push(`采纳远端 ${m.stats.adopted} 条`)
+          if (m.stats.pushed) parts.push(`下发本地 ${m.stats.pushed} 条`)
+          if (m.stats.suppressed) parts.push(`拦停用重现 ${m.stats.suppressed} 条`)
+          if (m.stats.conflicts) parts.push(`冲突按修改时间裁决 ${m.stats.conflicts} 条`)
+          showToast(`[${node.name}] 任务对账：${parts.join('，')}`, 'info')
+        }
+      } else {
+        // 🚪 旧版 agent（<0.6.2）：维持既有「防复活 + 远端非空整表采纳」语义。
+        //    与停用仓库命中的远端条目（启动任务=脚本原文全等；定时=expr+脚本全等）
+        //    不回启用区——停用是面板本地语义，节点侧手工贴回、旧版本面板整表写回都不该使其复活。
+        //    命中时把剔除后的启用清单立即整表推送回节点（手动刷新 = 面板为准对账），
+        //    否则节点会一直执行一个面板已标停用的任务，镜像与节点同步收敛。
+        const vaultOtSet = new Set(node.disabledOnetimeTasks || [])
+        const vaultCt = node.disabledCronTasks || {}
+        const suppressedOt = remoteOt.filter(cmd => vaultOtSet.has(cmd))
+        const suppressedCtKeys = Object.keys(remoteCt).filter(e => vaultCt[e] !== undefined && vaultCt[e] === remoteCt[e])
+        if (suppressedOt.length > 0 || suppressedCtKeys.length > 0) {
+          const cleanOt = remoteOt.filter(cmd => !vaultOtSet.has(cmd))
+          const cleanCt: Record<string, string> = {}
+          for (const [e, script] of Object.entries(remoteCt)) {
+            if (!suppressedCtKeys.includes(e)) cleanCt[e] = script
+          }
+          await Promise.all([client.setOneTimeTasks(cleanOt), client.setCronTasks(cleanCt)])
+          state.onetimeTasks = cleanOt
+          state.cronTasks = cleanCt
+          updateNode(nodeId, { onetimeTasks: cleanOt, cronTasks: cleanCt })
+          showToast(`[${node.name}] 剔除 ${suppressedOt.length + suppressedCtKeys.length} 个「已停用任务」在节点上的重现（保持停用）`, 'info')
+        } else if (remoteOt.length > 0 || Object.keys(remoteCt).length > 0) {
+          const remoteChanged =
+            JSON.stringify(remoteOt) !== JSON.stringify(localOnetime) ||
+            JSON.stringify(remoteCt) !== JSON.stringify(localCron)
+          // 仅在远端非空且回写有差异时才镜像，避免每次打开都无谓刷新 updatedAt / 触发云同步
+          if (remoteChanged) {
+            updateNode(nodeId, { onetimeTasks: remoteOt, cronTasks: remoteCt })
+          }
+          state.onetimeTasks = remoteOt
+          state.cronTasks = remoteCt
+        }
       }
       state.cronActive = !!status?.cron?.active
     }
@@ -489,7 +544,8 @@ function startEditOnetime(row: OnetimeRow) {
   adding.value = null
   editingCron.value = null
   editingOnetime.value = { nodeId: row.nodeId, idx: row.idx }
-  onetimeDraft.value = row.cmd
+  // 🪪 编辑框不展示任务元数据行（内部身份约定），保存时从原条目接回
+  onetimeDraft.value = stripTaskMetaLine(row.cmd)
 }
 
 async function saveEditOnetime() {
@@ -503,7 +559,8 @@ async function saveEditOnetime() {
     return
   }
   const tasks = [...state.onetimeTasks]
-  tasks[edit.idx] = cmd
+  // 🪪 保留原条目元数据行（id 不变、updated 刷为编辑时刻），防止合并把编辑前后当成两条任务
+  tasks[edit.idx] = restampEditedTask(state.onetimeTasks[edit.idx] || '', cmd)
   editingOnetime.value = null
   await writeOnetime(state, tasks)
 }
@@ -513,7 +570,7 @@ function startEditCron(row: CronRow) {
   editingOnetime.value = null
   editingCron.value = { nodeId: row.nodeId, expr: row.expr }
   cronDraftExpr.value = row.expr
-  cronDraftCmd.value = row.cmd
+  cronDraftCmd.value = stripTaskMetaLine(row.cmd)
 }
 
 // 新增/编辑两处的预设列表框：选中预设即写入表达式；改动手输框后自动回落「自定义」
@@ -712,7 +769,8 @@ async function saveEditCron() {
   for (const [k, v] of Object.entries(state.cronTasks)) {
     if (k !== edit.expr) record[k] = v
   }
-  record[expr] = cmd
+  // 🪪 保留原条目元数据行（id 不变、updated 刷为编辑时刻）——同 id 跨表达式在合并时仍是同一条任务
+  record[expr] = restampEditedTask(state.cronTasks[edit.expr] || '', cmd)
   editingCron.value = null
   await writeCron(state, record)
 }
@@ -1400,7 +1458,7 @@ watch(() => props.visible, (val) => {
                 <option v-for="m in POLL_INTERVAL_OPTIONS" :key="m" :value="m">每 {{ m }} 分钟</option>
               </select>
             </label>
-            <span>任务配置以面板为准（打开不轮询）；🔄 手动刷新核对全部在线节点，改动后仅核对被改节点</span>
+            <span>任务配置以面板为基准（打开不轮询）；🔄 手动刷新与后台轮询对在线节点做双向合并对账（agent 0.6.2+）</span>
             <span>{{ nodes.length }} 个节点 · 启动任务 {{ totalOnetime }} 条 · 定时任务 {{ totalCron }} 条<template v-if="totalDisabled"> · 🚪 已停用 {{ totalDisabled }} 条</template></span>
           </div>
         </div>
@@ -1420,7 +1478,7 @@ watch(() => props.visible, (val) => {
           将这条{{ transfer.type === 'onetime' ? '启动任务' : '定时任务' }}从
           <strong>[{{ transfer.nodeName }}]</strong> 转移到其他节点：
         </p>
-        <pre class="task-cmd transfer-cmd">{{ transfer.cmd }}</pre>
+        <pre class="task-cmd transfer-cmd">{{ stripTaskMetaLine(transfer.cmd) }}</pre>
         <select v-model="transfer.target" class="node-filter" style="width: 100%;">
           <option value="" disabled>选择目标节点</option>
           <option v-for="s in transferTargets" :key="s.nodeId" :value="s.nodeId">

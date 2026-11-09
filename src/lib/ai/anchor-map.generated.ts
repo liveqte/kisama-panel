@@ -38,9 +38,15 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-download-kmode-0",
     "ai-download-kmode-1",
     "ai-download-kmode-2",
+    "ai-download-kmode-quic",
     "ai-download-kname",
     "ai-download-kname-key",
     "ai-download-kpath",
+    "ai-download-kstore-gen",
+    "ai-download-kstore-key",
+    "ai-download-kstore-off",
+    "ai-download-kstore-on",
+    "ai-download-kstore-path",
     "ai-download-reload-releases",
     "ai-download-subtab-go-linux",
     "ai-download-subtab-go-win64",
@@ -58,8 +64,18 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-cfg-key",
     "ai-session-delete"
   ],
+  "components/AiPrompt.vue": [
+    "aiprompt-back-setup",
+    "aiprompt-generate",
+    "aiprompt-regen",
+    "aiprompt-ttl-1d",
+    "aiprompt-ttl-3d",
+    "aiprompt-ttl-7d",
+    "aiprompt-ttl-input"
+  ],
   "components/ArgoTunnel.vue": [
     "ai-argo-close",
+    "ai-argo-quic",
     "ai-argo-title"
   ],
   "components/DialogModal.vue": [
@@ -252,9 +268,18 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-tplf-textarea"
   ],
   "components/Terminal.vue": [
+    "ai-terminal-batch-toggle",
     "ai-terminal-close",
     "ai-terminal-cmdlib-toggle",
+    "ai-terminal-node-picker",
+    "ai-terminal-node-picker-item",
+    "ai-terminal-node-picker-search",
     "ai-terminal-output",
+    "ai-terminal-tab",
+    "ai-terminal-tab-add",
+    "ai-terminal-tab-close",
+    "ai-terminal-tab-summary",
+    "ai-terminal-tabs",
     "ai-terminal-title"
   ],
   "components/Terminal2.vue": [
@@ -295,7 +320,7 @@ export const ANCHOR_MAP: Record<string, string[]> = {
   ]
 };
 
-export const ANCHOR_COUNT = 246;
+export const ANCHOR_COUNT = 269;
 
 /** 全部锚点平铺列表（提示词注入用） */
 export const ALL_ANCHORS: string[] = Object.values(ANCHOR_MAP).flat();

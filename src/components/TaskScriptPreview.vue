@@ -9,6 +9,7 @@
 //  - 展开后限高 + 内部滚动，长脚本不会把整页顶走。
 import { computed, ref } from 'vue'
 import { countScriptLines, hiddenScriptLines, needsExpand, splitScriptLines } from '../lib/task-script'
+import { stripTaskMetaLine } from '../lib/task-tasks'
 
 const props = withDefaults(defineProps<{
   text: string
@@ -20,14 +21,18 @@ const props = withDefaults(defineProps<{
 
 const expanded = ref(false)
 
-const totalLines = computed(() => countScriptLines(props.text))
-const canExpand = computed(() => needsExpand(props.text, props.lines))
-const hiddenCount = computed(() => hiddenScriptLines(props.text, props.lines))
+// 🪪 agent 0.6.2 任务元数据行（kisama-task: id=... updated=...）是面板↔agent 的内部身份约定，
+//    不属于用户可读脚本——所有预览路径在此统一剥掉（编辑框的剥行在各组件的编辑入口单独处理）
+const display = computed(() => stripTaskMetaLine(props.text))
+
+const totalLines = computed(() => countScriptLines(display.value))
+const canExpand = computed(() => needsExpand(display.value, props.lines))
+const hiddenCount = computed(() => hiddenScriptLines(display.value, props.lines))
 
 const visibleLines = computed(() =>
   expanded.value
-    ? splitScriptLines(props.text).slice(0, totalLines.value)
-    : splitScriptLines(props.text).slice(0, props.lines))
+    ? splitScriptLines(display.value).slice(0, totalLines.value)
+    : splitScriptLines(display.value).slice(0, props.lines))
 
 function toggle() {
   expanded.value = !expanded.value

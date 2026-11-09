@@ -31,6 +31,14 @@ export const hasArgoTunnel = (node: AgentNode): boolean => {
   return isVersionAtLeast(node.baseinfo?.version, '0.4.5');
 };
 
+/** agent 0.6.2 起 /api/argo 支持 quic 字段按隧道选择边缘传输（js/py/java 三端，QUIC 建连失败自动回退 h2） */
+export const ARGO_QUIC_AGENT_VERSION = '0.6.2';
+
+/** ⚡ 内网映射创建隧道时的 QUIC 传输选项 —— 在内网映射可用基础上要求 agent >= 0.6.2 */
+export const supportsArgoQuic = (node: AgentNode): boolean => {
+  return hasArgoTunnel(node) && isVersionAtLeast(node.baseinfo?.version, ARGO_QUIC_AGENT_VERSION);
+};
+
 /** 最后连接时间的相对展示 */
 export const formatRelativeTime = (ts?: number): string => {
   if (!ts) return '从未连接';
@@ -81,13 +89,14 @@ export const formatArch = (archText?: string): string => {
 };
 
 // ========== 🏷 主机能力标记（baseinfo.marks，agent 0.6.0 additive，NodeCard / NodeTable / NodePreview 共用） ==========
-// 契约（Kisama_agent API.MD 第十五节）：marks 为 string[]，值域当前五枚、顺序固定；
-// 字段缺失 = 未探测或不适用（旧版代理 / 非 Linux / 低权限副本）→ 按"未知"处理，不得猜测；
-// [] = 已探测且无命中；null 非法按缺失处理；未知取值必须忽略。
-// 面板只直读该字段，不做 virtualization 字符串反推。
+// 契约（Kisama_agent API.MD 第十五节）：marks 为 string[]，值域当前八枚两类、顺序固定：
+// 主机探测标记五枚（Linux 语义）在前，配置类标记三枚（agent 部署配置事实，全平台输出，agent 0.6.4 起）追加在末尾；
+// 字段缺失 = 未探测或不适用（旧版代理 / 未实现探测的低权限副本）→ 按"未知"处理，不得猜测；
+// [] = 已探测且无命中（配置类标记参与后，非 Linux 平台的 marks 不再必然为空数组）；
+// null 非法按缺失处理；未知取值必须忽略。面板只直读该字段，不做 virtualization 字符串反推。
 
 export interface MarkMeta {
-  key: 'root' | 'kvm' | 'pterodactyl' | 'systemd' | 'fuse';
+  key: 'root' | 'kvm' | 'pterodactyl' | 'systemd' | 'fuse' | 'kstore' | 'kmode1' | 'kmode2';
   /** 胶囊展示文案 */
   label: string;
   /** 胶囊前置 emoji（允许为空：空时仅渲染 label，渲染端须跳过图标与前导空格） */
@@ -96,13 +105,17 @@ export interface MarkMeta {
   title: string;
 }
 
-/** 已知能力标记的展示元信息（含提示文案），顺序与 API 固定顺序一致 */
+/** 已知能力标记的展示元信息（含提示文案），顺序与 API 固定顺序一致（主机探测在前、配置类追加末尾） */
 export const MARK_META: MarkMeta[] = [
   { key: 'root', icon: '🔑', label: 'root', title: 'root 权限：进程有效 uid/gid = 0，可提权管理' },
   { key: 'kvm', icon: '⚡', label: 'KVM', title: 'KVM 虚拟化：/dev/kvm 存在且本进程可读写，可运行 qemu-kvm' },
   { key: 'pterodactyl', icon: '', label: '翼龙', title: '翼龙容器：运行在翼龙面板（wings）托管的容器里' },
   { key: 'systemd', icon: '⚙️', label: 'systemd', title: 'systemd：环境可驱动 systemctl 管理系统服务' },
   { key: 'fuse', icon: '💽', label: 'FUSE', title: 'FUSE：可把网络存储挂载为本地磁盘（rclone mount / sshfs 等）' },
+  // ── 配置类标记（agent 0.6.4 起，全平台输出）：agent 自身部署配置的布尔事实，非主机探测 ──
+  { key: 'kstore', icon: '💾', label: '持久化', title: '任务持久化：KSTORE 已启用且密钥有效，任务数据加密落盘，重启后自动恢复' },
+  { key: 'kmode1', icon: '🌀', label: 'KMODE·1', title: 'KMODE=1 启动：自动创建临时隧道，域名写入文件并监听 stdin 指令' },
+  { key: 'kmode2', icon: '📡', label: 'KMODE·2', title: 'KMODE=2 启动（含 2q/2quic）：自动创建临时隧道并静默上报 shz.al；按配置值判定，不代表隧道域名已就绪' },
 ];
 
 /** 规范化读取节点能力标记：非数组（缺失 / null / 非法）→ []，未知值剔除，按固有顺序输出。
@@ -120,7 +133,8 @@ export const formatMarkText = (m: MarkMeta): string => (m.icon ? `${m.icon} ${m.
  * 🎯 节点身份标签（host-kind）：紧凑场景（表格单枚胶囊）用。
  * 优先级 翼龙容器 > KVM 主机 > root 主机 —— 三者作为"这台机器是什么"的收敛身份，
  * 翼龙容器即使带 root 也以容器身份为先；KVM 主机通常以 root 运行不重复提示 root。
- * 全量能力明细由卡片 marks 行 / tooltip / 悬浮预览承担。
+ * 配置类标记（kstore/kmode1/kmode2）是部署配置事实而非机器身份，不参与身份胶囊；
+ * 全量能力明细由悬浮预览能力行 / 胶囊 tooltip 承担。
  */
 export const getNodeTypeTag = (node: AgentNode): MarkMeta | null => {
   const marks = getNodeMarks(node);
@@ -134,7 +148,7 @@ export const getNodeTypeTag = (node: AgentNode): MarkMeta | null => {
 /** 全量能力标记的 hover 汇总文案：缺失（未探测）与 []（已探测无命中）语义区分明示 */
 export const formatMarksTooltip = (node: AgentNode): string => {
   const raw = node.baseinfo?.marks;
-  if (!Array.isArray(raw)) return '主机能力标记未探测（旧版 Agent 或非 Linux 环境不提供该字段）';
+  if (!Array.isArray(raw)) return '主机能力标记未探测（旧版 Agent 或未实现探测的副本不提供该字段）';
   const titles = getNodeMarks(node).map(m => m.title);
-  return titles.length ? titles.join('；') : '主机能力已探测：未命中任何已知标记';
+  return titles.length ? titles.join('；') : '主机能力与部署配置已探测：未命中任何已知标记';
 };

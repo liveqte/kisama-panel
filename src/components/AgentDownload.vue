@@ -17,6 +17,7 @@ import {
   type AgentReleaseChannel,
   type AgentReleaseInfo
 } from '../lib/agent-source';
+import { scheduleConfigSync } from '../lib/config-sync-scheduler';
 
 // ============ 配置区域 ============
 // 版本渠道 + GitHub 加速前缀（均可持久化，见 localStorage: kisama_agent_source_config）
@@ -108,6 +109,7 @@ watch([versionChannel, customRef, useCdn, cdnNodeId, cdnCustomBase], () => {
 
 onMounted(() => {
   restoreKmodeConfig();
+  restoreKstoreConfig();
   restoreSourceConfig();
   loadReleases();
 });
@@ -121,6 +123,9 @@ const kmode = ref('0');   // '0' 关闭；'1' 隧道+域名文件+stdin；'2' �
 const kpath = ref('');    // 模式1 域名文件路径，留空 = agent 默认 $HOME/domain.txt
 const kname = ref('');    // 模式2 shz.al 自定义名
 const knameKey = ref(''); // 模式2 管理密钥，留空 = agent 复用 KNAME
+// ⚡ 模式2 启动隧道走 QUIC 边缘传输（agent 0.6.2+，KMODE 值 2q/2quic 等价，取短形）；
+//    仅影响 agent ↔ Cloudflare edge 的传输协议，shz.al 交付语义不变，建连失败自动回退 h2
+const kmodeQuic = ref(false);
 
 // KNAME 规则：≥3 字符，限字母数字及 +_-[]*$=@,;/（agent 端不合法会静默退化为普通启动，必须前置拦截）
 const KNAME_PATTERN = /^[A-Za-z0-9+\-_\[\]*$=@,;/]{3,}$/;
@@ -148,7 +153,7 @@ const kmodeEnvEntries = computed(() => {
     return entries;
   }
   if (kmode.value === '2') {
-    const entries = [{ key: 'KMODE', value: '2' }, { key: 'KNAME', value: kname.value.trim() }];
+    const entries = [{ key: 'KMODE', value: kmodeQuic.value ? '2q' : '2' }, { key: 'KNAME', value: kname.value.trim() }];
     if (knameKey.value.trim()) entries.push({ key: 'KNAME_KEY', value: knameKey.value.trim() });
     return entries;
   }
@@ -164,16 +169,76 @@ function restoreKmodeConfig() {
     if (typeof cfg.kpath === 'string') kpath.value = cfg.kpath;
     if (typeof cfg.kname === 'string') kname.value = cfg.kname;
     if (typeof cfg.knameKey === 'string') knameKey.value = cfg.knameKey;
+    if (typeof cfg.kmodeQuic === 'boolean') kmodeQuic.value = cfg.kmodeQuic;
   } catch (e) { /* 忽略损坏的本地配置 */ }
 }
-watch([kmode, kpath, kname, knameKey], () => {
+watch([kmode, kpath, kname, knameKey, kmodeQuic], () => {
   localStorage.setItem(KMODE_STORAGE_KEY, JSON.stringify({
-    kmode: kmode.value, kpath: kpath.value, kname: kname.value, knameKey: knameKey.value
+    kmode: kmode.value, kpath: kpath.value, kname: kname.value, knameKey: knameKey.value, kmodeQuic: kmodeQuic.value
   }));
+  // 配置同步链路（项目约定 4）：kisama_kmode_config 随 extraStorage 漫游（不在 BUNDLE_EXCLUDED_KEYS），
+  // 写入点需接入防抖调度，变更才能触发上云（与 KSTORE 写入点同待遇）
+  scheduleConfigSync('agent-download-kmode');
+});
+
+// ============ KSTORE 任务持久化（agent 0.5.7+，五语言统一读环境变量；Go 经方式一 .env 包携带） ============
+const KSTORE_STORAGE_KEY = 'kisama_kstore_config';
+
+const kstoreEnabled = ref(false);
+const kstoreKey = ref('');   // 必填：hex(64字符) 或 std base64（解码后恰 32 字节）；agent 侧唯一密钥来源、不落盘
+const kstorePath = ref('');  // 选填：缺省 $HOME/.tmp/store.enc（off/0/none/false 为 agent 端显式关闭，面板不注入即关闭）
+
+// 密钥校验口径对齐 agent 端（fail-closed：非法即持久化关闭）；前端前置拦截，避免产出"看似启用实际无效"的部署产物
+function isValidKstoreKey(v: string): boolean {
+  if (/^[0-9a-fA-F]{64}$/.test(v)) return true;
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(v)) return false;
+  try { return atob(v).length === 32; } catch { return false; }
+}
+const kstoreInvalid = computed(() => kstoreEnabled.value && !isValidKstoreKey(kstoreKey.value.trim()));
+
+// 🎲 CSPRNG 生成 32 字节 hex 密钥（等价 agent README 口径的 openssl rand -hex 32）
+function generateKstoreKey() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  kstoreKey.value = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+// 开启且密钥合法才产出注入条目；关闭或校验失败返回空数组，产物与旧版完全一致
+const kstoreEnvEntries = computed(() => {
+  if (!kstoreEnabled.value || kstoreInvalid.value) return [];
+  const entries = [{ key: 'KSTORE_KEY', value: kstoreKey.value.trim() }];
+  if (kstorePath.value.trim()) entries.push({ key: 'KSTORE', value: kstorePath.value.trim() });
+  return entries;
+});
+
+// 单选开关视图模型：沿用 KMODE 区的 radio 视觉（关闭(默认) / 开启）
+const kstoreSwitch = computed({
+  get: () => (kstoreEnabled.value ? 'on' : 'off'),
+  set: (v: string) => { kstoreEnabled.value = v === 'on'; }
+});
+
+function restoreKstoreConfig() {
+  try {
+    const saved = localStorage.getItem(KSTORE_STORAGE_KEY);
+    if (!saved) return;
+    const cfg = JSON.parse(saved);
+    if (typeof cfg.enabled === 'boolean') kstoreEnabled.value = cfg.enabled;
+    if (typeof cfg.key === 'string') kstoreKey.value = cfg.key;
+    if (typeof cfg.path === 'string') kstorePath.value = cfg.path;
+  } catch (e) { /* 忽略损坏的本地配置 */ }
+}
+watch([kstoreEnabled, kstoreKey, kstorePath], () => {
+  localStorage.setItem(KSTORE_STORAGE_KEY, JSON.stringify({
+    enabled: kstoreEnabled.value, key: kstoreKey.value, path: kstorePath.value
+  }));
+  // 配置同步链路（项目约定 4）：键不在 BUNDLE_EXCLUDED_KEYS，经 extraStorage 随导出/云备份漫游
+  // （与 kisama_kmode_config 同待遇）；写入点接入防抖调度，变更才能触发上云
+  scheduleConfigSync('agent-download-kstore');
 });
 
 // Node.js 文件头注入：剥掉源码中所有位置的 shebang（含意外粘在行中/行尾的），统一生成规范文件头
 // （shebang 必须在第 1 行，环境变量需在混淆代码执行前写入）。注意返回的是完整替换内容，不是前缀。
+// 注入条目为 KMODE+KSTORE 合并集（persistEnvEntries），js 端 KSTORE 与 KMODE 均读 process.env
 function buildJsKmodeContent(entries: { key: string; value: string }[], scriptContent: string): string {
   if (!entries.length) return '';
   const shebang = '#!/usr/bin/env node';
@@ -185,7 +250,7 @@ function buildJsKmodeContent(entries: { key: string; value: string }[], scriptCo
   return shebang + '\n' + block + body;
 }
 
-// Python 文件头前置；若源码以 shebang 开头则插到第一行之后
+// Python 文件头前置；若源码以 shebang 开头则插到第一行之后（条目口径同上：KMODE+KSTORE 合并集）
 function buildPyKmodePrefix(entries: { key: string; value: string }[], scriptContent: string): string {
   if (!entries.length) return '';
   const block = [
@@ -199,7 +264,7 @@ function buildPyKmodePrefix(entries: { key: string; value: string }[], scriptCon
   return block + scriptContent;
 }
 
-// Java 定制包不再单独打包 keys/ 目录，公钥随 KMODE 一并写入 .env
+// Java / Go 定制包不再单独打包 keys/ 目录，公钥随 KMODE/KSTORE 一并写入 .env
 
 // 默认激活 Node.js 标签页
 const activeTab = ref('nodejs'); 
@@ -269,72 +334,89 @@ const compressedEcdsaB64 = computed(() => {
 
 // ============ 🚀 部署命令计算属性配置区 ============
 
-// 🟢 KMODE 附加导出行（方式二 / 方式四 shell 命令共用）：KMODE=0 或校验失败时为空串，命令与旧版一致
+// 🟢 KMODE+KSTORE 合并注入条目（通用注入点共用：Node/Python 文件头、Java 与 Go 的 .env）；
+//    KMODE=0 / KSTORE 关闭或密钥非法时对应段为空，产物与旧版完全一致
+const persistEnvEntries = computed(() => [...kmodeEnvEntries.value, ...kstoreEnvEntries.value]);
+
+// 🟢 环境变量附加导出行（方式二 / 方式四 shell 命令共用；Go 方式二用下方 KSTORE 专用行，避免导出不支持的 KMODE）
 // 引号策略：KNAME / KNAME_KEY 单引号（KNAME 字符集含 $ 等符号，禁止 shell 展开；KNAME_KEY 用 '\'' 转义防任意密码注入）；
-// KPATH 双引号（允许 $HOME 展开）；KMODE 裸值。键序沿用 kmodeEnvEntries（KMODE → KPATH / KNAME → KNAME_KEY）
-const kmodeExportLines = computed((): string => {
+// KMODE 裸值；KPATH / KSTORE / KSTORE_KEY 双引号（路径允许 $HOME 展开，密钥字符集安全）。键序沿用合并条目（KMODE → KPATH → KSTORE_KEY → KSTORE）
+const persistExportLines = computed((): string => {
   const shQuoted = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
-  return kmodeEnvEntries.value
+  return persistEnvEntries.value
     .map(({ key, value }) =>
       key === 'KNAME' || key === 'KNAME_KEY'
         ? `export ${key}=${shQuoted(value)}`
-        : key === 'KPATH'
-          ? `export ${key}="${value}"`
-          : `export ${key}=${value}`
+        : key === 'KMODE'
+          ? `export ${key}=${value}`
+          : `export ${key}="${value}"`
     )
     .join('\n');
 });
 
-// 🟢 KMODE 嵌入对象属性行（方式三 require 代码共用）：条件与上同；JS 字符串统一转义 \ 与 '
-const kmodeObjectLines = computed((): string => {
+// 💾 KSTORE 附加导出行（Go 方式二专用：Go 不支持 KMODE，不能复用含 KMODE 的 persistExportLines；
+// 服务脚本白名单随后续版本放行 KSTORE/KSTORE_KEY 透传，导出行先随版就位）
+const kstoreExportLines = computed((): string =>
+  kstoreEnvEntries.value.map(({ key, value }) => `export ${key}="${value}"`).join('\n'));
+
+// 💾 KSTORE PowerShell 导出行（Go 方式二 Windows 子页签专用）
+const kstoreExportLinesPs = computed((): string =>
+  kstoreEnvEntries.value.map(({ key, value }) => `$env:${key} = "${value}"`).join('\n'));
+
+// 🟢 嵌入对象属性行（Node.js 方式三 require 代码共用）：条件与上同；JS 字符串统一转义 \ 与 '
+// （KSTORE 不走此行：js 端 KSTORE 读 process.env 而非 Options.merge，见 nodeEmbedCode 的 process.env 注入行）
+const persistObjectLines = computed((): string => {
   const jsStr = (v: string) => `'${v.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
-  return kmodeEnvEntries.value.map(({ key, value }) => `  ${key}: ${jsStr(value)}`).join(',\n');
+  return persistEnvEntries.value.map(({ key, value }) => `  ${key}: ${jsStr(value)}`).join(',\n');
 });
 
-// 🟢 KMODE 嵌入 os.environ 行（Python 方式三代码共用）：条件与上同；Python 字符串统一转义 \ 与 "
-const kmodePyEnvLines = computed((): string => {
+// 🟢 嵌入 os.environ 行（Python 方式三代码共用）：条件与上同；Python 字符串统一转义 \ 与 "
+const persistPyEnvLines = computed((): string => {
   const pyStr = (v: string) => `"${v.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
-  return kmodeEnvEntries.value.map(({ key, value }) => `os.environ[${pyStr(key)}] = ${pyStr(value)}`).join('\n');
+  return persistEnvEntries.value.map(({ key, value }) => `os.environ[${pyStr(key)}] = ${pyStr(value)}`).join('\n');
 });
 
-// 🟢 Node.js 方式二：npx 动态执行（KMODE 已配置时附加导出对应环境变量）
+// 🟢 Node.js 方式二：npx 动态执行（已配置 KMODE/KSTORE 时附加导出对应环境变量）
 const nodeNpxCmd = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '/* 请先在设置中配置 ECDSA 公钥 */';
   const ecies = props.globalConfig.eciesPublicKey || '/* 请先在设置中配置 ECIES 公钥 */';
-  return `export ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000${kmodeExportLines.value ? `\n${kmodeExportLines.value}` : ''}\nnpx kisama-agent`;
+  return `export ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000${persistExportLines.value ? `\n${persistExportLines.value}` : ''}\nnpx kisama-agent`;
 });
 const nodeNpxCopyCmd = computed(() => {
-  return `export ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000${kmodeExportLines.value ? `\n${kmodeExportLines.value}` : ''}\nnpx kisama-agent`;
+  return `export ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000${persistExportLines.value ? `\n${persistExportLines.value}` : ''}\nnpx kisama-agent`;
 });
 
-// 🟢 Node.js 方式三：独立模块嵌入代码（KMODE 已配置时合并进 Options 对象）
+// 🟢 Node.js 方式三：独立模块嵌入代码（KMODE 合并进 Options 对象；KSTORE 经 process.env 注入——
+// js 端 TaskStore 只读 process.env.KSTORE/KSTORE_KEY，不经过 Config.merge）
 const nodeEmbedCode = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '/* 请在设置中配置 ECDSA 公钥 */';
   const ecies = props.globalConfig.eciesPublicKey || '/* 请先在设置中配置 ECIES 公钥 */';
-  return `const { main } = require('kisama-agent'); \nconst Options = { \n  PORT: 8000, \n  ECDSA_PUBLIC_KEY_PEM: '${ecdsa}', \n  ECIES_PUBLIC_KEY_PEM: '${ecies}'${kmodeObjectLines.value ? `,\n${kmodeObjectLines.value}` : ''} \n}; \nmain(Options).catch(err => console.error("kisama exit by:", err));`;
+  const kstoreJsLines = kstoreEnvEntries.value
+    .map(e => `process.env[${JSON.stringify(e.key)}] = ${JSON.stringify(e.value)};`).join('\n');
+  return `const { main } = require('kisama-agent');${kstoreJsLines ? `\n${kstoreJsLines}` : ''} \nconst Options = { \n  PORT: 8000, \n  ECDSA_PUBLIC_KEY_PEM: '${ecdsa}', \n  ECIES_PUBLIC_KEY_PEM: '${ecies}'${persistObjectLines.value ? `,\n${persistObjectLines.value}` : ''} \n}; \nmain(Options).catch(err => console.error("kisama exit by:", err));`;
 });
 
-// 🟢 Node.js 方式四：原一键命令与源码离线下载（KMODE 已配置时附加导出对应环境变量）
+// 🟢 Node.js 方式四：原一键命令与源码离线下载（已配置 KMODE/KSTORE 时附加导出对应环境变量）
 const nodeDeployCmd = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '/* 请先在设置中配置 ECDSA 公钥 */';
   const ecies = props.globalConfig.eciesPublicKey || '/* 请先在设置中配置 ECIES 公钥 */';
-  return `curl -Lo index.js ${REMOTE_PATHS.value.jsScript}\ncurl -Lo package.json ${REMOTE_PATHS.value.packageJson}\nexport ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000${kmodeExportLines.value ? `\n${kmodeExportLines.value}` : ''}\nnpm install && node index.js`;
+  return `curl -Lo index.js ${REMOTE_PATHS.value.jsScript}\ncurl -Lo package.json ${REMOTE_PATHS.value.packageJson}\nexport ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000${persistExportLines.value ? `\n${persistExportLines.value}` : ''}\nnpm install && node index.js`;
 });
 const nodeCopyCmd = computed(() => {
-  return `curl -Lo index.js ${REMOTE_PATHS.value.jsScript}\ncurl -Lo package.json ${REMOTE_PATHS.value.packageJson}\nexport ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000${kmodeExportLines.value ? `\n${kmodeExportLines.value}` : ''}\nnpm install && node index.js`;
+  return `curl -Lo index.js ${REMOTE_PATHS.value.jsScript}\ncurl -Lo package.json ${REMOTE_PATHS.value.packageJson}\nexport ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000${persistExportLines.value ? `\n${persistExportLines.value}` : ''}\nnpm install && node index.js`;
 });
 
-// 🐍 Python 方式二：环境变量与 pip 包部署（KMODE 已配置时附加导出对应环境变量）
+// 🐍 Python 方式二：环境变量与 pip 包部署（已配置 KMODE/KSTORE 时附加导出对应环境变量）
 const pyPipCmd = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '# 请先在设置中配置 ECDSA 公钥';
   const ecies = props.globalConfig.eciesPublicKey || '# 请先在设置中配置 ECIES 公钥';
-  return `export ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000${kmodeExportLines.value ? `\n${kmodeExportLines.value}` : ''}\npip install kisama-agent\nkisama-agent`;
+  return `export ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000${persistExportLines.value ? `\n${persistExportLines.value}` : ''}\npip install kisama-agent\nkisama-agent`;
 });
 const pyPipCopyCmd = computed(() => {
-  return `export ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000${kmodeExportLines.value ? `\n${kmodeExportLines.value}` : ''}\npip install kisama-agent\nkisama-agent`;
+  return `export ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000${persistExportLines.value ? `\n${persistExportLines.value}` : ''}\npip install kisama-agent\nkisama-agent`;
 });
 
-// 🐍 Python 方式三：作为依赖模块嵌入 (对应Node.js逻辑；KMODE 已配置时追加 os.environ 赋值)
+// 🐍 Python 方式三：作为依赖模块嵌入 (对应Node.js逻辑；已配置 KMODE/KSTORE 时追加 os.environ 赋值)
 const pyEmbedCode = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '# 请在设置中配置 ECDSA 公钥';
   const ecies = props.globalConfig.eciesPublicKey || '# 请先在设置中配置 ECIES 公钥';
@@ -348,29 +430,30 @@ import time
 import kisama_agent.agent
 os.environ["KPORT"] = "8000"
 os.environ["ECDSA_PUBKEY"] = "${ecdsa}"
-os.environ["ECIES_PUBKEY"] = "${ecies}"${kmodePyEnvLines.value ? `\n${kmodePyEnvLines.value}` : ''}
+os.environ["ECIES_PUBKEY"] = "${ecies}"${persistPyEnvLines.value ? `\n${persistPyEnvLines.value}` : ''}
 kisama_agent.agent.main()
 `;
 });
 
-// 🐍 Python 方式四：原一键命令与源码离线下载（KMODE 已配置时附加导出对应环境变量）
+// 🐍 Python 方式四：原一键命令与源码离线下载（已配置 KMODE/KSTORE 时附加导出对应环境变量）
 const pyDeployCmd = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '/* 请先在设置中配置 ECDSA 公钥 */';
   const ecies = props.globalConfig.eciesPublicKey || '/* 请先在设置中配置 ECIES 公钥 */';
-  return `curl -Lo main.py ${REMOTE_PATHS.value.pyScript}\ncurl -Lo requirements.txt ${REMOTE_PATHS.value.requirements}\nexport ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000${kmodeExportLines.value ? `\n${kmodeExportLines.value}` : ''}\npip install -r requirements.txt && python main.py`;
+  return `curl -Lo main.py ${REMOTE_PATHS.value.pyScript}\ncurl -Lo requirements.txt ${REMOTE_PATHS.value.requirements}\nexport ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000${persistExportLines.value ? `\n${persistExportLines.value}` : ''}\npip install -r requirements.txt && python main.py`;
 });
 const pyCopyCmd = computed(() => {
-  return `curl -Lo main.py ${REMOTE_PATHS.value.pyScript}\ncurl -Lo requirements.txt ${REMOTE_PATHS.value.requirements}\nexport ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000${kmodeExportLines.value ? `\n${kmodeExportLines.value}` : ''}\npip install -r requirements.txt && python main.py`;
+  return `curl -Lo main.py ${REMOTE_PATHS.value.pyScript}\ncurl -Lo requirements.txt ${REMOTE_PATHS.value.requirements}\nexport ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000${persistExportLines.value ? `\n${persistExportLines.value}` : ''}\npip install -r requirements.txt && python main.py`;
 });
 
-// 🐹 Go 方式二：仅注入公钥/端口环境变量，agent 的下载与启动全部交由仓库服务脚本 kisama_service.sh
+// 🐹 Go 方式二：仅注入公钥/端口环境变量，agent 的下载与启动全部交由仓库服务脚本 kisama_service.sh；
+// 已配置 KSTORE 时附加导出（KMODE 为 Go 不支持项，不导出；服务脚本白名单随后续版本放行 KSTORE 透传）
 const goDeployCmd = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '/* 请先在设置中配置 ECDSA 公钥 */';
   const ecies = props.globalConfig.eciesPublicKey || '/* 请先在设置中配置 ECIES 公钥 */';
-  return `export ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000\ncurl -Ls ${REMOTE_PATHS.value.goServiceScript} | bash -s start`;
+  return `export ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000${kstoreExportLines.value ? `\n${kstoreExportLines.value}` : ''}\ncurl -Ls ${REMOTE_PATHS.value.goServiceScript} | bash -s start`;
 });
 const goCopyCmd = computed(() => {
-  return `export ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000\ncurl -Ls ${REMOTE_PATHS.value.goServiceScript} | bash -s start`;
+  return `export ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000${kstoreExportLines.value ? `\n${kstoreExportLines.value}` : ''}\ncurl -Ls ${REMOTE_PATHS.value.goServiceScript} | bash -s start`;
 });
 
 // 🐹 Go 方式二（Windows x64 子页签）：PowerShell 版——ps1 服务脚本落盘后以 start 子命令执行；
@@ -378,30 +461,42 @@ const goCopyCmd = computed(() => {
 const goDeployCmdPs = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '/* 请先在设置中配置 ECDSA 公钥 */';
   const ecies = props.globalConfig.eciesPublicKey || '/* 请先在设置中配置 ECIES 公钥 */';
-  return `$env:ECDSA_PUBKEY = "${ecdsa}"\n$env:ECIES_PUBKEY = "${ecies}"\n$env:KPORT = "8000"\ncurl.exe -Ls ${REMOTE_PATHS.value.goServiceScriptWin} -o kisama_service.ps1\npowershell -ExecutionPolicy Bypass -File kisama_service.ps1 start`;
+  return `$env:ECDSA_PUBKEY = "${ecdsa}"\n$env:ECIES_PUBKEY = "${ecies}"\n$env:KPORT = "8000"${kstoreExportLinesPs.value ? `\n${kstoreExportLinesPs.value}` : ''}\ncurl.exe -Ls ${REMOTE_PATHS.value.goServiceScriptWin} -o kisama_service.ps1\npowershell -ExecutionPolicy Bypass -File kisama_service.ps1 start`;
 });
 const goCopyCmdPs = computed(() => {
-  return `$env:ECDSA_PUBKEY = "${compressedEcdsaB64.value || ''}"\n$env:ECIES_PUBKEY = "${props.globalConfig.eciesPublicKey || ''}"\n$env:KPORT = "8000"\ncurl.exe -Ls ${REMOTE_PATHS.value.goServiceScriptWin} -o kisama_service.ps1\npowershell -ExecutionPolicy Bypass -File kisama_service.ps1 start`;
+  return `$env:ECDSA_PUBKEY = "${compressedEcdsaB64.value || ''}"\n$env:ECIES_PUBKEY = "${props.globalConfig.eciesPublicKey || ''}"\n$env:KPORT = "8000"${kstoreExportLinesPs.value ? `\n${kstoreExportLinesPs.value}` : ''}\ncurl.exe -Ls ${REMOTE_PATHS.value.goServiceScriptWin} -o kisama_service.ps1\npowershell -ExecutionPolicy Bypass -File kisama_service.ps1 start`;
 });
 
-// ☕ Java 方式二：加入 KPORT 变量（KMODE 已配置时附加导出，与方式一 .env 同格式）
+// ☕ Java 方式二：加入 KPORT 变量（已配置 KMODE/KSTORE 时附加导出，与方式一 .env 同格式）
 const javaDeployCmd = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '/* 请先在设置中配置 ECDSA 公钥 */';
   const ecies = props.globalConfig.eciesPublicKey || '/* 请先在设置中配置 ECIES 公钥 */';
-  return `curl -Lo server.jar ${activeJavaJar.value}\nexport ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000${kmodeExportLines.value ? `\n${kmodeExportLines.value}` : ''}\njava -jar server.jar`;
+  return `curl -Lo server.jar ${activeJavaJar.value}\nexport ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000${persistExportLines.value ? `\n${persistExportLines.value}` : ''}\njava -jar server.jar`;
 });
 const javaCopyCmd = computed(() => {
-  return `curl -Lo server.jar ${activeJavaJar.value}\nexport ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000${kmodeExportLines.value ? `\n${kmodeExportLines.value}` : ''}\njava -jar server.jar`;
+  return `curl -Lo server.jar ${activeJavaJar.value}\nexport ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000${persistExportLines.value ? `\n${persistExportLines.value}` : ''}\njava -jar server.jar`;
 });
 
-// 🐳 Docker 方式一：一键命令模板
+// 🐳 Docker 方式一：一键命令模板（已配置 KSTORE 时附加 -e 行；s6-overlay 全量透传容器环境变量，无需镜像适配）
+const kstoreDockerLines = computed((): string =>
+  kstoreEnvEntries.value.map(({ key, value }) => `-e ${key}="${value}"`).join(' \\\n'));
 const dockerDeployCmd = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '/* 请先在设置中配置 ECDSA 公钥 */';
   const ecies = props.globalConfig.eciesPublicKey || '/* 请先在设置中配置 ECIES 公钥 */';
-  return `docker run -itd \\\n-e ECDSA_PUBKEY="${ecdsa}" \\\n-e ECIES_PUBKEY="${ecies}" \\\n-e KPORT=8000 \\\n-p 8000:8000 \\\nghcr.io/liveqte/kisama_agent:latest`;
+  return `docker run -itd \\\n-e ECDSA_PUBKEY="${ecdsa}" \\\n-e ECIES_PUBKEY="${ecies}" \\\n-e KPORT=8000${kstoreDockerLines.value ? ` \\\n${kstoreDockerLines.value} \\\\` : ''} \\\n-p 8000:8000 \\\nghcr.io/liveqte/kisama_agent:latest`;
 });
 const dockerCopyCmd = computed(() => {
-  return `docker run -itd \\\n-e ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}" \\\n-e ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}" \\\n-e KPORT=8000 \\\n-p 8000:8000 \\\nghcr.io/liveqte/kisama_agent:latest`;
+  return `docker run -itd \\\n-e ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}" \\\n-e ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}" \\\n-e KPORT=8000${kstoreDockerLines.value ? ` \\\n${kstoreDockerLines.value} \\\\` : ''} \\\n-p 8000:8000 \\\nghcr.io/liveqte/kisama_agent:latest`;
+});
+
+// 🟢 定制包成功提示的注入摘要：KMODE/KSTORE 均未注入时为空串（提示与旧版一致）
+const injectedNote = computed(() => {
+  const parts: string[] = [];
+  // KMODE 取值以实际注入条目为准（模式2 + QUIC 时为 2q，而非裸 kmode 单选值）
+  const kmodeEntry = kmodeEnvEntries.value.find(e => e.key === 'KMODE');
+  if (kmodeEntry) parts.push(`KMODE=${kmodeEntry.value}`);
+  if (kstoreEnvEntries.value.length) parts.push('KSTORE 持久化');
+  return parts.length ? `（已注入 ${parts.join(' + ')}）` : '';
 });
 
 // ============ Node.js 版下载逻辑 (ZIP 打包) ============
@@ -426,7 +521,7 @@ const handleDownloadNodejs = async () => {
     scriptContent = scriptContent.replace(JS_PLACEHOLDER_REGEX.ECDSA, JSON.stringify(ecdsaPublicKey));
     scriptContent = scriptContent.replace(JS_PLACEHOLDER_REGEX.ECIES, JSON.stringify(eciesPublicKey));
 
-    const jsKmodeContent = buildJsKmodeContent(kmodeEnvEntries.value, scriptContent);
+    const jsKmodeContent = buildJsKmodeContent(persistEnvEntries.value, scriptContent);
     if (jsKmodeContent) scriptContent = jsKmodeContent;
 
     const zipData = {
@@ -438,7 +533,7 @@ const handleDownloadNodejs = async () => {
     const blob = new Blob([zipped as any], { type: 'application/zip' });
     downloadBlob('kisama_agent_nodejs.zip', blob);
     
-    showNotification('✅ Node.js 定制包下载成功！' + (kmodeEnvEntries.value.length ? `（已注入 KMODE=${kmode.value}）` : ''), 'success');
+    showNotification('✅ Node.js 定制包下载成功！' + injectedNote.value, 'success');
   } catch (err) {
     console.error('Node.js 下载失败:', err);
     showNotification('❌ 获取远程文件失败', 'error');
@@ -475,7 +570,7 @@ const handleDownloadPython = async () => {
       scriptContent = scriptContent.replace(PY_PLACEHOLDER_REGEX.ECIES, replacement);
     }
 
-    const pyKmodePrefix = buildPyKmodePrefix(kmodeEnvEntries.value, scriptContent);
+    const pyKmodePrefix = buildPyKmodePrefix(persistEnvEntries.value, scriptContent);
     if (pyKmodePrefix) scriptContent = pyKmodePrefix;
 
     const zipData = {
@@ -487,7 +582,7 @@ const handleDownloadPython = async () => {
     const blob = new Blob([zipped as any], { type: 'application/zip' });
     downloadBlob('kisama_agent_python.zip', blob);
     
-    showNotification('✅ Python 定制包下载成功！' + (kmodeEnvEntries.value.length ? `（已注入 KMODE=${kmode.value}）` : ''), 'success');
+    showNotification('✅ Python 定制包下载成功！' + injectedNote.value, 'success');
   } catch (err) {
     console.error('Python 下载失败:', err);
     showNotification('❌ 获取远程文件失败', 'error');
@@ -511,17 +606,24 @@ const handleDownloadGo = async () => {
 
     const goBinaryUint8 = new Uint8Array(await goRes.arrayBuffer());
 
+    // 💾 .env 配置包（与 Java 版同格式）：公钥（ECDSA 为 33 字节压缩 Base64，Go 环境变量同款格式）
+    // 与 KSTORE 任务持久化一并写入 .env，需与 agent 同目录启动；keys/ 目录不再打包——
+    // Go agent 读取链为 环境变量 → keys/ 目录，.env 直读随后续版本启用（服务脚本白名单同步放行）
+    const goEnvLines = [
+      ...kstoreEnvEntries.value.map(e => `${e.key}=${e.value}`),
+      `ECDSA_PUBKEY=${compressedEcdsaB64.value}`,
+      `ECIES_PUBKEY=${eciesPublicKey}`
+    ];
     const zipData = {
       [activeGoEntryName.value]: goBinaryUint8, 
-      'keys/agent_ecdsa_pub.pem': strToU8(ecdsaPublicKey),
-      'keys/agent_ecies_pub.b64': strToU8(eciesPublicKey)
+      '.env': strToU8(goEnvLines.join('\n') + '\n')
     };
 
     const zipped = zipSync(zipData);
     const blob = new Blob([zipped as any], { type: 'application/zip' });
     downloadBlob(goSubTab.value === 'win64' ? 'kisama_agent_go_windows.zip' : 'kisama_agent_go.zip', blob);
     
-    showNotification(`✅ Go 定制版配置压缩包（${goSubTab.value === 'win64' ? 'Windows x64' : 'Linux x64'}）下载成功！`, 'success');
+    showNotification(`✅ Go 定制版配置压缩包（${goSubTab.value === 'win64' ? 'Windows x64' : 'Linux x64'}）下载成功！` + (kstoreEnvEntries.value.length ? '（已写入 KSTORE 持久化配置）' : ''), 'success');
   } catch (err: any) {
     console.error('Go 下载打包失败:', err);
     showNotification('❌ ' + (err.message || '获取远程二进制文件或打包失败'), 'error');
@@ -543,9 +645,9 @@ const handleDownloadJava = async () => {
     const javaBuffer = await javaRes.arrayBuffer();
     const javaJarUint8 = new Uint8Array(javaBuffer);
 
-    // 公钥与 KMODE 全部通过 .env 注入（与方式二命令行环境变量同格式；ECDSA 为 33 字节压缩 Base64）
+    // 公钥与 KMODE/KSTORE 全部通过 .env 注入（与方式二命令行环境变量同格式；ECDSA 为 33 字节压缩 Base64）
     const envLines = [
-      ...kmodeEnvEntries.value.map(e => `${e.key}=${e.value}`),
+      ...persistEnvEntries.value.map(e => `${e.key}=${e.value}`),
       `ECDSA_PUBKEY=${compressedEcdsaB64.value}`,
       `ECIES_PUBKEY=${eciesPublicKey}`
     ];
@@ -558,7 +660,7 @@ const handleDownloadJava = async () => {
     const blob = new Blob([zipped as any], { type: 'application/zip' });
     downloadBlob(javaSubTab.value === '11' ? 'kisama_agent_java11.zip' : 'kisama_agent_java.zip', blob);
     
-    showNotification('✅ Java 定制版配置压缩包下载成功！' + (kmodeEnvEntries.value.length ? `（已注入 KMODE=${kmode.value}）` : ''), 'success');
+    showNotification('✅ Java 定制版配置压缩包下载成功！' + injectedNote.value, 'success');
   } catch (err) {
     console.error('Java 下载打包失败:', err);
     showNotification('❌ 获取远程 Jar 文件或打包失败', 'error');
@@ -656,6 +758,11 @@ const copyCommand = (cmd: string) => {
             </label>
           </div>
           <div v-if="kmode === '2'" class="kmode-fields">
+            <label class="kmode-option">
+              <input type="checkbox" data-ai-id="ai-download-kmode-quic" v-model="kmodeQuic" />
+              ⚡ 启动隧道走 QUIC 边缘传输（KMODE=2q）<span class="kmode-badge">0.6.2+</span>
+            </label>
+            <p class="kmode-url-hint">云边长连接改走 QUIC over UDP/7844（缺省 h2 over TCP/7844）；目标机 UDP 出方向被拦截时 agent 自动回退 h2。shz.al 上报与域名交付行为不变。</p>
             <label class="kmode-field">
               <span>KNAME shz.al 自定义名（必填，≥3 字符）:</span>
               <input type="text" data-ai-id="ai-download-kname" v-model="kname" placeholder="env01host" spellcheck="false" />
@@ -674,6 +781,32 @@ const copyCommand = (cmd: string) => {
             </div>
             <p v-if="!knameValid" class="kmode-error">❌ KNAME 不合法：需 ≥3 字符，仅限字母数字及 +_-[]*$=@,;/</p>
             <p v-else-if="!knameKeyValid" class="kmode-error">❌ {{ knameKeyErrorText }}</p>
+          </div>
+        </div>
+
+        <div v-if="activeTab !== 'settings'" class="kmode-section">
+          <div class="section-header">
+            <h4>💾 任务持久化 KSTORE <span class="kmode-badge">0.5.7+</span></h4>
+            <p class="desc">agent 0.5.7 起支持任务定义（启动任务 + 定时任务）AES-256-GCM 加密落盘、重启自动恢复——启动任务离线自治执行、定时任务本地恢复调度。未配置密钥时持久化自动关闭（绝不降级明文落盘）。</p>
+          </div>
+          <div class="kmode-options">
+            <label class="kmode-option"><input type="radio" data-ai-id="ai-download-kstore-off" value="off" v-model="kstoreSwitch" /> 关闭 (默认)</label>
+            <label class="kmode-option"><input type="radio" data-ai-id="ai-download-kstore-on" value="on" v-model="kstoreSwitch" /> 开启（注入 KSTORE_KEY）</label>
+          </div>
+          <div v-if="kstoreEnabled" class="kmode-fields">
+            <label class="kmode-field">
+              <span>KSTORE_KEY 持久化加密密钥（必填，64 位 hex 或解码后 32 字节的 base64）:</span>
+              <div class="kstore-key-row">
+                <input type="text" data-ai-id="ai-download-kstore-key" v-model="kstoreKey" placeholder="点击右侧一键生成，或粘贴已有密钥" spellcheck="false" />
+                <button type="button" class="btn secondary btn-sm" data-ai-id="ai-download-kstore-gen" @click="generateKstoreKey">🎲 生成随机密钥</button>
+              </div>
+            </label>
+            <label class="kmode-field">
+              <span>KSTORE 存储文件路径（选填，缺省 $HOME/.tmp/store.enc，目录自动创建）:</span>
+              <input type="text" data-ai-id="ai-download-kstore-path" v-model="kstorePath" placeholder="$HOME/.tmp/store.enc" spellcheck="false" />
+            </label>
+            <p v-if="kstoreInvalid" class="kmode-error">❌ KSTORE_KEY 不合法：需为 64 位 hex，或标准 base64 且解码后恰为 32 字节</p>
+            <p class="kmode-url-hint">⚠️ 密钥是唯一解密凭据（仅经环境变量注入、不落盘）：更换密钥后旧存储无法解密（任务被隔离清空、需重新下发），密钥丢失即存储作废，请自行妥善备份；仅存储文件外泄无法还原任务内容。Docker 部署如需跨容器重建保留任务，请自行追加 -v 卷挂载持久化 $HOME/.tmp 目录。</p>
           </div>
         </div>
 
@@ -706,7 +839,7 @@ const copyCommand = (cmd: string) => {
                 class="btn primary full-width" 
                 data-ai-id="ai-download-generate-nodejs"
                 @click="handleDownloadNodejs"
-                :disabled="!keysReady || kmodeInvalid || sourceInvalid"
+                :disabled="!keysReady || kmodeInvalid || kstoreInvalid || sourceInvalid"
               >
                 📥 生成并下载 Node.js 定制包 (.zip)
               </button>
@@ -717,7 +850,7 @@ const copyCommand = (cmd: string) => {
             <div class="download-section">
               <div class="section-header">
                 <h4>⚡ 方式二：使用 npx 极其轻量部署 (无需下载脚本)</h4>
-                <p class="desc">利用 npm 全局免安装缓存特征，通过环境变量动态转义注入参数并拉起最新探针；已配置 KMODE 时自动附加导出对应环境变量。</p>
+                <p class="desc">利用 npm 全局免安装缓存特征，通过环境变量动态转义注入参数并拉起最新探针；已配置 KMODE/KSTORE 时自动附加导出对应环境变量。</p>
               </div>
               <div class="code-block">
                 <code class="command-text">{{ nodeNpxCmd }}</code>
@@ -731,7 +864,7 @@ const copyCommand = (cmd: string) => {
               <div class="section-header">
                 <h4>🔌 方式三：作为依赖嵌入现有微服务项目</h4>
                 <p class="desc">
-                  ⚠️ 提示：请先确保在您既有项目的 <code>package.json</code> 依赖中手动添加并执行 <code>"kisama-agent": "latest"</code> 安装；已配置 KMODE 时，对应参数会合并进 Options 对象。
+                  ⚠️ 提示：请先确保在您既有项目的 <code>package.json</code> 依赖中手动添加并执行 <code>"kisama-agent": "latest"</code> 安装；已配置 KMODE 时，对应参数会合并进 Options 对象；已配置任务持久化时，KSTORE 密钥经 process.env 注入。
                 </p>
               </div>
               <div class="code-block">
@@ -745,7 +878,7 @@ const copyCommand = (cmd: string) => {
             <div class="download-section">
               <div class="section-header">
                 <h4>🐧 方式四：一键命令与环境变量离线部署 (源码模式)</h4>
-                <p class="desc">一键下载原始核心脚本，并通过 Linux 环境变量无感注入公钥特征与服务端口；已配置 KMODE 时自动附加导出对应环境变量。</p>
+                <p class="desc">一键下载原始核心脚本，并通过 Linux 环境变量无感注入公钥特征与服务端口；已配置 KMODE/KSTORE 时自动附加导出对应环境变量。</p>
               </div>
               <div class="code-block">
                 <code class="command-text">{{ nodeDeployCmd }}</code>
@@ -783,7 +916,7 @@ const copyCommand = (cmd: string) => {
                 class="btn primary full-width" 
                 data-ai-id="ai-download-generate-python"
                 @click="handleDownloadPython"
-                :disabled="!keysReady || kmodeInvalid || sourceInvalid"
+                :disabled="!keysReady || kmodeInvalid || kstoreInvalid || sourceInvalid"
               >
                 📥 生成并下载 Python 定制包 (.zip)
               </button>
@@ -794,7 +927,7 @@ const copyCommand = (cmd: string) => {
             <div class="download-section">
               <div class="section-header">
                 <h4>🚀 方式二：使用 pip 安装并一键启动</h4>
-                <p class="desc">基于官方 PyPI 托管分发，通过标准全局指令与系统环境变量无感映射注册；已配置 KMODE 时自动附加导出对应环境变量。</p>
+                <p class="desc">基于官方 PyPI 托管分发，通过标准全局指令与系统环境变量无感映射注册；已配置 KMODE/KSTORE 时自动附加导出对应环境变量。</p>
               </div>
               <div class="code-block">
                 <code class="command-text">{{ pyPipCmd }}</code>
@@ -809,7 +942,7 @@ const copyCommand = (cmd: string) => {
                 <h4>🔌 方式三：作为依赖模块嵌入现有 Python 项目</h4>
                 <p class="desc">
                   在既有 Python 项目中通过模块方式引用，利用内部作用域注入上下文并调用入口主函数。
-                  <br />⚠️ 提示：请先在既有项目的 <code>requirements.txt</code> 中增加 <code>kisama-agent</code> 依赖，并执行 <code>pip install -r requirements.txt</code> 安装；已配置 KMODE 时自动追加对应 <code>os.environ</code> 赋值。
+                  <br />⚠️ 提示：请先在既有项目的 <code>requirements.txt</code> 中增加 <code>kisama-agent</code> 依赖，并执行 <code>pip install -r requirements.txt</code> 安装；已配置 KMODE/KSTORE 时自动追加对应 <code>os.environ</code> 赋值。
                 </p>
               </div>
               <div class="code-block">
@@ -823,7 +956,7 @@ const copyCommand = (cmd: string) => {
             <div class="download-section">
               <div class="section-header">
                 <h4>🐧 方式四：一键命令与环境变量离线部署 (源码模式)</h4>
-                <p class="desc">从仓库拉取环境和原始主脚本，直接通过标准 Linux 环境变量在运行时动态转义注入公钥与端口；已配置 KMODE 时自动附加导出对应环境变量。</p>
+                <p class="desc">从仓库拉取环境和原始主脚本，直接通过标准 Linux 环境变量在运行时动态转义注入公钥与端口；已配置 KMODE/KSTORE 时自动附加导出对应环境变量。</p>
               </div>
               <div class="code-block">
                 <code class="command-text">{{ pyDeployCmd }}</code>
@@ -836,8 +969,8 @@ const copyCommand = (cmd: string) => {
             <div class="download-section">
               <div class="section-header">
                 <h4>📄 运行说明</h4>
-                <p class="desc">下载解压或给二进制赋予可执行权限后，直接运行启动服务即可。</p>
-                <p class="desc">ℹ️ Go 版暂不支持 KMODE 隧道启动模式，设置不产生任何效果。</p>
+                <p class="desc">下载解压后与 agent 同目录放置 .env，给二进制赋予可执行权限，直接运行启动服务即可。</p>
+                <p class="desc">ℹ️ Go 版暂不支持 KMODE 隧道启动模式，该设置不产生任何效果；「💾 任务持久化」随方式一写入 .env 配置包（agent 端 .env 直读与服务脚本白名单随后续版本放行，当前已可用方式二环境变量或前台 export 生效）。</p>
               </div>
             </div>
 
@@ -846,7 +979,7 @@ const copyCommand = (cmd: string) => {
             <div class="download-section">
               <div class="section-header">
                 <h4>📦 方式一：下载定制版压缩包 (推荐)</h4>
-                <p class="desc">自动打包远程编译核心（支持 Linux x64 与 Windows x64），并建立 <code>keys/</code> 专属公钥目录结构，直接运行无感绑定。</p>
+                <p class="desc">自动打包远程编译核心（支持 Linux x64 与 Windows x64），公钥（ECDSA 为 33 字节压缩 Base64）与任务持久化一并写入 <code>.env</code> 配置文件，需与 agent 同目录启动。</p>
               </div>
 
               <div class="subtabs-nav">
@@ -867,7 +1000,7 @@ const copyCommand = (cmd: string) => {
                 class="btn primary full-width" 
                 data-ai-id="ai-download-generate-go"
                 @click="handleDownloadGo"
-                :disabled="!keysReady || sourceInvalid"
+                :disabled="!keysReady || kstoreInvalid || sourceInvalid"
               >
                 📥 生成并下载 Go 定制包 (.zip)
               </button>
@@ -878,7 +1011,7 @@ const copyCommand = (cmd: string) => {
             <div class="download-section">
               <div class="section-header">
                 <h4>🐧 方式二：一键命令与环境变量部署</h4>
-                <p class="desc">直接通过环境变量注入公钥（🚀 Go 版本已全面同步变更为标准 33字节 压缩 Base64 格式）；agent 核心的下载与启动全部交由仓库内置服务脚本（与 agent 本体同 ref、同加速）：Linux 为 <code>kisama_service.sh</code>（<code>bash -s start</code>），Windows x64 子页签为 <code>kisama_service.ps1</code>（PowerShell 落盘后以 <code>start</code> 执行）。</p>
+                <p class="desc">直接通过环境变量注入公钥（🚀 Go 版本已全面同步变更为标准 33字节 压缩 Base64 格式）；agent 核心的下载与启动全部交由仓库内置服务脚本（与 agent 本体同 ref、同加速）：Linux 为 <code>kisama_service.sh</code>（<code>bash -s start</code>），Windows x64 子页签为 <code>kisama_service.ps1</code>（PowerShell 落盘后以 <code>start</code> 执行）。已配置任务持久化时自动附加导出 KSTORE 环境变量（服务脚本白名单随后续版本放行透传）。</p>
               </div>
               <div class="code-block">
                 <code class="command-text">{{ goSubTab === 'win64' ? goDeployCmdPs : goDeployCmd }}</code>
@@ -909,7 +1042,7 @@ const copyCommand = (cmd: string) => {
             <div class="download-section">
               <div class="section-header">
                 <h4>📦 方式一：下载部署压缩包 (推荐)</h4>
-                <p class="desc">自动打包混淆版 <code>server.jar</code>，公钥（ECDSA 为 33 字节压缩 Base64）与 KMODE 一并写入 <code>.env</code>，需与 server.jar 同目录启动。</p>
+                <p class="desc">自动打包混淆版 <code>server.jar</code>，公钥（ECDSA 为 33 字节压缩 Base64）与 KMODE/任务持久化一并写入 <code>.env</code>，需与 server.jar 同目录启动。</p>
               </div>
               
               <div class="key-status">
@@ -925,7 +1058,7 @@ const copyCommand = (cmd: string) => {
                 class="btn primary full-width" 
                 data-ai-id="ai-download-generate-java"
                 @click="handleDownloadJava"
-                :disabled="!keysReady || kmodeInvalid || sourceInvalid"
+                :disabled="!keysReady || kmodeInvalid || kstoreInvalid || sourceInvalid"
               >
                 📥 生成并下载 Java 定制包 (.zip)
               </button>
@@ -936,7 +1069,7 @@ const copyCommand = (cmd: string) => {
             <div class="download-section">
               <div class="section-header">
                 <h4>🐧 方式二：一键命令与环境变量部署</h4>
-                <p class="desc">直接拉取原始核心包，并在 Linux 环境中通过一键组合命令和环境变量注入公钥；已配置 KMODE 时自动附加导出（与方式一 .env 同格式）。</p>
+                <p class="desc">直接拉取原始核心包，并在 Linux 环境中通过一键组合命令和环境变量注入公钥；已配置 KMODE/KSTORE 时自动附加导出（与方式一 .env 同格式）。</p>
               </div>
               
               <div class="code-block">
@@ -959,7 +1092,7 @@ const copyCommand = (cmd: string) => {
             <div class="download-section">
               <div class="section-header">
                 <h4>🐋 一键命令与容器化部署</h4>
-                <p class="desc">基于官方 GitHub Container Registry (GHCR) 镜像，通过环境变量在运行时动态转义注入公钥与探针端口。</p>
+                <p class="desc">基于官方 GitHub Container Registry (GHCR) 镜像，通过环境变量在运行时动态转义注入公钥与探针端口；已配置任务持久化时自动附加 <code>-e KSTORE_KEY/KSTORE</code>（s6-overlay 全量透传容器环境变量，无需镜像适配）。</p>
               </div>
               <div class="code-block">
                 <code class="command-text">{{ dockerDeployCmd }}</code>
@@ -1200,6 +1333,10 @@ const copyCommand = (cmd: string) => {
 }
 .kmode-field input:focus { outline: none; border-color: var(--primary); }
 .kmode-error { color: #dc2626; font-size: 0.8rem; margin: 0; font-weight: 600; }
+/* --- KSTORE 密钥行：输入框 + 生成按钮同行 --- */
+.kstore-key-row { display: flex; gap: 8px; }
+.kstore-key-row input { flex: 1; min-width: 0; }
+.kstore-key-row .btn { flex-shrink: 0; white-space: nowrap; }
 .kmode-url {
   background: var(--surface-3);
   border: 1px dashed var(--border);
@@ -1248,6 +1385,7 @@ const copyCommand = (cmd: string) => {
 @media (max-width: 480px) {
   .kmode-section { margin: 12px 8px 0; }
   .kmode-options { flex-direction: column; gap: 6px; }
+  .kstore-key-row { flex-direction: column; align-items: stretch; }
 }
  .code-inline {
   background: var(--surface-3);

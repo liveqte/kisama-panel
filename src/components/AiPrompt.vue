@@ -1,6 +1,7 @@
 <!-- src/components/AiPrompt.vue
-  🎫 AI 自动化授权面板：获取临时密钥对 (GET /api/tempkey?format=short)，
-  生成临时凭证授权 Prompt（到期时间 + 连接串），供 AI 连接并管理本服务器
+  🎫 AI 自动化授权面板：先设置临时密钥有效期（默认 3 天），点「生成」才请求
+  临时密钥对 (GET /api/tempkey?format=short)，生成临时凭证授权 Prompt
+  （到期时间 + 连接串），供 AI 连接并管理本服务器
 -->
 <script setup lang="ts">
 import { ref, watch, computed } from 'vue';
@@ -98,6 +99,18 @@ const skillUrl = ref(KISAMA_SKILL_FALLBACK);
 const skillRef = ref('main');
 const skillIsFallback = computed(() => skillRef.value === 'main');
 
+// 🕒 临时密钥有效期（天）：打开弹窗先进入设置态（沿用上次选择，默认 3 天），
+// 点「生成」才发起请求——替代旧版「打开即请求 24 小时」。
+// 代理端 ttl 单位为小时、范围 1~168，这里以 0.5~7 天表述并换算
+const started = ref(false);
+const ttlDays = ref(3);
+const ttlHours = computed(() => {
+  const d = Number(ttlDays.value);
+  if (!Number.isFinite(d) || d <= 0) return 72;
+  return Math.min(168, Math.max(1, Math.round(d * 24)));
+});
+const isPresetActive = (d: number) => ttlHours.value === d * 24;
+
 const copyText = async (text: string, flag: { value: boolean }) => {
   try {
     await navigator.clipboard.writeText(text);
@@ -161,6 +174,24 @@ let loadSeq = 0;
 const isNetworkishError = (err: any): boolean =>
   /请求超时|timeout|Failed to fetch|NetworkError|Network request failed|ERR_\w+/i.test(String(err?.message || err || ''));
 
+// 💡 归一化非法/越界的输入并回显，保证发出去的 ttl 一定落在代理端 1~168 小时内
+const normalizeTtl = () => {
+  const d = Number(ttlDays.value);
+  if (!Number.isFinite(d) || d <= 0) ttlDays.value = 3;
+  else ttlDays.value = Math.min(7, Math.max(0.5, d));
+};
+
+// 🎫 用户确认有效期后才真正发起请求；backToSetup 供错误态/结果态返回设置区调整时长
+const startGenerate = () => {
+  normalizeTtl();
+  started.value = true;
+  load();
+};
+const backToSetup = () => {
+  started.value = false;
+  error.value = null;
+};
+
 const load = async () => {
   const seq = ++loadSeq;
   loading.value = true;
@@ -184,7 +215,7 @@ const load = async () => {
     //    - 其余（旧版无此端点等）→ 显式真实握手拿权威模式位（缓存命中不含模式位），非 DEBUG 补发
     let key: TempKeyResponse | null = null;
     try {
-      const first = await client.getTempKey(24);
+      const first = await client.getTempKey(ttlHours.value);
       if (seq !== loadSeq) return;
       key = first;
     } catch (firstErr: any) {
@@ -194,8 +225,8 @@ const load = async () => {
         await client.getBaseInfo();
         if (seq !== loadSeq) return;
         if (syncConnMode() !== 'debug') {
-          // tempkey 有效期内幂等（重复请求返回同一份密钥），补发安全
-          const retried = await client.getTempKey(24);
+          // tempkey 同 ttl 幂等（补发用同一 ttl，返回同一份密钥），补发安全
+          const retried = await client.getTempKey(ttlHours.value);
           if (seq !== loadSeq) return;
           key = retried;
         }
@@ -225,9 +256,14 @@ const load = async () => {
 const refresh = () => load();
 
 // 💡 必须带 immediate：本组件是异步懒加载（defineAsyncComponent），
-// 冷挂载时 visible 可能已经是 true，不含 immediate 的 watch 永远不会触发，导致窗口空白不加载
+// 冷挂载时 visible 可能已经是 true。打开弹窗只重置到「有效期设置」态（沿用上次选择），
+// 不再打开即自动请求——点「生成临时密钥」才按当前时长发起
 watch(() => props.visible, (v) => {
-  if (v) load();
+  if (v) {
+    started.value = false;
+    error.value = null;
+    loading.value = false;
+  }
 }, { immediate: true });
 </script>
 
@@ -249,7 +285,36 @@ watch(() => props.visible, (v) => {
 
         <div v-else-if="error" class="ai-error">
           <p>❌ {{ error }}</p>
-          <button class="btn primary btn-sm" @click="refresh">🔄 重试</button>
+          <div class="ai-error-actions">
+            <button class="btn primary btn-sm" @click="refresh">🔄 重试</button>
+            <button class="btn secondary btn-sm" data-ai-id="aiprompt-back-setup" @click="backToSetup">⚙ 调整有效期</button>
+          </div>
+        </div>
+
+        <!-- 🕒 设置态：先选定有效期（默认 3 天），点「生成」才发起请求 -->
+        <div v-else-if="!started" class="ai-setup">
+          <div class="ttl-row">
+            <span class="ttl-label">⏳ 临时密钥有效期</span>
+            <div class="ttl-presets">
+              <button class="btn btn-sm" :class="{ primary: isPresetActive(1) }" data-ai-id="aiprompt-ttl-1d" @click="ttlDays = 1">1 天</button>
+              <button class="btn btn-sm" :class="{ primary: isPresetActive(3) }" data-ai-id="aiprompt-ttl-3d" @click="ttlDays = 3">3 天</button>
+              <button class="btn btn-sm" :class="{ primary: isPresetActive(7) }" data-ai-id="aiprompt-ttl-7d" @click="ttlDays = 7">7 天</button>
+            </div>
+            <label class="ttl-custom">
+              <input
+                type="number"
+                class="ttl-input"
+                min="0.5"
+                max="7"
+                step="0.5"
+                v-model.number="ttlDays"
+                data-ai-id="aiprompt-ttl-input"
+              />
+              天
+            </label>
+          </div>
+          <p class="ttl-hint">范围 0.5~7 天（代理端上限 168 小时）；同参数重复请求返回同一份密钥，更换时长将作废旧密钥并重新生成（旧 Prompt/分享链接随之失效，需重新复制；ttl 变更重建需节点 agent 0.6.3+ 支持），到期自动作废。</p>
+          <button class="btn primary generate-btn" data-ai-id="aiprompt-generate" @click="startGenerate">🎫 生成临时密钥与 Prompt</button>
         </div>
 
         <div v-else-if="promptText" class="ai-body">
@@ -265,7 +330,7 @@ watch(() => props.visible, (v) => {
 
           <div class="ai-actions">
             <span class="ai-result-status">{{ connMode === 'debug' ? '🔓 DEBUG 明文模式，无需密钥，Prompt 已就绪' : '✅ 临时密钥已就绪，AI 可直接沿用下方 Prompt' }}</span>
-            <button class="btn primary btn-sm" @click="refresh">🔄 重新获取</button>
+            <button class="btn primary btn-sm" data-ai-id="aiprompt-regen" title="返回有效期设置，可调整时长后重新生成" @click="backToSetup">🔄 重新获取</button>
           </div>
 
           <textarea
@@ -372,6 +437,57 @@ watch(() => props.visible, (v) => {
   margin-bottom: 14px;
   word-break: break-word;
 }
+.ai-error-actions {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ai-setup {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 12px 0 4px;
+}
+.ttl-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.ttl-label {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--text-soft);
+}
+.ttl-presets {
+  display: flex;
+  gap: 8px;
+}
+.ttl-custom {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.85rem;
+  color: var(--muted, #64748b);
+}
+.ttl-input {
+  width: 72px;
+  padding: 6px 8px;
+  border: 1.5px solid var(--border, #e2e8f0);
+  border-radius: var(--radius-sm, 10px);
+  background: var(--surface-2);
+  color: var(--text, #1e293b);
+  font-size: 0.9rem;
+}
+.ttl-hint {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--muted, #64748b);
+}
+.generate-btn {
+  align-self: flex-start;
+}
 .ai-body {
   display: flex;
   flex-direction: column;
@@ -455,5 +571,14 @@ watch(() => props.visible, (v) => {
   gap: 12px;
   padding-top: 16px;
   border-top: 1px solid var(--border, #e2e8f0);
+}
+
+@media (max-width: 768px) {
+  .generate-btn {
+    width: 100%;
+  }
+  .ttl-row {
+    align-items: flex-start;
+  }
 }
 </style>

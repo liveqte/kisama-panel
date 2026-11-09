@@ -187,6 +187,7 @@ export interface ArgoTunnel {
   tunnel_domain: string;      // 临时隧道公网域名（含 https:// 前缀）
   port: number;               // 隧道转发的本地端口
   created_at: string;         // 创建时间（ISO8601 UTC）
+  transport?: 'quic' | 'h2';  // agent 0.6.2 additive：云边实际传输。三端不对称（js 的 GET/POST 均返回、py 端被模型过滤、java 仅 POST 返回），缺失 = 未知，不猜
 }
 export interface ArgoTunnelListResponse {
   status: string;
@@ -196,6 +197,7 @@ export interface ArgoTunnelListResponse {
 export interface ArgoCreateRequest {
   port?: number;              // 缺省时使用 agent 自身监听端口
   duplicate?: boolean;        // true 时允许同一端口重复创建
+  quic?: boolean;             // agent 0.6.2 additive：该隧道边缘传输走 QUIC（UDP/7844），缺省 false = h2（TCP/7844）；旧版 agent 静默忽略
 }
 export interface ArgoCreateResponse {
   status: string;
@@ -203,6 +205,7 @@ export interface ArgoCreateResponse {
   tunnel_domain?: string;
   port: number;
   created_at?: string;
+  transport?: 'quic' | 'h2';  // 同 ArgoTunnel.transport：仅 js/java 返回，py 端缺失
   message?: string;
 }
 export interface ArgoDeleteRequest {

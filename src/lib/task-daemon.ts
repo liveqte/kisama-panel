@@ -9,6 +9,8 @@ import { withRetry, mapWithConcurrency } from './retry';
 import { runConfigSync } from './configsync';
 import { registerConfigSyncAutoGate } from './config-sync-scheduler';
 import { getNodeBackoff, setNodeBackoff, clearNodeBackoff } from './node-backoff';
+import { mergeCronTables, mergeOnetimeTables, TASK_MERGE_AGENT_VERSION } from './task-tasks';
+import { isVersionAtLeast } from './version';
 import type { AgentNode } from '../types';
 
 interface MinimalGlobalConfig {
@@ -542,30 +544,101 @@ class TaskDaemon {
   }
 
   /**
-   * 维护单个节点：拉取一次性/定时任务并按需恢复（远端为空而本地有时回灌）。
-   * 会话客户端走 TTL 缓存；失败视为会话可能过期，丢弃缓存重新握手后立刻重试一轮。
-   * ⚠️ 任务数据流向是单向的（面板 → 节点）：本维护只做「同步核对 + 丢失恢复」，
-   * 不把节点侧清单回写面板镜像——面板展示以本地 localStorage 为准。
+   * 维护单个节点：按三分支对账节点任务（会话客户端走 TTL 缓存；
+   * 失败视为会话可能过期，丢弃缓存重新握手后立刻重试一轮）。
+   *  ① tasksPendingSync（全版本）：面板离线改动绝对优先——整表硬推本地两表，
+   *     成功后采纳回显并清标记；失败保留标记下轮重试。这是「离线编辑自动下发」的主路径。
+   *  ② agent ≥0.6.2（任务元数据行契约）：fetch 双表 → 任务 ID 感知双向合并
+   *     （同任务按修改时间戳裁决、不同任务并集、停用仓库拦截）→ 有节点侧内容差异才 POST
+   *     对应表、有镜像侧差异才 updateNode（推给节点失败的表不回写镜像，下轮重试）。
+   *     0.5.7 起节点任务持久化导致远端几乎永远非空，旧「仅全空回灌」永远轮不到——
+   *     合并分支让面板新修改的任务在该场景下也能自动下发。
+   *  ③ agent <0.6.2：现状原样——仅远端该表为空而本地非空时整表回灌（丢失恢复）。
    */
   private async maintainNode(node: AgentNode, globalConfig?: MinimalGlobalConfig): Promise<void> {
-    const fetchAndCheck = async (client: AgentClient) => {
+    const reconcile = async (client: AgentClient) => {
+      const { updateNode } = useNodes();
+      const localOt = node.onetimeTasks || [];
+      const localCt = node.cronTasks || {};
+
+      // ① 待同步硬推：离线期间的增删改是最新意图，整表下发（全版本生效）
+      if (node.tasksPendingSync) {
+        const [resOt, resCt] = await Promise.all([
+          client.setOneTimeTasks(localOt),
+          client.setCronTasks(localCt)
+        ]);
+        updateNode(node.id, {
+          onetimeTasks: resOt.tasks || localOt,
+          cronTasks: resCt.tasks || localCt,
+          tasksPendingSync: false
+        });
+        console.log(`✅ [TaskDaemon] 节点 [${node.name}] 待同步任务已整表推送（离线改动上送）`);
+        return;
+      }
+
       const [otRes, ctRes] = await Promise.all([
         client.getOneTimeTasks().catch(() => null),
         client.getCronTasks().catch(() => null)
       ]);
-      if (otRes) await this.checkOnetimeTasks(client, node, otRes.tasks || []);
-      if (ctRes) await this.checkCronTasks(client, node, ctRes.tasks || {});
+
+      // ③ 旧版 agent：维持「远端该表为空而本地非空才回灌」的旧契约
+      if (!isVersionAtLeast(node.baseinfo?.version, TASK_MERGE_AGENT_VERSION)) {
+        if (otRes) await this.restoreOnetimeIfLost(client, node, otRes.tasks || []);
+        if (ctRes) await this.restoreCronIfLost(client, node, ctRes.tasks || {});
+        return;
+      }
+
+      // ② ID 感知双向合并：先逐表裁决，再按内容差异决定 POST / updateNode
+      const ot = otRes ? mergeOnetimeTables(localOt, otRes.tasks || [], node.disabledOnetimeTasks) : null;
+      const ct = ctRes ? mergeCronTables(localCt, ctRes.tasks || {}, node.disabledCronTasks) : null;
+
+      let patch: Partial<AgentNode> = {};
+      let otPushOk = true;
+      let ctPushOk = true;
+      if (ot?.nodeChanged) {
+        try {
+          await client.setOneTimeTasks(ot.onetime);
+        } catch (e: any) {
+          otPushOk = false;
+          console.error(`❌ [TaskDaemon] 节点 [${node.name}] 启动任务合并结果推送失败:`, e?.message || e);
+        }
+      }
+      if (ct?.nodeChanged) {
+        try {
+          await client.setCronTasks(ct.cron);
+        } catch (e: any) {
+          ctPushOk = false;
+          console.error(`❌ [TaskDaemon] 节点 [${node.name}] 定时任务合并结果推送失败:`, e?.message || e);
+        }
+      }
+      // 推送成功的表才允许回写镜像（失败的留下轮重试，避免镜像先漂走）
+      if (ot?.mirrorChanged && (!ot.nodeChanged || otPushOk)) patch.onetimeTasks = ot.onetime;
+      if (ct?.mirrorChanged && (!ct.nodeChanged || ctPushOk)) patch.cronTasks = ct.cron;
+      if (Object.keys(patch).length > 0) updateNode(node.id, patch);
+
+      const stats = {
+        adopted: (ot?.adopted || 0) + (ct?.adopted || 0),
+        pushed: (ot?.pushed || 0) + (ct?.pushed || 0),
+        conflicts: (ot?.conflicts || 0) + (ct?.conflicts || 0),
+        suppressed: (ot?.suppressed || 0) + (ct?.suppressed || 0)
+      };
+      if (ot?.nodeChanged || ct?.nodeChanged || ot?.mirrorChanged || ct?.mirrorChanged) {
+        console.log(
+          `🔀 [TaskDaemon] 节点 [${node.name}] 任务双向合并：采纳远端 ${stats.adopted} 条、` +
+          `下发本地 ${stats.pushed} 条、停用拦截 ${stats.suppressed} 条、冲突按修改时间裁决 ${stats.conflicts} 条`
+        );
+      }
     };
 
     try {
       const client = await this.getClient(node, globalConfig);
-      await fetchAndCheck(client);
+      await reconcile(client);
     } catch (err: any) {
       console.warn(`[TaskDaemon] 节点 [${node.name}] 本轮维护失败 (${err?.message || err})，丢弃会话缓存重试...`);
       this.clientCache.delete(node.id);
       try {
         const freshClient = await this.getClient(node, globalConfig);
-        await fetchAndCheck(freshClient);
+        await reconcile(freshClient);
       } catch (retryErr: any) {
         this.clientCache.delete(node.id);
         console.error(`[TaskDaemon] 节点 [${node.name}] 维护请求失败:`, retryErr?.message || retryErr);
@@ -573,7 +646,8 @@ class TaskDaemon {
     }
   }
 
-  private async checkOnetimeTasks(client: AgentClient, node: AgentNode, remoteTasks: string[]) {
+  /** 旧版 agent 的丢失恢复：远端启动任务为空而本地非空 → 整表回灌 */
+  private async restoreOnetimeIfLost(client: AgentClient, node: AgentNode, remoteTasks: string[]) {
     const localTasks = node.onetimeTasks || [];
     if (remoteTasks.length === 0 && localTasks.length > 0) {
       console.log(`⚠️ [TaskDaemon] 节点 [${node.name}] 远程启动任务丢失，正在恢复...`);
@@ -586,12 +660,10 @@ class TaskDaemon {
     }
   }
 
-  private async checkCronTasks(client: AgentClient, node: AgentNode, remoteTasks: Record<string, string>) {
+  /** 旧版 agent 的丢失恢复：远端定时任务为空而本地非空 → 整表回灌 */
+  private async restoreCronIfLost(client: AgentClient, node: AgentNode, remoteTasks: Record<string, string>) {
     const localTasks = node.cronTasks || {};
-    const remoteCount = Object.keys(remoteTasks).length;
-    const localCount = Object.keys(localTasks).length;
-
-    if (remoteCount === 0 && localCount > 0) {
+    if (Object.keys(remoteTasks).length === 0 && Object.keys(localTasks).length > 0) {
       console.log(`⚠️ [TaskDaemon] 节点 [${node.name}] 远程定时任务丢失，正在恢复...`);
       try {
         await client.setCronTasks(localTasks);
