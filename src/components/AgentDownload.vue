@@ -14,6 +14,9 @@ import {
   PY_PLACEHOLDER_REGEX,
   JS_PLACEHOLDER_REGEX,
   toPythonUnicodeEscape,
+  buildJsKmodeContent,
+  buildPyKmodePrefix,
+  isValidKstoreKey,
   type AgentReleaseChannel,
   type AgentReleaseInfo
 } from '../lib/agent-source';
@@ -188,12 +191,7 @@ const kstoreEnabled = ref(false);
 const kstoreKey = ref('');   // 必填：hex(64字符) 或 std base64（解码后恰 32 字节）；agent 侧唯一密钥来源、不落盘
 const kstorePath = ref('');  // 选填：缺省 $HOME/.tmp/store.enc（off/0/none/false 为 agent 端显式关闭，面板不注入即关闭）
 
-// 密钥校验口径对齐 agent 端（fail-closed：非法即持久化关闭）；前端前置拦截，避免产出"看似启用实际无效"的部署产物
-function isValidKstoreKey(v: string): boolean {
-  if (/^[0-9a-fA-F]{64}$/.test(v)) return true;
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(v)) return false;
-  try { return atob(v).length === 32; } catch { return false; }
-}
+// 密钥校验（isValidKstoreKey）已收编至 src/lib/agent-source.ts，与热升级弹窗共用同一口径
 const kstoreInvalid = computed(() => kstoreEnabled.value && !isValidKstoreKey(kstoreKey.value.trim()));
 
 // 🎲 CSPRNG 生成 32 字节 hex 密钥（等价 agent README 口径的 openssl rand -hex 32）
@@ -236,33 +234,8 @@ watch([kstoreEnabled, kstoreKey, kstorePath], () => {
   scheduleConfigSync('agent-download-kstore');
 });
 
-// Node.js 文件头注入：剥掉源码中所有位置的 shebang（含意外粘在行中/行尾的），统一生成规范文件头
-// （shebang 必须在第 1 行，环境变量需在混淆代码执行前写入）。注意返回的是完整替换内容，不是前缀。
-// 注入条目为 KMODE+KSTORE 合并集（persistEnvEntries），js 端 KSTORE 与 KMODE 均读 process.env
-function buildJsKmodeContent(entries: { key: string; value: string }[], scriptContent: string): string {
-  if (!entries.length) return '';
-  const shebang = '#!/usr/bin/env node';
-  let body = scriptContent.replace(new RegExp('^' + shebang + '[^\\S\\n]*\\n?'), '');
-  body = body.replace(new RegExp('\\n' + shebang, 'g'), '\n');
-  body = body.replace(new RegExp('\\};\\s*' + shebang, 'g'), '};');
-  body = body.replace(/^\n+/, '');
-  const block = entries.map(e => `process.env[${JSON.stringify(e.key)}]=${JSON.stringify(e.value)};`).join('') + '\n';
-  return shebang + '\n' + block + body;
-}
-
-// Python 文件头前置；若源码以 shebang 开头则插到第一行之后（条目口径同上：KMODE+KSTORE 合并集）
-function buildPyKmodePrefix(entries: { key: string; value: string }[], scriptContent: string): string {
-  if (!entries.length) return '';
-  const block = [
-    'import os as _os',
-    ...entries.map(e => `_os.environ[${JSON.stringify(e.key)}] = ${JSON.stringify(e.value)}`)
-  ].join('\n') + '\n';
-  if (scriptContent.startsWith('#!')) {
-    const nl = scriptContent.indexOf('\n');
-    return nl === -1 ? scriptContent + '\n' + block : scriptContent.slice(0, nl + 1) + block + scriptContent.slice(nl + 1);
-  }
-  return block + scriptContent;
-}
+// Node.js / Python 文件头注入器（buildJsKmodeContent / buildPyKmodePrefix）已收编至
+// src/lib/agent-source.ts，与热升级执行器（update.ts 保留原端点配置）共用同一实现
 
 // Java / Go 定制包不再单独打包 keys/ 目录，公钥随 KMODE/KSTORE 一并写入 .env
 

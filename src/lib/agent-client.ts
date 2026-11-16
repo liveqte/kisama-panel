@@ -188,10 +188,16 @@ export interface ArgoTunnel {
   port: number;               // 隧道转发的本地端口
   created_at: string;         // 创建时间（ISO8601 UTC）
   transport?: 'quic' | 'h2';  // agent 0.6.2 additive：云边实际传输。三端不对称（js 的 GET/POST 均返回、py 端被模型过滤、java 仅 POST 返回），缺失 = 未知，不猜
+  // agent 0.6.4 additive：隧道状态三态（Agent 端判定，Panel 只展示不探测）。缺失 = 旧版 Agent，按 alive 处理，不猜
+  status?: 'alive' | 'reconnecting' | 'failed';   // alive=存活 / reconnecting=中断自动重连中 / failed=重注册亦失败（Agent 仍低频巡检）
+  last_error?: string | null;         // 最近一次失败原因（≤300 字符；java 版 null 时省略字段）
+  last_error_at?: string | null;      // 最近一次失败时间（ISO8601 UTC；java 版 null 时省略字段）
+  consecutive_failures?: number;      // 当前连续失败轮数（成功注册即清零）
+  last_registered_at?: string | null; // 最近一次成功注册时间（ISO8601 UTC；java 版 null 时省略字段）
 }
 export interface ArgoTunnelListResponse {
   status: string;
-  count: number;
+  count: number;              // 返回条目总数（含 failed/reconnecting，Agent 端不丢弃失效条目）
   tunnels: ArgoTunnel[];
 }
 export interface ArgoCreateRequest {
@@ -206,6 +212,10 @@ export interface ArgoCreateResponse {
   port: number;
   created_at?: string;
   transport?: 'quic' | 'h2';  // 同 ArgoTunnel.transport：仅 js/java 返回，py 端缺失
+  tunnel_status?: 'alive' | 'reconnecting' | 'failed';  // 0.6.4 additive：创建响应内状态字段名为 tunnel_status（避免与信封 status 撞名）
+  last_error?: string | null;
+  last_error_at?: string | null;
+  consecutive_failures?: number;
   message?: string;
 }
 export interface ArgoDeleteRequest {
@@ -1102,13 +1112,29 @@ export class AgentClient {
       clearTimeout(timeoutId);
     }
   }
-  async downloadFile(path: string): Promise<{ headers: Record<string, string>, blob: Blob }> {
+  async downloadFile(path: string, opts?: { dlEnc?: boolean }): Promise<{ headers: Record<string, string>, blob: Blob }> {
     // 🔐 0.6.1 下载加密契约 (docs/API.MD 下载加密小节): 请求带 x-dl-enc:1 opt-in, 文件
     // ≤ DOWNLOAD_ENCRYPT_MAX(缺省 4MiB) 的响应为 AES-GCM(session_key) 容器 (x-encrypted:
     // true) → 解密回原始字节; 超阈值 / 旧代理 / DEBUG 节点 → 原始字节直返。一律按
     // x-encrypted 响应头分支, 旧代理零适配。
-    const { res, data } = await this.safeFetch(`${this.baseURL}/api/file/download`,
-      { method: "POST", body: JSON.stringify({ path }), responseType: 'blob', headers: { 'x-dl-enc': '1' } });
+    // ⚠️ CORS 缺口（2026-11 真机定位）：0.5.7→最新 agent 的 Access-Control-Allow-Headers
+    //    白名单均未收录 x-dl-enc（agent.js CORS 段自 0.5.7 起未随 0.6.1 契约更新），浏览器
+    //    预检被拒 → TypeError: Failed to fetch。故加密请求遇 TypeError 时自动降级裸流重试
+    //    一次（不带该头全版本预检必过，0.6.1+ 不带 opt-in 头即返回原始字节）；调用方明确
+    //    dlEnc:false（如热升级读文件头）则直接裸流，不付一次注定失败的预检。
+    const attempt = (useEnc: boolean) => this.safeFetch(`${this.baseURL}/api/file/download`,
+      { method: "POST", body: JSON.stringify({ path }), responseType: 'blob', headers: useEnc ? { 'x-dl-enc': '1' } : {} });
+    let res, data;
+    const wantEnc = opts?.dlEnc !== false;
+    try {
+      ({ res, data } = await attempt(wantEnc));
+    } catch (err) {
+      if (wantEnc && err instanceof TypeError) {
+        ({ res, data } = await attempt(false));
+      } else {
+        throw err;
+      }
+    }
     if (!res.ok) throw new AgentAPIError(`Download failed`, res.status, data);
     const headers: Record<string, string> = {};
     res.headers.forEach((v, k) => (headers[k] = v));

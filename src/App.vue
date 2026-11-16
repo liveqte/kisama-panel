@@ -15,6 +15,7 @@ import NodeFilterSort from './components/NodeFilterSort.vue';
 //---------------------更新相关----------------------------------------
 // 💡 ✨ 1. 引入刚才编写好的全自动热升级高可用核心库
 import { executeAgentUpdate } from './lib/update';
+import type { PersistEnvEntry } from './lib/agent-source';
 import { pickProxyTunnelFor, createClientForNode, effectiveNodeDomain } from './lib/agent-client';
 import { sanitizeKeyInput } from './lib/key-normalize';
 import UpdateModal from './components/UpdateModal.vue'; // 💡 引入新组件
@@ -67,7 +68,7 @@ const handleUpdateAgent = async (nodeId: string) => {
 
 // 💡 ✨ 第 2 步：用户在高级弹窗里看完原理风险、选完文件，点击“锁定目标并启动升级”后真正执行的异步流
 // src/App.vue
-const handleExecuteUpdatePayload = async (payload: { agentType: string; primaryFile: string; secondaryFile?: string }) => {
+const handleExecuteUpdatePayload = async (payload: { agentType: string; primaryFile: string; secondaryFile?: string; persistEntries?: PersistEnvEntry[] }) => {
   if (!targetUpdateNode.value) return;
   const node = targetUpdateNode.value;
   const nodeId = node.id;

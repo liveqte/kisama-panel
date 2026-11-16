@@ -67,6 +67,7 @@ function filledValues(overrides = {}) {
   const v = baseValues()
   Object.assign(v, {
     [fieldKey('tunnel-domain', 'address')]: 'https://domain.com',
+    [fieldKey('net-reachable', 'address')]: '1.2.3.4:80',
     [fieldKey('github-dispatch', 'repo')]: 'liveqte/renew_tasks',
     [fieldKey('github-dispatch', 'workflow')]: 'ryft.yml',
     [fieldKey('github-dispatch', 'token')]: 'ghp_TESTTOKEN1234567890'
@@ -517,6 +518,32 @@ eq('仓库已有同 expr 时停用被拒（启用表不变）', blockedDisCron['
 eq('被拒时仓库原样保留', blockedDisVault['0 8 * * *'], 'old')
 ok('upsert 新增 expr 与停用仓库撞键被拒', Object.keys(upsertCronTask({}, '0 8 * * *', 'echo y', cronVault)).length === 0)
 eq('upsert 更新已存在键不受仓库约束', upsertCronTask({ '0 9 * * *': 'echo z' }, '0 9 * * *', 'echo y2', cronVault)['0 9 * * *'], 'echo y2')
+
+console.log('--- 10. 连续失败次数（N 次连续才触发，无成功才触发） ---')
+// 默认仍是单次判定（旧脚本字符串不变，兼容老模板）
+const defaultThresholdScript = render([{ conditions: ['tunnel-domain'], actions: ['log-line'] }], filledValues()).script
+ok('默认 failThreshold=1 不声明状态机', !defaultThresholdScript.includes('consecutive_threshold') && !defaultThresholdScript.includes('kisama_csp_'))
+const netThresholdN = filledValues({ [fieldKey('net-reachable', 'failThreshold')]: 3 })
+const netThresholdScript = render([{ conditions: ['net-reachable'], actions: ['log-line'] }], netThresholdN).script
+ok('net-reachable N=3 生成状态机调用', /consecutive_threshold "\$CSP_STATE_FILE_net_0" "\$CSP_THRESHOLD_net_0" '__net_probe_0'/.test(netThresholdScript))
+ok('net-reachable N=3 状态文件按单元命名', netThresholdScript.includes('kisama_csp_net_0.txt') && netThresholdScript.includes("CSP_THRESHOLD_net_0='3'"))
+const tunnelThresholdN = filledValues({ [fieldKey('tunnel-domain', 'failThreshold')]: 3 })
+const tunnelThresholdScript = render([{ conditions: ['tunnel-domain'], actions: ['log-line'] }], tunnelThresholdN).script
+ok('tunnel-domain N=3 生成状态机调用', /consecutive_threshold "\$CSP_STATE_FILE_tunnel_0" "\$CSP_THRESHOLD_tunnel_0" '__tunnel_probe_0'/.test(tunnelThresholdScript))
+ok('tunnel-domain 异常时触发走翻转包装', tunnelThresholdScript.includes('__tunnel_probe_0()') && tunnelThresholdScript.includes('! tunnel_domain_healthy_0'))
+// sh -n 语法检查（N>1 的脚本亦须可解析）
+const cspDir = mkdtempSync(join(tmpdir(), 'kisama-csp-'))
+for (const [name, script] of [['csp-net.sh', netThresholdScript], ['csp-tunnel.sh', tunnelThresholdScript]]) {
+  const file = join(cspDir, name)
+  writeFileSync(file, script, 'utf8')
+  try {
+    execFileSync(shBin, ['-n', file], { stdio: 'pipe' })
+    ok(`sh -n ${name}`, true)
+  } catch (err) {
+    ok(`sh -n ${name}`, false, String(err.stderr || err.message).trim())
+  }
+}
+rmSync(cspDir, { recursive: true, force: true })
 
 console.log('--- 11. 面板提示不得进入脚本注释 ---')
 const badHeaderResult = render([{ conditions: ['tunnel-domain'], actions: ['log-line'] }], filledValues({ [fieldKey('tunnel-domain', 'headers')]: 'oops-no-colon' }))

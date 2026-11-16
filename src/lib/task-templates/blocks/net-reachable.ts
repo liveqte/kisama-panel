@@ -7,10 +7,15 @@
 //   写了协议（http/https）→ 发请求看能否拿到响应（退出码非 0 即视为不可达）
 //   只写 host:port        → 只判端口连通性，不假设协议（避免用错协议得出错误结论）
 //
+// 「连续失败 N 次才触发」：阈值 failThreshold（默认 1 = 单次失败即触发）；
+// N>1 时走公共状态机（shell.ts consecutiveThresholdCall）计数，状态落在节点本地文件
+// （跨任务运行持久化，中间出现一次成功即清零，连续失败 N 次才触发）。
+//
 // ⚠️ 探针函数已参数化（模式/URL/host/port/超时）：同一个块出现在多个执行单元时靠实参区分。
 
 import type { BlockDecl } from '../types'
 import { parseEndpoint } from '../../endpoint'
+import { consecutiveThresholdCall } from '../shell'
 
 /** 由解析结果生成探测函数源码。导出以便单测直接校验生成的 shell 片段 */
 export function buildReachableFunction(): string {
@@ -92,6 +97,16 @@ export const netReachable: BlockDecl = {
       max: 60,
       width: 'quarter',
       hint: '连接超时；穿透受限的网络建议 5-10 秒'
+    },
+    {
+      key: 'failThreshold',
+      label: '连续失败次数',
+      type: 'number',
+      default: 1,
+      min: 1,
+      max: 100,
+      width: 'quarter',
+      hint: '连续失败 N 次（中间无一次成功）才触发；1 次 = 单次失败即触发（默认）'
     }
   ],
   render(ctx) {
@@ -103,11 +118,15 @@ export const netReachable: BlockDecl = {
     }
     const ep = parsed.endpoint
     const timeout = Math.min(Math.max(ctx.n('timeout') || 3, 1), 60)
+    // ctx.n 对缺失字段回落 0；阈值必须先取原始字符串，空串回落默认 1
+    const rawThreshold = ctx.v('failThreshold')
+    const threshold = rawThreshold === '' ? 1 : Math.min(Math.max(Number(rawThreshold) || 1, 1), 100)
+    const unreachable = ctx.v('when') !== 'reachable'
 
     ctx.declare('target_reachable', buildReachableFunction())
     // 探测链上的工具都是「有则用」，缺一个不该让整条任务失败
     ctx.softRequires(['curl', 'wget', 'nc', 'bash'])
-    ctx.scriptNote(`连通性探测目标：${ep.authority}（${ep.mode === 'http' ? `${ep.scheme.toUpperCase()} 请求` : '纯 TCP 端口'}）`)
+    ctx.scriptNote(`连通性探测目标：${ep.authority}（${ep.mode === 'http' ? `${ep.scheme.toUpperCase()} 请求` : '纯 TCP 端口'}${threshold > 1 ? `，连续失败 ${threshold} 次才触发` : '，单次失败即触发'}）`)
 
     // 变量带执行单元后缀，多个单元引用同一块时互不覆盖
     const set = (base: string, value: string) => `${ctx.varName(base)}=${ctx.sh(value)}`
@@ -131,6 +150,21 @@ export const netReachable: BlockDecl = {
       `"$${ctx.varName('NET_TIMEOUT')}"`
     ].join(' ')
 
-    return ctx.v('when') === 'reachable' ? call : `! ${call}`
+    // 「触发侧」表达式：不可达=「! call」，可达=「call」
+    const probeExpr = unreachable ? `! ${call}` : call
+    if (threshold <= 1) {
+      return probeExpr
+    }
+    // N>1：生成无参包装函数（变量在生成期写死，状态机负责计数），条件表达式为状态机调用
+    const wrapper = `__net_probe_${ctx.unit || '0'}() {
+  ${probeExpr}
+}`
+    ctx.declare(`net-reachable:csp-probe:${ctx.unit}`, wrapper)
+    return consecutiveThresholdCall(ctx, {
+      slug: 'net',
+      threshold,
+      probeFn: `__net_probe_${ctx.unit || '0'}`,
+      label: `网络连通性 ${ep.authority}（${unreachable ? '不可达' : '可达'}）`
+    })
   }
 }

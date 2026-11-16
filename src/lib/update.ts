@@ -14,7 +14,11 @@ import {
   resolveSourceRef,
   PY_PLACEHOLDER_REGEX,
   JS_PLACEHOLDER_REGEX,
-  toPythonUnicodeEscape
+  toPythonUnicodeEscape,
+  extractPersistEnvEntries,
+  buildJsKmodeContent,
+  buildPyKmodePrefix,
+  type PersistEnvEntry
 } from './agent-source';
 
 // ==================== 配置与常量定义 ====================
@@ -23,6 +27,43 @@ import {
 //    全部远端源码拉取统一 30s 超时，避免 UI 永远停在"正在获取云端最新源码轨道..."
 // （signal 不可跨请求复用——一次 abort 即永久失效——故每个 fetch 现场创建）
 const SRC_FETCH_TIMEOUT_MS = 30_000;
+
+// 🔁 保留原端点配置：注入块固定紧跟 shebang 落在文件最头部（部署注入器行为），读 16KB 足以覆盖全部注入行
+const HEAD_EXTRACT_BYTES = 16 * 1024;
+
+/**
+ * 读取远端原主文件头部并提取历史部署注入的 KMODE/KSTORE 环境变量条目。
+ * 供热升级弹窗预览/编辑（展示解析结果）与执行器自动兜底共用；失败直接抛错，由调用方决定提示与兜底。
+ * 走 dlEnc:false 裸流：x-dl-enc 不在任何已部署 agent 的 CORS 白名单里（0.5.7→最新），带它预检必挂；
+ * 裸流下载 0.5.7 起契约一致（POST {path} → octet-stream），全版本兼容。
+ */
+export async function readRemotePersistEntries(client: AgentClient, primaryFile: string): Promise<PersistEnvEntry[]> {
+  const { blob } = await client.downloadFile(primaryFile, { dlEnc: false });
+  const head = await blob.slice(0, HEAD_EXTRACT_BYTES).text();
+  return extractPersistEnvEntries(head);
+}
+
+/**
+ * 执行器自动兜底路径：读取失败不阻断升级（原文件可能已不存在即全新部署，或链路瞬时异常），
+ * 按无配置处理并走状态行提示。面板显式传入 persistEntries 时不经过本函数。
+ */
+async function readPrevPersistEntries(
+  client: AgentClient,
+  primaryFile: string,
+  onStatusChange?: (status: string, payload?: UpdateProgressPayload) => void
+): Promise<PersistEnvEntry[]> {
+  try {
+    onStatusChange?.('正在读取原主文件头，提取节点现有 KMODE/KSTORE 配置...');
+    const entries = await readRemotePersistEntries(client, primaryFile);
+    onStatusChange?.(entries.length
+      ? `已提取原节点配置 ${entries.length} 项（${entries.map(e => e.key).join(' / ')}），将原样写入新版本文件头`
+      : '原文件头未发现 KMODE/KSTORE 注入（环境变量型部署或未启用），无需保留');
+    return entries;
+  } catch {
+    onStatusChange?.('⚠️ 原主文件读取失败，跳过配置保留（若该节点为文件头注入型部署，升级后需重新配置 KMODE/KSTORE）');
+    return [];
+  }
+}
 
 export type AgentType = 'nodejs' | 'python' | 'go' | 'java' | 'unknown';
 
@@ -37,7 +78,7 @@ export type UpdateProgressPayload = UploadProgressPayload;
 export async function executeAgentUpdate(
   client: AgentClient,
   globalConfig: { ecdsaPublicKey?: string; eciesPublicKey?: string; ecdsaPrivateKey?: string; eciesPrivateKey?: string },
-  options: { agentType: string; primaryFile: string; secondaryFile?: string }, 
+  options: { agentType: string; primaryFile: string; secondaryFile?: string; persistEntries?: PersistEnvEntry[] },
   onStatusChange?: (status: string, payload?: UpdateProgressPayload) => void
 ): Promise<boolean> {
   
@@ -62,6 +103,19 @@ export async function executeAgentUpdate(
   onStatusChange?.(`源码轨道：${sourceLabel}`);
 
   const agentType = options.agentType;
+  // 🔁 原端点配置保留（仅 Node/Python 文件头注入轨道）：优先用热升级面板编辑后的变量集
+  //    （面板未传——旧调用方或弹窗读取失败——时回退自动提取远端原文件头）
+  const headerInjectTrack = agentType === 'nodejs' || agentType === 'python';
+  const persistEntries = !headerInjectTrack
+    ? []
+    : options.persistEntries !== undefined
+      ? options.persistEntries
+      : await readPrevPersistEntries(client, options.primaryFile, onStatusChange);
+  if (headerInjectTrack && options.persistEntries !== undefined) {
+    onStatusChange?.(persistEntries.length
+      ? `按升级面板配置写入 ${persistEntries.length} 项环境变量（${persistEntries.map(e => e.key).join(' / ')}）`
+      : '升级面板未保留任何注入变量，跳过文件头注入');
+  }
   switch (agentType) {
     case 'nodejs': {
       onStatusChange?.(`Node.js 轨道：正在编译打包并准备推送至远端目标位置...`);
@@ -74,6 +128,10 @@ export async function executeAgentUpdate(
 
       jsContent = jsContent.replace(JS_PLACEHOLDER_REGEX.ECDSA, JSON.stringify(ecdsaPublicKey));
       jsContent = jsContent.replace(JS_PLACEHOLDER_REGEX.ECIES, JSON.stringify(eciesPublicKey));
+
+      // 🔁 原端点配置保留：把 KMODE/KSTORE 环境变量写回新版本文件头（升级面板编辑值或自动提取）
+      const jsInjected = buildJsKmodeContent(persistEntries, jsContent);
+      if (jsInjected) jsContent = jsInjected;
 
       const jsBlob = new Blob([jsContent], { type: 'text/javascript' });
       const pkgBlob = new Blob([pkgContent], { type: 'application/json' });
@@ -104,6 +162,10 @@ export async function executeAgentUpdate(
       
       pyContent = pyContent.replace(PY_PLACEHOLDER_REGEX.ECDSA, `or codecs.decode('${unicodeEcdsa}', 'unicode_escape')`);
       pyContent = pyContent.replace(PY_PLACEHOLDER_REGEX.ECIES, `or codecs.decode('${unicodeEcies}', 'unicode_escape')`);
+
+      // 🔁 原端点配置保留：把 KMODE/KSTORE 环境变量写回新版本文件头（升级面板编辑值或自动提取）
+      const pyInjected = buildPyKmodePrefix(persistEntries, pyContent);
+      if (pyInjected) pyContent = pyInjected;
 
       const pyBlob = new Blob([pyContent], { type: 'text/x-python' });
       const reqBlob = new Blob([reqContent], { type: 'text/plain' });

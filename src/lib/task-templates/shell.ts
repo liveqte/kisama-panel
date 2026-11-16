@@ -4,6 +4,90 @@
 
 import type { RenderCtx, ShellEscape } from './types'
 
+/**
+ * 「连续 N 次判定」公共状态机（无后缀全局函数）：让条件块的单次判定带防抖——
+ * 「中间出现一次反侧结果就清零，触发侧连续出现 N 次才成立」。
+ *
+ * 形态：
+ *   consecutive_threshold "$<stateVar>" "$<thresholdVar>" '<probeFn>' '<label>'
+ *
+ * - 探测函数名是生成期写死的字面量（不 eval、不动态查表）；
+ * - 状态落在节点本地状态文件，跨任务运行持久化（与 Argo 隧道连续失败计数同理）；
+ * - ⚠️ 单次探测必须在执行之前捕获 `$?`：状态机先 `_csp_rc=$?`，再依据该返回值计数。
+ *    不能 `if "$probe"; then ...; fi` 跑探测后再用 `$?`——`if` 已把探测结果消费掉，
+ *    回到`$?`变成了`if` 自身的退出码（恒 0），计数恒走“成功路径”导致触发永不成立。
+ */
+export function consecutiveThresholdFunction(): string {
+  return `consecutive_threshold() {
+  _csp_state="$1"
+  _csp_threshold="$2"
+  _csp_probe="$3"
+  _csp_label="$4"
+  mkdir -p "$(dirname "$_csp_state")" 2>/dev/null
+  _csp_prev="0"
+  if [ -r "$_csp_state" ]; then
+    _csp_prev=$(cat "$_csp_state" 2>/dev/null)
+  fi
+  case "$_csp_prev" in ''|*[!0-9]*) _csp_prev=0 ;; esac
+  # 单次探测（生成期写死的无参函数名）；找不到时视为触发侧信号
+  if command -v "$_csp_probe" >/dev/null 2>&1; then
+    "$_csp_probe"
+    _csp_rc=$?
+  else
+    _csp_rc=0
+  fi
+  if [ "$_csp_rc" -eq 0 ]; then
+    _csp_count=$((_csp_prev + 1))
+    printf '%s' "$_csp_count" > "$_csp_state"
+    if [ "$_csp_count" -ge "$_csp_threshold" ]; then
+      echo "[$(date '+%F %T')] $_csp_label: 连续 $_csp_count/$_csp_threshold 次，已达阈值" >&2
+    else
+      echo "[$(date '+%F %T')] $_csp_label: 连续 $_csp_count/$_csp_threshold 次（未达阈值）" >&2
+    fi
+    [ "$_csp_count" -ge "$_csp_threshold" ]
+    return $?
+  fi
+  printf '%s' "0" > "$_csp_state"
+  echo "[$(date '+%F %T')] $_csp_label: 本次反侧结果，连续计数清零" >&2
+  return 1
+}`
+}
+
+/** RenderCtx 包装：声明全局状态机（`consecutive_threshold`，幂等、无单元后缀）。 */
+export function declareConsecutiveThreshold(ctx: RenderCtx): void {
+  ctx.declare('consecutive_threshold', consecutiveThresholdFunction())
+}
+
+export interface ConsecutiveThresholdVars {
+  state: string
+  thresholdVar: string
+}
+
+export function consecutiveThresholdVars(ctx: RenderCtx, slug: string, threshold: number): ConsecutiveThresholdVars {
+  const stateVar = ctx.varName(`CSP_STATE_FILE_${slug}`)
+  const thresholdVar = ctx.varName(`CSP_THRESHOLD_${slug}`)
+  const name = `kisama_csp_${slug}_${ctx.unit || '0'}.txt`
+  ctx.declare(
+    `consecutive-threshold:vars:${slug}:${ctx.unit}`,
+    [
+      `${stateVar}="\${TMPDIR:-/tmp}/${name}"`,
+      `${thresholdVar}='${Math.max(1, Math.floor(threshold))}'`
+    ].join('\n')
+  )
+  ctx.scriptNote(`连续计数状态在节点本地 ${name}（触发侧连续 N 次才成立，中间出现反侧一次清零）`)
+  return { state: stateVar, thresholdVar }
+}
+
+/**
+ * 把探测包装成带阈值的条件表达式（阈值须 >1）。
+ * `probeFn` 是生成期写死的函数名（不接受自由文本）。
+ */
+export function consecutiveThresholdCall(ctx: RenderCtx, opts: { slug: string; threshold: number; probeFn: string; label: string }): string {
+  declareConsecutiveThreshold(ctx)
+  const { state, thresholdVar } = consecutiveThresholdVars(ctx, opts.slug, opts.threshold)
+  return `consecutive_threshold "$${state}" "$${thresholdVar}" '${opts.probeFn}' '${opts.label}'`
+}
+
 export const SHELL_ESCAPE: ShellEscape = {
   /** 单引号包裹 + 内部 ' → '\'' ，POSIX sh / bash / dash 通用 */
   sh(value: string): string {

@@ -117,12 +117,16 @@ const handleCreate = async () => {
 
 const handleDelete = async (t: ArgoTunnel) => {
   if (deletingDomains.value.has(t.tunnel_domain)) return;
+  // 失效隧道保留删除能力（仅能从列表移除条目），确认框追加当前不可用提示
+  const failedHint = statusOf(t) === 'failed'
+    ? '\n\n⚠️ 注意：该隧道当前已失效（域名不可用），删除仅会从列表移除条目。'
+    : '';
   if (!(await confirmDialog({
     title: '删除隧道',
     message: `域名: ${t.tunnel_domain}
 端口: ${t.port}
 
-删除后该公网域名将立即失效，且不可恢复。`,
+删除后该公网域名将立即失效，且不可恢复。${failedHint}`,
     danger: true,
   }))) return;
   deletingDomains.value.add(t.tunnel_domain);
@@ -160,6 +164,25 @@ const formatTime = (iso: string): string => {
   } catch {
     return iso;
   }
+};
+
+// 🛡️ 状态透明（0.6.4 additive）：Agent 端判定三态，Panel 只展示不探测；旧版 Agent 无 status 字段按 alive 处理（不显示徽）
+const statusOf = (t: ArgoTunnel): 'alive' | 'reconnecting' | 'failed' => t.status ?? 'alive';
+const statusBadge = (t: ArgoTunnel): { text: string; cls: string; title: string } => {
+  const s = statusOf(t);
+  if (s === 'failed') {
+    const err = t.last_error ? `最近失败：${t.last_error}` : '最近失败：未知';
+    const at = t.last_error_at ? `（${formatTime(t.last_error_at)}）` : '';
+    return { text: '❌ 已失效', cls: 'failed', title: `${err}${at}；Agent 仍在低频巡检，恢复后自动转回存活` };
+  }
+  if (s === 'reconnecting') {
+    return {
+      text: `⏳ 重连中（连续失败 ${t.consecutive_failures ?? 0} 次）`,
+      cls: 'reconnecting',
+      title: t.last_error ? `最近失败：${t.last_error}` : '隧道中断，Agent 正在自动重连',
+    };
+  }
+  return { text: '✅ 存活', cls: 'alive', title: '隧道存活' };
 };
 
 watch(() => props.visible, (v) => {
@@ -258,17 +281,28 @@ watch(() => props.visible, (v) => {
             </div>
 
             <div v-else class="tunnel-list">
-              <div v-for="t in tunnels" :key="`${t.tunnel_domain}-${t.port}`" class="tunnel-item">
+              <div
+                v-for="t in tunnels"
+                :key="`${t.tunnel_domain}-${t.port}`"
+                class="tunnel-item"
+                :class="{ 'is-failed': statusOf(t) === 'failed', 'is-reconnecting': statusOf(t) === 'reconnecting' }"
+              >
                 <div class="tunnel-info">
                   <a :href="t.tunnel_domain" target="_blank" rel="noopener" class="tunnel-domain" :title="t.tunnel_domain">
                     🔗 {{ t.tunnel_domain }}
                   </a>
                   <div class="tunnel-meta">
+                    <span v-if="t.status" class="status-badge" :class="statusBadge(t).cls" :title="statusBadge(t).title">
+                      {{ statusBadge(t).text }}
+                    </span>
                     <span class="port-chip">端口 {{ t.port }}</span>
                     <span v-if="t.transport" class="port-chip transport-chip" :class="t.transport">
                       {{ t.transport === 'quic' ? '⚡ QUIC' : 'H2' }}
                     </span>
                     <span class="time-chip">🕒 {{ formatTime(t.created_at) }}</span>
+                    <span v-if="statusOf(t) !== 'alive' && t.last_error_at" class="time-chip" :title="t.last_error || ''">
+                      ⚠️ {{ formatTime(t.last_error_at) }}
+                    </span>
                   </div>
                 </div>
                 <div class="tunnel-actions">
@@ -545,5 +579,50 @@ watch(() => props.visible, (v) => {
 .transport-chip.quic {
   color: var(--primary, #2563eb);
   border-color: var(--primary, #2563eb);
+}
+/* 🛡️ 状态徽（0.6.4 additive）：Agent 端判定三态，Panel 只展示 */
+.status-badge {
+  font-size: 0.75rem;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border, #e2e8f0);
+  background: var(--surface-3);
+  white-space: nowrap;
+}
+.status-badge.alive {
+  color: var(--chip-online-text, #065f46);
+  border-color: var(--chip-online-border, #a7f3d0);
+  background: var(--chip-online-bg, #ecfdf5);
+}
+.status-badge.reconnecting {
+  color: var(--warning, #d97706);
+  border-color: var(--warning, #f59e0b);
+  background: transparent;
+}
+.status-badge.failed {
+  color: var(--danger, #ef4444);
+  border-color: var(--chip-offline-border, #fecaca);
+  background: var(--chip-offline-bg, #fef2f2);
+}
+/* 失效条目灰显：域名与芯片去饱和，复制/删除仍可用 */
+.tunnel-item.is-failed {
+  opacity: 0.72;
+  border-color: var(--chip-offline-border, #fecaca);
+  background: var(--chip-offline-bg, #fef2f2);
+}
+.tunnel-item.is-failed .tunnel-domain {
+  color: var(--muted, #64748b);
+}
+.tunnel-item.is-failed .port-chip,
+.tunnel-item.is-failed .time-chip {
+  color: var(--muted, #64748b);
+}
+.tunnel-item.is-failed .transport-chip.quic {
+  color: var(--muted, #64748b);
+  border-color: var(--border, #e2e8f0);
+}
+/* 重连中条目：琥珀色边框提示，不灰显 */
+.tunnel-item.is-reconnecting {
+  border-color: var(--warning, #f59e0b);
 }
 </style>

@@ -3,7 +3,8 @@ import { ref, shallowRef, watch, computed, onMounted } from 'vue';
 import DialogModal from './DialogModal.vue';
 import { AgentClient, createClientForNode, BASEINFO_TRUST_TTL_MS } from '../lib/agent-client';
 import { getVersionSuffix, isVersionGreater } from '../lib/version';
-import { isSourceConfigInvalid, readAgentSourceConfig, resolveSourceRef } from '../lib/agent-source';
+import { isSourceConfigInvalid, readAgentSourceConfig, resolveSourceRef, PERSIST_ENV_KEYS, isValidKstoreKey, type PersistEnvEntry } from '../lib/agent-source';
+import { readRemotePersistEntries } from '../lib/update';
 import { useDirPicker } from '../composables/useDirPicker';
 import { useToast } from '../composables/useToast';
 
@@ -19,7 +20,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'update:visible', value: boolean): void;
-  (e: 'confirm', payload: { agentType: string; primaryFile: string; secondaryFile?: string }): void;
+  (e: 'confirm', payload: { agentType: string; primaryFile: string; secondaryFile?: string; persistEntries?: PersistEnvEntry[] }): void;
   (e: 'cancel'): void;
 }>();
 
@@ -229,6 +230,83 @@ const isFileCompliantWithTrack = (filename: string): boolean => {
   }
 };
 
+// ==================== 🔑 节点现有环境变量（KMODE/KSTORE）解析与编辑 ====================
+// 升级前解析原主文件头注入的部署配置供预览/编辑；启动升级时按面板当前内容写回新版本文件头。
+// 只呈现节点上实际存在的配置——不读面板侧 Agent 下载设置，避免面板当前改动污染其他节点。
+const persistRows = ref<PersistEnvEntry[]>([]);
+const persistLoading = ref(false);
+const persistError = ref('');
+const persistTouched = ref(false); // 用户增删过行：读取失败时区分「用户显式配置」与「未读到、升级时自动重试」
+const newPersistKey = ref('');
+const newPersistValue = ref('');
+
+const headerInjectTrack = computed(() => detectedType.value === 'nodejs' || detectedType.value === 'python');
+const availablePersistKeys = computed(() => PERSIST_ENV_KEYS.filter(k => !persistRows.value.some(r => r.key === k)));
+const invalidKstoreKeyRow = computed(() =>
+  persistRows.value.some(r => r.key === 'KSTORE_KEY' && r.value.trim() !== '' && !isValidKstoreKey(r.value.trim()))
+);
+
+const refreshPersistEntries = async () => {
+  const file = selectedPrimaryFile.value;
+  if (!props.visible || !headerInjectTrack.value || !file) return;
+  persistLoading.value = true;
+  persistError.value = '';
+  try {
+    if (!envClient.value) {
+      // 环境探测未建立会话（探针阶段失败）时补握手，口径同 openRemoteFilePicker 的补握手
+      envClient.value = createClientForNode(props.node, props.globalConfig);
+      await envClient.value.getBaseInfo({ maxAgeMs: BASEINFO_TRUST_TTL_MS });
+    }
+    const entries = await readRemotePersistEntries(envClient.value, file);
+    if (selectedPrimaryFile.value !== file) return; // 读取期间主文件已被切换：结果作废，交给最新一轮
+    persistRows.value = entries.map(e => ({ ...e }));
+    persistTouched.value = false;
+  } catch (err: any) {
+    if (selectedPrimaryFile.value !== file) return;
+    persistError.value = err?.message || String(err);
+    persistRows.value = [];
+    persistTouched.value = false;
+  } finally {
+    if (selectedPrimaryFile.value === file) persistLoading.value = false;
+  }
+};
+
+// 主文件/轨道变化后自动重新解析（600ms 防抖：手动输入文件名的逐字符敲击只触发最后一次）
+let persistProbeTimer: ReturnType<typeof setTimeout> | null = null;
+watch([detectedType, selectedPrimaryFile], () => {
+  if (persistProbeTimer) { clearTimeout(persistProbeTimer); persistProbeTimer = null; }
+  persistRows.value = [];
+  persistError.value = '';
+  persistTouched.value = false;
+  if (!headerInjectTrack.value || !selectedPrimaryFile.value) return;
+  persistLoading.value = true;
+  persistProbeTimer = setTimeout(() => { persistProbeTimer = null; refreshPersistEntries(); }, 600);
+});
+
+const addPersistRow = () => {
+  const key = newPersistKey.value;
+  const value = newPersistValue.value.trim();
+  if (!key || !value || persistRows.value.some(r => r.key === key)) return;
+  persistRows.value.push({ key, value });
+  persistTouched.value = true;
+  newPersistKey.value = '';
+  newPersistValue.value = '';
+};
+
+const removePersistRow = (idx: number) => {
+  persistRows.value.splice(idx, 1);
+  persistTouched.value = true;
+};
+
+/** 组装确认载荷的注入集：清空值的行 = 不再注入该变量；读取失败且用户未增删过行时传 undefined（执行器升级时自动重试提取） */
+const buildConfirmPersistEntries = (): PersistEnvEntry[] | undefined => {
+  if (!headerInjectTrack.value) return undefined;
+  if (!persistTouched.value && persistError.value) return undefined;
+  return persistRows.value
+    .map(r => ({ key: r.key, value: r.value.trim() }))
+    .filter(r => r.value !== '');
+};
+
 const handlePickerItemClick = async (item: any) => {
   // 💡 ✨ 使用规范的 isDirectory 刚性判定
   if (isDirectory(item)) {
@@ -284,11 +362,16 @@ const handleConfirm = () => {
     showToast('请先指定需要覆盖的核心主文件名！', 'info');
     return;
   }
-  
+  if (invalidKstoreKeyRow.value) {
+    showToast('⛔ KSTORE_KEY 格式非法（需 64 位 hex 或解码后恰 32 字节的 base64），请修正后再启动升级！', 'error');
+    return;
+  }
+
   emit('confirm', {
     agentType: detectedType.value,
     primaryFile: selectedPrimaryFile.value,
-    secondaryFile: selectedSecondaryFile.value || undefined
+    secondaryFile: selectedSecondaryFile.value || undefined,
+    persistEntries: buildConfirmPersistEntries()
   });
   emit('update:visible', false);
 };
@@ -401,6 +484,58 @@ const handleCancel = () => {
         <p class="input-hint">
           * 约束策略：{{ detectedType === 'nodejs' ? '约束指定为 *.js 核心脚本' : detectedType === 'python' ? '约束指定为 *.py 核心脚本' : detectedType === 'go' ? '核心可执行文件通常无扩展名' : detectedType === 'java' ? '刚性指定为 *.jar 字节码包' : '请手动输入或选择文件名' }}。
         </p>
+      </div>
+
+      <!-- 🔑 节点现有环境变量（KMODE/KSTORE）：解析原文件头 → 面板可编辑 → 升级时按当前内容写回新版本文件头 -->
+      <div v-if="headerInjectTrack && !isLoading" class="persist-zone" data-ai-id="ai-update-persist" :class="{ locked: sameVersion }">
+        <h4>🔑 节点现有环境变量（KMODE / KSTORE）</h4>
+        <p class="persist-hint">
+          已自动解析原主文件头注入的部署配置：可直接修改值、删除或新增变量，启动升级时按下方内容写入新版本文件头（清空值或删除该行 = 升级后不再注入该变量）。
+        </p>
+        <div v-if="persistLoading" class="loading-bar">
+          <span class="spinner">⏳</span> 正在读取原主文件头并解析注入配置...
+        </div>
+        <template v-else>
+          <div v-if="persistError" class="persist-error">
+            ⚠️ 原主文件头读取失败：{{ persistError }}（未手动配置时，启动升级会自动重试提取）
+          </div>
+          <div v-else-if="persistRows.length === 0" class="persist-empty">
+            原文件头未解析到注入配置（服务环境变量型部署或未启用 KMODE/KSTORE），默认不注入；需要可手动添加。
+          </div>
+          <div v-else class="persist-list" data-ai-id="ai-update-persist-list">
+            <div
+              v-for="(row, idx) in persistRows"
+              :key="row.key"
+              class="persist-row"
+              :data-ai-item="idx + 1"
+              :data-ai-label="row.key"
+            >
+              <span class="persist-key" :title="row.key">{{ row.key }}</span>
+              <input
+                v-model="row.value"
+                type="text"
+                class="persist-value"
+                :class="{ invalid: row.key === 'KSTORE_KEY' && row.value.trim() !== '' && !isValidKstoreKey(row.value.trim()) }"
+                data-ai-id="ai-update-persist-value"
+                :placeholder="row.key === 'KSTORE_KEY' ? '64 位 hex 或解码后 32 字节的 base64' : '变量值'"
+                :disabled="sameVersion"
+              />
+              <button type="button" class="persist-del" data-ai-id="ai-update-persist-row-del" title="删除该变量（升级后不再注入）" :disabled="sameVersion" @click="removePersistRow(idx)">🗑</button>
+            </div>
+          </div>
+          <p v-if="invalidKstoreKeyRow" class="persist-warn">
+            ⚠️ KSTORE_KEY 格式非法（需 64 位 hex 或解码后恰 32 字节的 base64），修正前无法启动升级。
+          </p>
+        </template>
+        <div class="persist-add-row">
+          <select v-model="newPersistKey" class="persist-add-key" data-ai-id="ai-update-persist-add-key" :disabled="sameVersion || availablePersistKeys.length === 0">
+            <option value="" disabled>选择变量名...</option>
+            <option v-for="k in availablePersistKeys" :key="k" :value="k">{{ k }}</option>
+          </select>
+          <input v-model="newPersistValue" type="text" class="persist-add-value" data-ai-id="ai-update-persist-add-value" placeholder="变量值（必填）" :disabled="sameVersion" @keyup.enter="addPersistRow" />
+          <button type="button" class="persist-add-btn" data-ai-id="ai-update-persist-add" :disabled="sameVersion || !newPersistKey || !newPersistValue.trim()" @click="addPersistRow">➕ 添加</button>
+          <button type="button" class="persist-reread" data-ai-id="ai-update-persist-reread" :disabled="sameVersion || persistLoading" @click="refreshPersistEntries">🔄 重新解析</button>
+        </div>
       </div>
 
       <hr class="panel-divider" />
@@ -520,6 +655,39 @@ const handleCancel = () => {
 .custom-select:focus, .custom-input:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1); }
 .input-hint { font-size: 0.75rem; color: var(--muted); margin-top: 6px; font-style: italic; }
 .readonly-style { background-color: var(--surface-2); cursor: not-allowed; border-style: dashed; }
+
+/* 🔑 节点现有环境变量（KMODE/KSTORE）编辑区：解析原文件头 → 可编辑 → 升级写回 */
+.persist-zone { padding: 12px 14px; border-radius: 12px; border: 1px dashed var(--border-strong); background: var(--surface-2); }
+.persist-zone.locked { opacity: .6; pointer-events: none; }
+.persist-zone h4 { font-size: 0.95rem; font-weight: 600; margin-bottom: 6px; color: var(--text); }
+.persist-hint { font-size: 0.75rem; color: var(--muted); margin: 0 0 10px; line-height: 1.5; }
+.persist-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
+.persist-row { display: flex; align-items: center; gap: 8px; }
+.persist-key { flex: 0 0 96px; padding: 6px 8px; border-radius: 6px; background: var(--surface-3); border: 1px solid var(--border); font-family: monospace; font-size: 0.78rem; font-weight: 700; color: var(--text-soft); text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.persist-value { flex: 1; min-width: 0; padding: 7px 10px; border-radius: 6px; border: 1.5px solid var(--border-strong); background: var(--btn-bg); color: var(--text); font-size: 0.85rem; font-family: monospace; outline: none; transition: border-color 0.2s; }
+.persist-value:focus { border-color: var(--primary); }
+.persist-value.invalid { border-color: var(--danger); }
+.persist-del { flex-shrink: 0; width: 32px; height: 32px; border-radius: 6px; border: 1px solid var(--border-strong); background: var(--surface-3); cursor: pointer; font-size: 0.85rem; color: var(--text-soft); transition: all 0.15s; }
+.persist-del:hover:not(:disabled) { border-color: var(--danger); color: var(--danger); background: rgba(239, 68, 68, 0.1); }
+.persist-empty { font-size: 0.8rem; color: var(--muted); padding: 8px 0; margin-bottom: 6px; }
+.persist-error { font-size: 0.8rem; color: var(--chip-error-text); background: var(--chip-error-bg); border: 1px solid var(--chip-error-border); border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; }
+.persist-warn { font-size: 0.78rem; color: var(--chip-error-text); margin: 6px 0 0; }
+.persist-add-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.persist-add-key { width: 150px; padding: 7px 8px; border-radius: 6px; border: 1.5px solid var(--border-strong); background: var(--btn-bg); color: var(--text); font-size: 0.82rem; font-family: monospace; outline: none; }
+.persist-add-key:focus { border-color: var(--primary); }
+.persist-add-value { flex: 1; min-width: 140px; padding: 7px 10px; border-radius: 6px; border: 1.5px solid var(--border-strong); background: var(--btn-bg); color: var(--text); font-size: 0.85rem; font-family: monospace; outline: none; }
+.persist-add-value:focus { border-color: var(--primary); }
+.persist-add-btn, .persist-reread { padding: 7px 12px; border-radius: 6px; border: 1.5px solid var(--border-strong); background: var(--surface-3); font-size: 0.8rem; font-weight: 600; color: var(--text-soft); cursor: pointer; transition: all 0.15s; white-space: nowrap; }
+.persist-add-btn:hover:not(:disabled) { border-color: var(--primary); color: var(--primary); }
+.persist-reread:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
+.persist-add-btn:disabled, .persist-reread:disabled { opacity: .45; cursor: not-allowed; }
+
+/* 📱 窄屏（≤768）：新增行换行堆叠；变量行保持单行（chip 定宽 + 输入 min-width:0 收缩） */
+@media (max-width: 768px) {
+  .persist-add-key { width: 100%; }
+  .persist-add-value { min-width: 100%; order: 3; }
+  .persist-add-btn, .persist-reread { flex: 1; }
+}
 
 /* 远程资产浏览器浮层 */
 .picker-overlay { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.4); backdrop-filter: blur(4px); display: flex; align-items: center; justify-content: center; z-index: var(--z-dialog); }

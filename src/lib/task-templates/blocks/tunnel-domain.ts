@@ -16,6 +16,7 @@
 
 import type { BlockDecl } from '../types'
 import { parseEndpoint } from '../../endpoint'
+import { consecutiveThresholdCall } from '../shell'
 
 /**
  * 判定策略（与服务端实现的 case 语句一一对应，改动需同步）：
@@ -249,6 +250,16 @@ export const tunnelDomain: BlockDecl = {
       hint: '隧道冷启动较慢，建议不小于 5 秒'
     },
     {
+      key: 'failThreshold',
+      label: '连续失败次数',
+      type: 'number',
+      default: 1,
+      min: 1,
+      max: 100,
+      width: 'quarter',
+      hint: '连续异常 N 次（中间无一次正常）才触发；1 次 = 单次异常即触发（默认）'
+    },
+    {
       key: 'headers',
       label: '附加请求头',
       type: 'textarea',
@@ -270,6 +281,9 @@ export const tunnelDomain: BlockDecl = {
       return 'false'
     }
     const timeout = Math.min(Math.max(ctx.n('timeout') || 8, 1), 60)
+    // ctx.n 对缺失字段回落 0；阈值必须先取原始字符串，空串回落默认 1
+    const rawFailThreshold = ctx.v('failThreshold')
+    const threshold = rawFailThreshold === '' ? 1 : Math.min(Math.max(Number(rawFailThreshold) || 1, 1), 100)
     const follow = ctx.isChecked('follow') ? '1' : '0'
     const allowAuth = ctx.isChecked('allowAuth')
     const method = ctx.v('method') === 'HEAD' ? 'HEAD' : 'GET'
@@ -316,10 +330,32 @@ export const tunnelDomain: BlockDecl = {
     ctx.declare(`tunnel-domain:vars:${sfx}:${ep.authority}`, declLines.join('\n'))
 
     ctx.softRequires(['curl', 'wget'])
-    ctx.scriptNote(`隧道域名检查目标：${ep.url}（${policySummary(allowAuth)}${follow === '1' ? '，自行跟随重定向' : '，不跟随重定向'}）`)
+    ctx.scriptNote(`隧道域名检查目标：${ep.url}（${policySummary(allowAuth)}${follow === '1' ? '，自行跟随重定向' : '，不跟随重定向'}${threshold > 1 ? `，连续失败 ${threshold} 次才触发` : '，单次失败即触发'}）`)
     if (hasHeaders) ctx.scriptNote(`携带 ${validHeaders.length} 个附加请求头`)
 
     const call = `tunnel_domain_healthy_${sfx}`
-    return ctx.v('when') === 'healthy' ? call : `! ${call}`
+    const probeExpr = ctx.v('when') === 'healthy' ? call : `! ${call}`
+    if (threshold <= 1) return probeExpr
+    // N>1：状态机计数触发侧的连续出现。状态机以「probe 返回 0」计数，因此：
+    //   异常时触发 → probe 需返回 0 的「! healthy」，必须用包装函数翻转
+    //   正常时触发 → probe 就是 healthy 本身，可直接传它的名字
+    if (ctx.v('when') === 'healthy') {
+      return consecutiveThresholdCall(ctx, {
+        slug: 'tunnel',
+        threshold,
+        probeFn: call,
+        label: `隧道域名检查 ${ep.url}（正常）`
+      })
+    }
+    const wrapper = `__tunnel_probe_${sfx || '0'}() {
+  ! ${call}
+}`
+    ctx.declare(`tunnel-domain:csp-probe:${sfx}`, wrapper)
+    return consecutiveThresholdCall(ctx, {
+      slug: 'tunnel',
+      threshold,
+      probeFn: `__tunnel_probe_${sfx || '0'}`,
+      label: `隧道域名检查 ${ep.url}（异常）`
+    })
   }
 }

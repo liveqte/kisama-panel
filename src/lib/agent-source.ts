@@ -105,6 +105,82 @@ export function toPythonUnicodeEscape(str: string): string {
   }).join('');
 }
 
+// ============ KMODE+KSTORE 环境变量注入/提取（部署定制包与热升级共用） ============
+
+/** KMODE+KSTORE 注入条目（部署时由 kmodeEnvEntries + kstoreEnvEntries 合并而来） */
+export type PersistEnvEntry = { key: string; value: string };
+
+/** 注入集涉及的键白名单：提取原文件头时按此过滤，agent 体内对同名键的读写不会命中完整行格式 */
+export const PERSIST_ENV_KEYS: readonly string[] = ['KMODE', 'KPATH', 'KNAME', 'KNAME_KEY', 'KSTORE_KEY', 'KSTORE'];
+
+/** KSTORE_KEY 校验：64 位 hex 或解码后恰 32 字节的 std base64（口径对齐 agent 端，fail-closed） */
+export function isValidKstoreKey(v: string): boolean {
+  if (/^[0-9a-fA-F]{64}$/.test(v)) return true;
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(v)) return false;
+  try { return atob(v).length === 32; } catch { return false; }
+}
+
+// 注入行均由 JSON.stringify 生成双引号字面量，提取按同构解析（支持 \" 与 \\ 转义）
+const JSON_STR_RE = '"(?:[^"\\\\]|\\\\.)*"';
+// 整行形态校验：JS 注入器把多条赋值拼接在同一行（join('')），PY 每条独占一行；
+// 要求整行仅由赋值语句构成，agent 体内夹杂其他代码的同名键读写不会命中
+const JS_ENV_LINE_RE = new RegExp(`^[\\t ]*(?:process\\.env\\[${JSON_STR_RE}\\]\\s*=\\s*${JSON_STR_RE}\\s*;?[\\t ]*)+$`);
+const PY_ENV_LINE_RE = new RegExp(`^[\\t ]*(?:_os\\.environ\\[${JSON_STR_RE}\\]\\s*=\\s*${JSON_STR_RE}\\s*;?[\\t ]*)+$`);
+// 行内逐对提取（键, 值）
+const ENV_PAIR_RE = new RegExp(`(?:process\\.env|_os\\.environ)\\[(${JSON_STR_RE})\\]\\s*=\\s*(${JSON_STR_RE})\\s*;?`, 'g');
+
+/**
+ * 从原主文件的文件头文本中提取历史部署注入的 KMODE/KSTORE 环境变量条目（热升级保留原端点配置）。
+ * 只认上述两个注入器的行格式且键名限定白名单；顺序保持文件中出现顺序，重复键取首次出现。
+ */
+export function extractPersistEnvEntries(headerText: string): PersistEnvEntry[] {
+  const entries: PersistEnvEntry[] = [];
+  const seen = new Set<string>();
+  for (const line of headerText.split('\n')) {
+    if (!JS_ENV_LINE_RE.test(line) && !PY_ENV_LINE_RE.test(line)) continue;
+    ENV_PAIR_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = ENV_PAIR_RE.exec(line))) {
+      try {
+        const key = JSON.parse(m[1]!) as string;
+        if (!seen.has(key) && PERSIST_ENV_KEYS.includes(key)) {
+          seen.add(key);
+          entries.push({ key, value: JSON.parse(m[2]!) as string });
+        }
+      } catch { /* 字面量解析失败（非注入行），跳过 */ }
+    }
+  }
+  return entries;
+}
+
+// Node.js 文件头前置（shebang 必须在第 1 行，环境变量需在混淆代码执行前写入）。
+// 注意返回的是完整替换内容，不是前缀；entries 为空返回 ''，调用方据此跳过注入。
+// 注入条目为 KMODE+KSTORE 合并集，js 端 KSTORE 与 KMODE 均读 process.env
+export function buildJsKmodeContent(entries: PersistEnvEntry[], scriptContent: string): string {
+  if (!entries.length) return '';
+  const shebang = '#!/usr/bin/env node';
+  let body = scriptContent.replace(new RegExp('^' + shebang + '[^\\S\\n]*\\n?'), '');
+  body = body.replace(new RegExp('\\n' + shebang, 'g'), '\n');
+  body = body.replace(new RegExp('\\};\\s*' + shebang, 'g'), '};');
+  body = body.replace(/^\n+/, '');
+  const block = entries.map(e => `process.env[${JSON.stringify(e.key)}]=${JSON.stringify(e.value)};`).join('') + '\n';
+  return shebang + '\n' + block + body;
+}
+
+// Python 文件头前置；若源码以 shebang 开头则插到第一行之后（条目口径同上：KMODE+KSTORE 合并集）
+export function buildPyKmodePrefix(entries: PersistEnvEntry[], scriptContent: string): string {
+  if (!entries.length) return '';
+  const block = [
+    'import os as _os',
+    ...entries.map(e => `_os.environ[${JSON.stringify(e.key)}] = ${JSON.stringify(e.value)}`)
+  ].join('\n') + '\n';
+  if (scriptContent.startsWith('#!')) {
+    const nl = scriptContent.indexOf('\n');
+    return nl === -1 ? scriptContent + '\n' + block : scriptContent.slice(0, nl + 1) + block + scriptContent.slice(nl + 1);
+  }
+  return block + scriptContent;
+}
+
 // ============ 下载源配置（版本渠道 + GitHub 加速）统一读取与解析 ============
 // 配置由 AgentDownload.vue 的下载设置页写入 localStorage，此处只读；
 // 热升级（update.ts）与其共用同一份设置，保证两处拉取行为一致。

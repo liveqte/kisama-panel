@@ -224,7 +224,8 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-recycle-close",
     "ai-recycle-fab",
     "ai-recycle-purge",
-    "ai-recycle-restore"
+    "ai-recycle-restore",
+    "ai-recycle-search"
   ],
   "components/Setting.vue": [
     "ai-setting-cancel",
@@ -310,6 +311,14 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-dialog-cancel",
     "ai-dialog-confirm",
     "ai-update-browse",
+    "ai-update-persist",
+    "ai-update-persist-add",
+    "ai-update-persist-add-key",
+    "ai-update-persist-add-value",
+    "ai-update-persist-list",
+    "ai-update-persist-reread",
+    "ai-update-persist-row-del",
+    "ai-update-persist-value",
     "ai-update-picker-back",
     "ai-update-picker-close",
     "ai-update-version"
@@ -320,7 +329,7 @@ export const ANCHOR_MAP: Record<string, string[]> = {
   ]
 };
 
-export const ANCHOR_COUNT = 269;
+export const ANCHOR_COUNT = 278;
 
 /** 全部锚点平铺列表（提示词注入用） */
 export const ALL_ANCHORS: string[] = Object.values(ANCHOR_MAP).flat();

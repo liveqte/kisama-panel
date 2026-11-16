@@ -35,10 +35,20 @@
             冻结的节点不会触发任何后台任务（同步 / 脚本维护），随时可以恢复。
           </p>
 
+          <input
+            v-if="recycledNodes.length"
+            v-model="searchQuery"
+            type="text"
+            class="rb-search"
+            data-ai-id="ai-recycle-search"
+            placeholder="🔍 搜索节点名 / 域名..."
+          />
+
           <div v-if="!recycledNodes.length" class="rb-empty">回收站是空的</div>
+          <div v-else-if="!filteredNodes.length" class="rb-empty">没有匹配的节点</div>
 
           <ul v-else class="rb-list">
-            <li v-for="(node, i) in recycledNodes" :key="node.id" class="rb-item"
+            <li v-for="(node, i) in filteredNodes" :key="node.id" class="rb-item"
                 :data-ai-item="String(i)" :data-ai-label="node.name">
               <span class="rb-item-icon">🧊</span>
               <span class="rb-item-main">
@@ -77,7 +87,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { ref, computed, watch } from 'vue';
 import { useEscClose } from '../composables/useEscClose';
 import { useRecycleBin, type RecycledNode } from '../composables/useRecycleBin';
 import { useNodes } from '../composables/useNodes';
@@ -92,6 +102,16 @@ const visible = ref(false);
 const showPurgeConfirm = ref(false);
 const showEmptyConfirm = ref(false);
 const purgeTarget = ref<RecycledNode | null>(null);
+const searchQuery = ref('');
+
+// 文字筛选：按节点名 / 域名模糊匹配（大小写不敏感），仅影响列表展示不动存储
+const filteredNodes = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase();
+  if (!q) return recycledNodes.value;
+  return recycledNodes.value.filter(n =>
+    n.name.toLowerCase().includes(q) || (n.domain || '').toLowerCase().includes(q)
+  );
+});
 
 const open = () => { visible.value = true; };
 const close = () => { visible.value = false; };
@@ -130,9 +150,10 @@ useEscClose(visible, close);
 
 watch(visible, val => {
   if (!val) {
-    // 抽屉收起时顺带收起可能残留的确认弹窗
+    // 抽屉收起时顺带收起可能残留的确认弹窗、重置搜索
     showPurgeConfirm.value = false;
     showEmptyConfirm.value = false;
+    searchQuery.value = '';
   }
 });
 
@@ -247,6 +268,28 @@ const formatTime = (time: number) => {
   font-size: 12px;
   color: var(--muted);
   line-height: 1.5;
+}
+
+.rb-search {
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font-size: 13px;
+  outline: none;
+  transition: border-color 0.15s ease;
+}
+
+.rb-search:focus {
+  border-color: var(--primary);
+}
+
+.rb-search::placeholder {
+  color: var(--muted);
 }
 
 .rb-empty {
