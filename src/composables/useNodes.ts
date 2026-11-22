@@ -797,6 +797,7 @@ export function useNodes() {
     onlineCount,
     addNode,
     updateNode,
+    updateNodeRuntime,
     deleteNode,
     restoreNode,
     syncNodeBaseInfo,

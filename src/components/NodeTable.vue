@@ -4,7 +4,7 @@ import type { AgentNode } from '../types';
 import { hoveredNode, showPreview, isPersistent } from '../composables/usePreview';
 import { isTouch } from '../composables/useViewport';
 import {
-  isPhpNode, isLegacyAgent, hasAiAutomation, hasArgoTunnel,
+  isPhpNode, isLegacyAgent, hasAiAutomation, hasArgoTunnel, hasHubRelay,
   formatRelativeTime, getOsIcon, formatArch, getShortStatus,
   getNodeTypeTag, formatMarksTooltip, formatMarkText
 } from '../lib/node-meta';
@@ -182,12 +182,12 @@ const handleMouseLeave = () => {
                 🤖
               </button>
 
-              <!-- 💡 🌐【核心新增】：内网映射（Argo 临时隧道）按钮，仅当版本 >= 0.4.5 且非 GO 版本时显示 -->
+              <!-- 💡 🌐 隧道/中继入口按钮：内网映射（>=0.4.5 非 GO）或 Hub 中继（0.6.6+ py/js/java）任一可用即显示，弹窗内分 tab -->
               <button
-                v-if="hasArgoTunnel(node)"
+                v-if="hasArgoTunnel(node) || hasHubRelay(node)"
                 class="feature-btn argo-tunnel-btn"
                 data-ai-id="ai-nodetable-argo"
-                title="内网映射"
+                title="内网映射 / Hub 中继"
                 @click="$emit('argo-tunnel', node.id)"
               >
                 🌐

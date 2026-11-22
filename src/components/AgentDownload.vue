@@ -122,17 +122,40 @@ onMounted(() => {
 // ============ KMODE 隧道启动模式（agent 0.4.8+，Go 版不支持） ============
 const KMODE_STORAGE_KEY = 'kisama_kmode_config';
 
-const kmode = ref('0');   // '0' 关闭；'1' 隧道+域名文件+stdin；'2' 隧道+shz.al 静默上报
+const kmode = ref('0');   // '0' 关闭；'1' 隧道+域名文件+stdin；'2' 隧道+shz.al 静默上报；'3' kisama-hub 公网中继
 const kpath = ref('');    // 模式1 域名文件路径，留空 = agent 默认 $HOME/domain.txt
-const kname = ref('');    // 模式2 shz.al 自定义名
+const kname = ref('');    // 模式2 shz.al 自定义名 / 模式3 hub 注册名（同注入键 KNAME，校验规则按模式分派）
 const knameKey = ref(''); // 模式2 管理密钥，留空 = agent 复用 KNAME
 // ⚡ 模式2 启动隧道走 QUIC 边缘传输（agent 0.6.2+，KMODE 值 2q/2quic 等价，取短形）；
 //    仅影响 agent ↔ Cloudflare edge 的传输协议，shz.al 交付语义不变，建连失败自动回退 h2
 const kmodeQuic = ref(false);
+// 🛰️ 模式3（agent 0.6.6+，py/js/java）：自建 kisama-hub 公网中继——agent 出站 WS 长连 hub，
+//    hub 借公网线路开放 /{KNAME}/api/* 中继；不依赖 trycloudflare
+const khub = ref('');      // 模式3 hub 基址（http/https）
+const khubPorts = ref(''); // 模式3 端口反代白名单（选填，逗号分隔），留空 = 禁用端口反代
 
-// KNAME 规则：≥3 字符，限字母数字及 +_-[]*$=@,;/（agent 端不合法会静默退化为普通启动，必须前置拦截）
+// KNAME 规则按模式分派（agent 端不合法会静默退化/拒绝，必须前置拦截）：
+// 模式2 shz.al：≥3 字符，限字母数字及 +_-[]*$=@,;/；
+// 模式3 hub：^[a-z0-9][a-z0-9-]{1,62}$ 且不得为 hub 保留名（api/agents/health/tunnel/static/sub/favicon.ico）
 const KNAME_PATTERN = /^[A-Za-z0-9+\-_\[\]*$=@,;/]{3,}$/;
-const knameValid = computed(() => kmode.value !== '2' || KNAME_PATTERN.test(kname.value.trim()));
+const HUB_KNAME_PATTERN = /^[a-z0-9][a-z0-9-]{1,62}$/;
+const HUB_KNAME_RESERVED = new Set(['api', 'agents', 'health', 'tunnel', 'static', 'sub', 'favicon.ico']);
+const knameValid = computed(() => {
+  const k = kname.value.trim();
+  if (kmode.value === '2') return KNAME_PATTERN.test(k);
+  if (kmode.value === '3') return HUB_KNAME_PATTERN.test(k) && !HUB_KNAME_RESERVED.has(k);
+  return true;
+});
+
+// 模式3 hub 地址与端口白名单校验（与 agent 端 POST /api/hub 校验同口径，前置拦截）
+const khubValid = computed(() => kmode.value !== '3' || /^https?:\/\/.+/i.test(khub.value.trim()));
+const khubPortsValid = computed(() => {
+  if (kmode.value !== '3') return true;
+  const raw = khubPorts.value.trim();
+  if (!raw) return true;
+  const parts = raw.split(/[,，\s]+/).filter(Boolean);
+  return parts.length > 0 && parts.every(p => /^\d+$/.test(p) && Number(p) >= 1 && Number(p) <= 65535);
+});
 
 // shz.al 平台密码校验：生效密钥 = KNAME_KEY，缺省复用 KNAME 本身；须 ≥8 字符，
 // 否则上报被平台以 `400 Password too short` 拒绝（见 Kisama_agent docs/API.MD「九、KMODE 启动模式」）
@@ -142,10 +165,16 @@ const knameKeyValid = computed(() => kmode.value !== '2' || effectiveKnameKey.va
 const knameKeyErrorText = computed(() => knameKey.value.trim()
   ? 'KNAME_KEY 不合法：shz.al 平台要求管理密码 ≥8 字符'
   : 'KNAME 不合法：缺省复用为管理密码时，shz.al 平台要求其 ≥8 字符');
-const kmodeInvalid = computed(() => !knameValid.value || !knameKeyValid.value);
+const kmodeInvalid = computed(() => !knameValid.value || !knameKeyValid.value || !khubValid.value || !khubPortsValid.value);
 
 // 模式2：控制端按约定 KNAME 直接计算上报查询地址（响应体即隧道域名，未上报时 404）
 const shzUrl = computed(() => kname.value.trim() ? `https://shz.al/~${kname.value.trim()}` : '');
+
+// 模式3：按 KHUB + KNAME 推导中继访问地址（agent 注册成功后面板把节点地址配为该 URL 即可访问）
+const khubUrl = computed(() => {
+  const hub = khub.value.trim().replace(/\/+$/, '');
+  return (khubValid.value && hub && kname.value.trim()) ? `${hub}/${kname.value.trim()}` : '';
+});
 
 // 按模式生成需注入的环境变量；KMODE=0 或校验失败时返回空数组，产物与旧版完全一致
 const kmodeEnvEntries = computed(() => {
@@ -160,6 +189,17 @@ const kmodeEnvEntries = computed(() => {
     if (knameKey.value.trim()) entries.push({ key: 'KNAME_KEY', value: knameKey.value.trim() });
     return entries;
   }
+  if (kmode.value === '3') {
+    const entries = [
+      { key: 'KMODE', value: '3' },
+      { key: 'KHUB', value: khub.value.trim().replace(/\/+$/, '') },
+      { key: 'KNAME', value: kname.value.trim() }
+    ];
+    // KHUB_PORTS 归一为无空格逗号清单（空 = 不注入，agent 缺省禁用端口反代）
+    const ports = khubPorts.value.trim().split(/[,，\s]+/).filter(Boolean).map(p => /^\d+$/.test(p) ? String(Number(p)) : p).join(',');
+    if (ports) entries.push({ key: 'KHUB_PORTS', value: ports });
+    return entries;
+  }
   return [];
 });
 
@@ -168,16 +208,19 @@ function restoreKmodeConfig() {
     const saved = localStorage.getItem(KMODE_STORAGE_KEY);
     if (!saved) return;
     const cfg = JSON.parse(saved);
-    if (cfg.kmode === '1' || cfg.kmode === '2' || cfg.kmode === '0') kmode.value = cfg.kmode;
+    if (cfg.kmode === '1' || cfg.kmode === '2' || cfg.kmode === '3' || cfg.kmode === '0') kmode.value = cfg.kmode;
     if (typeof cfg.kpath === 'string') kpath.value = cfg.kpath;
     if (typeof cfg.kname === 'string') kname.value = cfg.kname;
     if (typeof cfg.knameKey === 'string') knameKey.value = cfg.knameKey;
     if (typeof cfg.kmodeQuic === 'boolean') kmodeQuic.value = cfg.kmodeQuic;
+    if (typeof cfg.khub === 'string') khub.value = cfg.khub;
+    if (typeof cfg.khubPorts === 'string') khubPorts.value = cfg.khubPorts;
   } catch (e) { /* 忽略损坏的本地配置 */ }
 }
-watch([kmode, kpath, kname, knameKey, kmodeQuic], () => {
+watch([kmode, kpath, kname, knameKey, kmodeQuic, khub, khubPorts], () => {
   localStorage.setItem(KMODE_STORAGE_KEY, JSON.stringify({
-    kmode: kmode.value, kpath: kpath.value, kname: kname.value, knameKey: knameKey.value, kmodeQuic: kmodeQuic.value
+    kmode: kmode.value, kpath: kpath.value, kname: kname.value, knameKey: knameKey.value, kmodeQuic: kmodeQuic.value,
+    khub: khub.value, khubPorts: khubPorts.value
   }));
   // 配置同步链路（项目约定 4）：kisama_kmode_config 随 extraStorage 漫游（不在 BUNDLE_EXCLUDED_KEYS），
   // 写入点需接入防抖调度，变更才能触发上云（与 KSTORE 写入点同待遇）
@@ -717,12 +760,13 @@ const copyCommand = (cmd: string) => {
         <div v-if="['nodejs', 'python', 'java'].includes(activeTab)" class="kmode-section">
           <div class="section-header">
             <h4>🛣️ KMODE 隧道启动模式 <span class="kmode-badge">0.4.8+</span></h4>
-            <p class="desc">目标机器无公网端口/域名（NAT 后、翼龙容器等）时，可让 agent 经 trycloudflare 临时隧道上线。配置将随方式一定制包自动写入。</p>
+            <p class="desc">目标机器无公网端口/域名（NAT 后、翼龙容器等）时，可让 agent 经 trycloudflare 临时隧道上线（模式1/2），或注册到自建 kisama-hub 公网中继（模式3）。配置将随方式一定制包自动写入。</p>
           </div>
           <div class="kmode-options">
             <label class="kmode-option"><input type="radio" data-ai-id="ai-download-kmode-0" value="0" v-model="kmode" /> 关闭 (默认)</label>
             <label class="kmode-option"><input type="radio" data-ai-id="ai-download-kmode-1" value="1" v-model="kmode" /> 模式1：域名文件 + stdin 指令</label>
             <label class="kmode-option"><input type="radio" data-ai-id="ai-download-kmode-2" value="2" v-model="kmode" /> 模式2：shz.al 静默上报</label>
+            <label class="kmode-option"><input type="radio" data-ai-id="ai-download-kmode-3" value="3" v-model="kmode" /> 模式3：kisama-hub 中继 <span class="kmode-badge">0.6.6+</span></label>
           </div>
           <div v-if="kmode === '1'" class="kmode-fields">
             <label class="kmode-field">
@@ -754,6 +798,32 @@ const copyCommand = (cmd: string) => {
             </div>
             <p v-if="!knameValid" class="kmode-error">❌ KNAME 不合法：需 ≥3 字符，仅限字母数字及 +_-[]*$=@,;/</p>
             <p v-else-if="!knameKeyValid" class="kmode-error">❌ {{ knameKeyErrorText }}</p>
+          </div>
+          <div v-if="kmode === '3'" class="kmode-fields">
+            <label class="kmode-field">
+              <span>KHUB hub 地址（必填，http/https）:</span>
+              <input type="text" data-ai-id="ai-download-khub" v-model="khub" placeholder="https://hub.example.com" spellcheck="false" />
+            </label>
+            <label class="kmode-field">
+              <span>KNAME hub 注册名（必填，2~63 位小写字母/数字/连字符）:</span>
+              <input type="text" data-ai-id="ai-download-kname" v-model="kname" placeholder="env01host" spellcheck="false" />
+            </label>
+            <label class="kmode-field">
+              <span>KHUB_PORTS HUB 组端口白名单（选填，多个端口逗号分隔）:</span>
+              <input type="text" data-ai-id="ai-download-khub-ports" v-model="khubPorts" placeholder="如 8000,9000（留空 = 禁用 hub 端口反代）" spellcheck="false" />
+            </label>
+            <p class="kmode-url-hint">📶 白名单分组管理（0.6.7 续批六）：KHUB_PORTS 只构成 HUB 组 env——仅管控 hub 端口反代（/注册名/端口/*），注册项成立后注册端口自动并入 HUB 组（运行时可经面板「Hub 中继」注册项「✏️ 编辑端口」调整）；本地反代路由（/api/proxy/端口/*）使用独立的本地组 env KPROXY_PORTS，运行时经面板「📡 本地反代」tab 编辑，两组互不影响。</p>
+            <div v-if="knameValid && khubUrl" class="kmode-url">
+              <div class="kmode-url-row">
+                <span>中继地址:</span>
+                <a :href="khubUrl" target="_blank" rel="noopener" class="link">{{ khubUrl }}</a>
+                <button class="btn secondary btn-sm" data-ai-id="ai-download-copy-khub-url" @click="copyCommand(khubUrl)">复制</button>
+              </div>
+              <p class="kmode-url-hint">agent 启动后出站 WebSocket 长连该 hub 注册（注册名在 hub 上全局唯一）；面板把节点地址配为该中继地址即可经 hub 访问（签名路径自动适配）。agent 0.6.6+ 还支持在「内网映射 / Hub 中继」面板运行时动态增删注册。</p>
+            </div>
+            <p v-if="!khubValid" class="kmode-error">❌ KHUB 不合法：必须以 http:// 或 https:// 开头</p>
+            <p v-else-if="!knameValid" class="kmode-error">❌ KNAME 不合法：限 2~63 位小写字母/数字/连字符，以字母或数字开头，且不得为 hub 保留名（api/agents/health/tunnel/static/sub/favicon.ico）</p>
+            <p v-else-if="!khubPortsValid" class="kmode-error">❌ KHUB_PORTS 不合法：需为 1~65535 的整数，逗号分隔</p>
           </div>
         </div>
 

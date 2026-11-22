@@ -230,6 +230,89 @@ export interface ArgoDeleteResponse {
   message?: string;
 }
 
+// ==================== Hub 中继模块（KMODE=3，agent 0.6.6+，py/js/java） ====================
+// agent 出站 WS 长连自建 kisama-hub，hub 借公网线路开放 /{kname}/api/* 中继；
+// 动态注册契约见 Kisama_agent docs/API.MD 第十九节（19.8/19.9）。
+
+/** hub 注册项快照（GET /api/hub 的 tunnel 与 registrations[] 共用同一结构） */
+export interface HubRegistrationSnapshot {
+  tunnel_status: 'alive' | 'reconnecting' | 'failed'; // 中继隧道状态（对齐 /api/argo 三态惯例）
+  source: 'startup' | 'dynamic';                      // 注册来源：startup=KMODE=3 静态注册 / dynamic=POST /api/hub 动态注册
+  hub: string;                  // hub 基址（尾斜杠已剥）
+  kname: string;                // 注册名（注册表唯一键）
+  url: string;                  // 中继访问地址 = hub/kname（可直接用作面板节点 domain，签名路径自动剥 kname 前缀）
+  ports: number[];              // 端口反代白名单（KHUB_PORTS，空 = 禁用端口反代）
+  consecutive_failures: number; // 当前连续失败轮数
+  last_error?: string | null;         // 最近一次失败原因
+  last_error_at?: string | null;      // 最近一次失败时间（ISO8601 UTC）
+  last_connected_at?: string | null;  // 最近一次成功连接时间（ISO8601 UTC）
+  relay_count: number;          // 累计中继请求数
+}
+export interface HubStatusResponse {
+  status: string;
+  enabled: boolean;             // false = 无任何 hub 注册的旧形态（此时仅 message 有值，无 tunnel/registrations）
+  message?: string;
+  tunnel?: HubRegistrationSnapshot | null;    // KMODE=3 静态实例快照（未配置则 null/缺省）
+  registrations?: HubRegistrationSnapshot[];  // 全量注册表快照（startup + dynamic 共存，kname 唯一键）
+}
+export interface HubRegisterRequest {
+  hub: string;                  // hub 基址（http/https）
+  kname: string;                // 注册名 ^[a-z0-9][a-z0-9-]{1,62}$，保留名（api/agents/health/tunnel/static/sub/favicon.ico）拒绝
+  ports?: number[];             // 选填端口反代白名单，缺省空数组
+}
+export interface HubRegisterResponse {
+  status: string;
+  persisted: boolean;           // KSTORE 启用时已落盘 kstore data.hubregs（重启自动恢复），false = 仅内存
+  registration: HubRegistrationSnapshot;
+  message?: string;
+  code?: string;                // 失败 code：invalid_hub/invalid_name/name_taken/full/unreachable（非 2xx 由 AgentAPIError 承载，data 内可取 code）
+}
+export interface HubUnregisterResponse {
+  status: string;
+  persisted: boolean;
+  removed: HubRegistrationSnapshot;
+  message?: string;
+}
+
+// ==================== 运行时端口白名单（agent 0.6.7+，py/js/java/java11；go/php 不实现） ====================
+// 📡 分组白名单口径（Kisama_agent docs/API.MD 二十节 20.8，0.6.7 续批六）：反代白名单拆为两组
+// 独立管理——HUB 组（env KHUB_PORTS ∪ HUB 运行时）只约束 hub 端口反代 /{KNAME}/{PORT}/*；
+// 本地组（env KPROXY_PORTS ∪ 本地运行时）只约束本地路由 /api/proxy(/ws)。管理入口统一在
+// /api/proxy/config 端点，POST body scope 字段选组（缺省 local）；DELETE ?scope= 选组回落 env
+// （无 scope 清两组——面板恒显式传 scope）。注册 ports 并入 HUB 组（19.9），本地组不受注册影响。
+// 白名单外一律 403 port_not_allowed 且不发起连接；config 端点走验签（v2 真实 body 摘要）。
+
+/** GET /api/proxy/config 单组三视图快照（组 env 部署值 / 组运行时可变列表 / 组聚合生效值） */
+export interface ProxyWhitelistGroupView {
+  env_ports: number[];        // 组 env（KHUB_PORTS / KPROXY_PORTS，部署者意愿，只读展示）
+  runtime_ports: number[];    // 组运行时可变列表（HUB 组含注册并入；POST scope 整体覆盖）
+  effective_ports: number[];  // 组生效聚合 = env ∪ runtime（排序去重），即时生效
+}
+/** GET /api/proxy/config 响应：HUB 组 + 本地组各自三视图 */
+export interface ProxyWhitelistConfig {
+  status: string;
+  hub: ProxyWhitelistGroupView;    // HUB 组：只管 hub 端口反代 /{KNAME}/{PORT}/*
+  local: ProxyWhitelistGroupView;  // 本地组：只管本地路由 /api/proxy(/ws)
+  kstore_enabled: boolean;         // KSTORE 可用：false = 运行时列表仅内存（重启丢失）
+}
+export type ProxyWhitelistScope = 'hub' | 'local';
+/** POST /api/proxy/config 响应（所选组视图；写后需重 GET 刷新全量快照） */
+export interface ProxyWhitelistSetResponse {
+  status: string;
+  persisted: boolean;         // KSTORE 启用且落盘 data.proxyports 成功；false = 仅内存
+  scope: ProxyWhitelistScope; // 本次覆盖的组
+  runtime_ports: number[];
+  effective_ports: number[];
+}
+/** DELETE /api/proxy/config 响应（恒含两组快照；scope='all' 表示未传 scope 清了两组） */
+export interface ProxyWhitelistClearResponse {
+  status: string;
+  persisted: boolean;
+  scope: ProxyWhitelistScope | 'all';
+  hub: ProxyWhitelistGroupView;
+  local: ProxyWhitelistGroupView;
+}
+
 export class AgentAPIError extends Error {
   public readonly statusCode: number;
   public readonly data: unknown;
@@ -710,6 +793,20 @@ export class AgentClient {
       try {
         return await aesGcmDecryptResponse(rawText, this.sessionKey);
       } catch (aesErr) {
+        // 🔄 共享会话救急：另一实例（后台守护/其它面板）刚补握过手时，agent 的响应已改用
+        //    共享归档里更新的 session_key 加密（旧键请求仍被接受、新键加密响应），先试共享键
+        //    解密——命中即免一轮 baseinfo 重握手与请求重放（POST/DELETE 重放会撞 409/404 副作用冲突）
+        if (this.hostKey) {
+          const shared = getSharedNodeSession(this.hostKey);
+          if (shared?.sessionKeyB64) {
+            try {
+              const sharedKeyBytes = b64ToBytes(shared.sessionKeyB64);
+              const text = await aesGcmDecryptResponse(rawText, sharedKeyBytes);
+              this.sessionKey = sharedKeyBytes;
+              return text;
+            } catch { /* 共享键也不匹配，走原有 sessionNeeded 流程 */ }
+          }
+        }
         if (knownSessionAesAgent && opts.isEncryptedHeader) throw markSessionNeeded(new Error(sessionAesHint));
         // 版本未知 / 盲测误判：回落 ECIES 继续尝试
       }
@@ -1229,6 +1326,63 @@ export class AgentClient {
    */
   async deleteArgoTunnel(data: ArgoDeleteRequest): Promise<ArgoDeleteResponse> {
     return this.request<ArgoDeleteResponse>("DELETE", "/api/argo", data);
+  }
+
+  // ==================== Hub 中继（KMODE=3，agent 0.6.6+） ====================
+
+  /**
+   * 🛰️ 查询 hub 注册状态
+   * GET /api/hub —— KMODE=3 静态实例与动态注册表全量快照；无注册时 enabled=false
+   */
+  async getHubStatus(): Promise<HubStatusResponse> {
+    return this.request<HubStatusResponse>("GET", "/api/hub");
+  }
+
+  /**
+   * 🛰️ 动态注册/切换 hub（agent 0.6.6+）
+   * POST /api/hub —— agent 出站 WS 连接 hub 并等 ack（同步最长 15s），成功即入注册表
+   * （KSTORE 启用时落盘 kstore data.hubregs，重启自动恢复）；
+   * 500 unreachable 时注册项保留并持续退避重连，422/409 为永久错误不保留
+   */
+  async registerHub(data: HubRegisterRequest): Promise<HubRegisterResponse> {
+    return this.request<HubRegisterResponse>("POST", "/api/hub", data);
+  }
+
+  /**
+   * 🛰️ 注销 hub 注册（agent 0.6.6+）
+   * DELETE /api/hub —— 停止对应中继隧道并移出注册表（kstore 同步删除）；未注册返回 404
+   */
+  async unregisterHub(kname: string): Promise<HubUnregisterResponse> {
+    return this.request<HubUnregisterResponse>("DELETE", "/api/hub", { kname });
+  }
+
+  // ==================== 运行时端口白名单（agent 0.6.7+ 分组口径，py/js/java/java11） ====================
+
+  /**
+   * 📡 查询反代端口白名单快照（分组口径）
+   * GET /api/proxy/config —— hub / local 两组各自 {env_ports, runtime_ports, effective_ports} + kstore_enabled
+   */
+  async getProxyWhitelist(): Promise<ProxyWhitelistConfig> {
+    return this.request<ProxyWhitelistConfig>("GET", "/api/proxy/config");
+  }
+
+  /**
+   * 📡 整体覆盖所选组的运行时可变白名单（agent 0.6.7+ 续批六）
+   * POST /api/proxy/config body {"ports":[7788,9090],"scope":"local"|"hub"} —— scope 缺省 local（面板显式传）；
+   * 幂等，非法/越界条目 agent 静默过滤；KSTORE 启用时落盘 data.proxyports 重启恢复（未启用 persisted=false 仅内存）；
+   * ports 非数组 → 422 invalid_ports；scope 非法 → 422 invalid_scope。仅覆盖所选组可变部分（组 env 不受影响），即时生效
+   */
+  async setProxyWhitelist(ports: number[], scope: ProxyWhitelistScope = 'local'): Promise<ProxyWhitelistSetResponse> {
+    return this.request<ProxyWhitelistSetResponse>("POST", "/api/proxy/config", { ports, scope });
+  }
+
+  /**
+   * 📡 清空所选组运行时可变白名单，回落组 env（agent 0.6.7+ 续批六）
+   * DELETE /api/proxy/config?scope=hub|local —— 组 env 部分仍生效；落盘同步清空。
+   * 面板恒显式传 scope：无 scope 的 DELETE 会清空两组（HUB 组含注册并入端口），面板不使用该形态
+   */
+  async clearProxyWhitelist(scope: ProxyWhitelistScope): Promise<ProxyWhitelistClearResponse> {
+    return this.request<ProxyWhitelistClearResponse>("DELETE", "/api/proxy/config", undefined, { scope });
   }
 }
 // ==================== 节点客户端工厂 ====================

@@ -315,6 +315,40 @@ const handleImport = (e: Event) => {
   reader.readAsText(file);
   (e.target as HTMLInputElement).value = '';
 };
+
+// ---- 🛰️ Hub 订阅一次性导入：拉 kisama-hub 的 /sub?format=json（面板纯节点资产包同构）复用 importConfig 落库 ----
+// hub 导出 nodes 仅含 id/name/domain（密钥缺省走全局配置兜底），无密钥节点可后续在编辑表单补填
+const showHubImport = ref(false);
+const hubImportUrl = ref('');
+const hubImporting = ref(false);
+const handleHubImport = async () => {
+  const base = hubImportUrl.value.trim().replace(/\/+$/, '');
+  if (!/^https?:\/\/.+/i.test(base)) {
+    showToast('请输入以 http:// 或 https:// 开头的 hub 地址', 'error');
+    return;
+  }
+  hubImporting.value = true;
+  try {
+    const res = await fetch(`${base}/sub?format=json`, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`hub 订阅拉取失败（HTTP ${res.status}）：确认地址是 kisama-hub 且服务可达`);
+    const text = await res.text();
+    const result = importConfig(text);
+    if (result.success === 0 && result.skipped === 0) {
+      throw new Error('订阅内容为空：hub 上没有已注册节点');
+    }
+    showToast(`✓ Hub 订阅导入成功: ${result.success} 新增, ${result.skipped} 更新`, 'success');
+    showHubImport.value = false;
+  } catch (err: any) {
+    // 浏览器跨域拦截（hub 未带 Access-Control-Allow-Origin，0.1.0 hub 即如此）与网络不可达
+    // 同样表现为 TypeError: Failed to fetch——给出可操作的替代路径，不裸抛原始错误
+    const isNetFail = err instanceof TypeError || /failed to fetch/i.test(String(err?.message || ''));
+    showToast(isNetFail
+      ? '❌ 无法读取 hub 订阅：浏览器跨域拦截（hub 未开启 CORS）或 hub 不可达。替代：浏览器打开 hub地址/sub?format=json 另存为 .json，用「📥 导入」导入；或 hub 侧开启 CORS 后重试'
+      : (err.message || 'Hub 订阅导入失败'), 'error');
+  } finally {
+    hubImporting.value = false;
+  }
+};
 const handleSyncAll = async () => {
   try {
     const result = await syncAllNodes();
@@ -497,6 +531,14 @@ const getTerminalWsUrl = (node: AgentNode) => {
             📥 导入
             <input type="file" accept=".json" @change="handleImport" style="display: none" />
           </label>
+          <button
+            class="btn secondary"
+            data-ai-id="ai-header-hub-import"
+            title="从 kisama-hub 订阅拉取节点名单（GET /sub?format=json），免密钥节点走全局密钥兜底"
+            @click="showHubImport = true"
+          >
+            🛰️ Hub 订阅
+          </button>
         </div>
 
         <div class="action-group">
@@ -519,6 +561,40 @@ const getTerminalWsUrl = (node: AgentNode) => {
       @changed="refreshWebDavLoginState"
       @logged-in="handleInitialCloudSync"
     />
+    <Transition name="modal">
+      <!-- 🛰️ Hub 订阅导入：输入 hub 基址拉取 /sub?format=json 一次性导入节点名单 -->
+      <div v-if="showHubImport" class="modal-overlay" @click.self="showHubImport = false">
+        <div class="modal-content" style="max-width: 480px;">
+          <div class="modal-header">
+            <h3 data-ai-id="ai-hub-import-title">🛰️ 从 Hub 订阅导入</h3>
+            <button class="btn icon" data-ai-id="ai-hub-import-close" @click="showHubImport = false">×</button>
+          </div>
+          <div class="hub-import-body">
+            <p class="hub-import-desc">拉取 kisama-hub 的 <code>/sub?format=json</code> 订阅，把已注册节点批量导入面板：节点名即注册名、连接地址为中继地址（<code>hub/注册名</code>），免密钥节点走全局密钥兜底。</p>
+            <input
+              v-model="hubImportUrl"
+              type="text"
+              data-ai-id="ai-hub-import-url"
+              class="hub-import-input"
+              placeholder="https://hub.example.com"
+              spellcheck="false"
+              @keyup.enter="handleHubImport"
+            />
+            <div class="hub-import-actions">
+              <button class="btn secondary" data-ai-id="ai-hub-import-cancel" @click="showHubImport = false">取消</button>
+              <button
+                class="btn primary"
+                data-ai-id="ai-hub-import-confirm"
+                :disabled="hubImporting || !hubImportUrl.trim()"
+                @click="handleHubImport"
+              >
+                {{ hubImporting ? '⏳ 正在拉取...' : '📥 导入' }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </Transition>
     <Transition name="modal">
       <!-- 添加/编辑弹窗不支持点击外部关闭（防误触丢失已填内容），仅可通过 × / 取消 / 提交关闭 -->
       <div v-if="showForm" class="modal-overlay">
@@ -1495,5 +1571,55 @@ body {
   background: var(--btn-bg);
   color: var(--text);
   border-color: var(--border);
+}
+
+/* 🛰️ Hub 订阅导入小弹窗（App.vue 内联，仅此一处使用） */
+.hub-import-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.hub-import-desc {
+  font-size: 0.85rem;
+  color: var(--muted, #64748b);
+  line-height: 1.5;
+  margin: 0;
+}
+.hub-import-desc code {
+  font-size: 0.8rem;
+  background: var(--surface-3);
+  border: 1px solid var(--border, #e2e8f0);
+  border-radius: 6px;
+  padding: 1px 6px;
+}
+.hub-import-input {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm, 10px);
+  border: 1.5px solid var(--border, #e2e8f0);
+  background: var(--btn-bg);
+  color: var(--text, #1e293b);
+  font-size: 0.95rem;
+  width: 100%;
+  box-sizing: border-box;
+}
+.hub-import-input:focus {
+  outline: none;
+  border-color: var(--primary, #3b82f6);
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1);
+}
+.hub-import-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* 📱 移动端适配（主断点 768px） */
+@media (max-width: 768px) {
+  .hub-import-actions {
+    flex-direction: column-reverse;
+  }
+  .hub-import-actions .btn {
+    width: 100%;
+  }
 }
 </style>

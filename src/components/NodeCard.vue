@@ -5,7 +5,7 @@ import { hoveredNode, showPreview, isPersistent } from '../composables/usePrevie
 // 📱 触屏设备禁用 hover 悬浮预览（tap 会误触且无法 hover 离开）
 import { isTouch } from '../composables/useViewport';
 import {
-  isPhpNode, isLegacyAgent, hasAiAutomation, hasArgoTunnel,
+  isPhpNode, isLegacyAgent, hasAiAutomation, hasArgoTunnel, hasHubRelay,
   formatRelativeTime, getOsIcon, formatArch, getShortStatus,
   getNodeTypeTag, formatMarksTooltip
 } from '../lib/node-meta';
@@ -78,7 +78,8 @@ const featureSeq = computed<string[]>(() => {
   seq.push('files');
   if (!isPhpNode(props.node)) seq.push('tasks');
   if (hasAiAutomation(props.node)) seq.push('ai');
-  if (hasArgoTunnel(props.node)) seq.push('argo');
+  // 🌐 隧道/中继弹窗入口：内网映射（argo）或 Hub 中继（0.6.6+）任一可用即显示，弹窗内分 tab
+  if (hasArgoTunnel(props.node) || hasHubRelay(props.node)) seq.push('argo');
   seq.push('update');
   return seq;
 });
@@ -261,12 +262,12 @@ const toggleMoreMenu = () => {
           🤖
         </button>
 
-        <!-- 💡 🌐【核心新增】：内网映射（Argo 临时隧道）按钮，仅当版本 >= 0.4.5 且非 GO 版本时显示 -->
+        <!-- 💡 🌐 隧道/中继入口按钮：内网映射（>=0.4.5 非 GO）或 Hub 中继（0.6.6+ py/js/java）任一可用即显示，弹窗内分 tab -->
         <button
-          v-if="hasArgoTunnel(node) && !hiddenFeatures.has('argo')"
+          v-if="(hasArgoTunnel(node) || hasHubRelay(node)) && !hiddenFeatures.has('argo')"
           class="feature-btn argo-tunnel-btn"
           data-ai-id="ai-nodecard-argo"
-          title="内网映射"
+          title="内网映射 / Hub 中继"
           @click="$emit('argo-tunnel', node.id)"
         >
           🌐
@@ -298,7 +299,7 @@ const toggleMoreMenu = () => {
             <button v-if="hiddenFeatures.has('files')" class="more-item" data-ai-id="ai-nodecard-menu-files" @click="moreOpen = false; $emit('files', node.id)"><span class="mi-icon">📁</span>文件管理</button>
             <button v-if="hiddenFeatures.has('tasks')" class="more-item" data-ai-id="ai-nodecard-menu-tasks" @click="moreOpen = false; $emit('tasks', node.id)"><span class="mi-icon">📋</span>计划任务</button>
             <button v-if="hiddenFeatures.has('ai')" class="more-item" data-ai-id="ai-nodecard-menu-ai" @click="moreOpen = false; $emit('ai-prompt', node.id)"><span class="mi-icon">🤖</span>AI 自动化</button>
-            <button v-if="hiddenFeatures.has('argo')" class="more-item" data-ai-id="ai-nodecard-menu-argo" @click="moreOpen = false; $emit('argo-tunnel', node.id)"><span class="mi-icon">🌐</span>内网映射</button>
+            <button v-if="hiddenFeatures.has('argo')" class="more-item" data-ai-id="ai-nodecard-menu-argo" @click="moreOpen = false; $emit('argo-tunnel', node.id)"><span class="mi-icon">🌐</span>内网映射 / Hub 中继</button>
             <button v-if="hiddenFeatures.has('update')" class="more-item" data-ai-id="ai-nodecard-menu-update" :disabled="updatingNodeIds?.has(node.id)" @click="moreOpen = false; $emit('update-agent', node.id)"><span class="mi-icon">{{ updatingNodeIds?.has(node.id) ? '⏳' : '⬆️' }}</span>更新代理</button>
           </div>
         </div>

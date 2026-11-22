@@ -1,7 +1,7 @@
 // src/lib/node-meta.ts
 // 🏷️ 节点元信息展示与版本特性开关（NodeCard / NodeTable 两种视图共用，
 //    原先 8 组函数在两个组件里逐行复制，现统一收敛于此）
-import { isVersionAtLeast, isGoVersion } from './version';
+import { isVersionAtLeast, isGoVersion, getVersionSuffix } from './version';
 import type { AgentNode } from '../types';
 
 /** 面板支持的最低 Agent 版本（0.4.8 V2 五段签名协议代际；更早版本无法连接，角标提示手动升级） */
@@ -37,6 +37,33 @@ export const ARGO_QUIC_AGENT_VERSION = '0.6.2';
 /** ⚡ 内网映射创建隧道时的 QUIC 传输选项 —— 在内网映射可用基础上要求 agent >= 0.6.2 */
 export const supportsArgoQuic = (node: AgentNode): boolean => {
   return hasArgoTunnel(node) && isVersionAtLeast(node.baseinfo?.version, ARGO_QUIC_AGENT_VERSION);
+};
+
+/** 🛰️ agent 0.6.6 起 /api/hub 三端点（GET 查询 / POST 动态注册 / DELETE 注销）——KMODE=3 hub 中继管理，py/js/java 三端 */
+export const HUB_API_AGENT_VERSION = '0.6.6';
+
+/** 🛰️ Hub 中继管理入口 —— 仅 0.6.6+ 且 py/js/java 三端（排除 php 探针、go、java11）。
+ *  版本串 OR marks 双通道判定：正式发版的 0.6.6-* 走版本号；版本 bump 留待 publish 统一期间，
+ *  已带 0.6.6 代码但版本串仍 0.6.5-* 的构建由 marks 的 kmode3 标记放行（该标记仅 0.6.6 代码输出，不会误放行旧版）。
+ *  marks 的 kmode3 只是配置事实不代表中继就绪，可用性由 Hub tab 内 GET /api/hub 实查。 */
+export const hasHubRelay = (node: AgentNode): boolean => {
+  if (isPhpNode(node)) return false;
+  if (isGoVersion(node.baseinfo?.version)) return false;
+  if (getVersionSuffix(node.baseinfo?.version) === 'java11') return false;
+  const version = node.baseinfo?.version;
+  if (isVersionAtLeast(version, HUB_API_AGENT_VERSION)) return true;
+  return Array.isArray(node.baseinfo?.marks) && node.baseinfo!.marks!.includes('kmode3');
+};
+
+/** 📡 agent 0.6.7 起 /api/proxy/config 三端点（GET 快照 / POST 覆盖可变白名单 / DELETE 回落 env）——单一聚合端口白名单（hub 端口反代 + 本地反代路由共用），py/js/java/java11 四端 */
+export const PROXY_WHITELIST_AGENT_VERSION = '0.6.7';
+
+/** 📡 运行时端口白名单编辑入口 —— 0.6.7+ 且非 php / 非 go（API.MD 二十节支持矩阵，go 明确不实现）。
+ *  java11 支持 API 但 Hub tab 对其隐藏（同 hasHubRelay 口径），随 tab 一并不可达。 */
+export const supportsProxyWhitelist = (node: AgentNode): boolean => {
+  if (isPhpNode(node)) return false;
+  if (isGoVersion(node.baseinfo?.version)) return false;
+  return isVersionAtLeast(node.baseinfo?.version, PROXY_WHITELIST_AGENT_VERSION);
 };
 
 /** 最后连接时间的相对展示 */
@@ -89,14 +116,14 @@ export const formatArch = (archText?: string): string => {
 };
 
 // ========== 🏷 主机能力标记（baseinfo.marks，agent 0.6.0 additive，NodeCard / NodeTable / NodePreview 共用） ==========
-// 契约（Kisama_agent API.MD 第十五节）：marks 为 string[]，值域当前八枚两类、顺序固定：
-// 主机探测标记五枚（Linux 语义）在前，配置类标记三枚（agent 部署配置事实，全平台输出，agent 0.6.4 起）追加在末尾；
+// 契约（Kisama_agent API.MD 第十五节）：marks 为 string[]，值域当前九枚两类、顺序固定：
+// 主机探测标记五枚（Linux 语义）在前，配置类标记四枚（agent 部署配置事实，全平台输出，agent 0.6.4 起三枚 / 0.6.6 起增 kmode3）追加在末尾；
 // 字段缺失 = 未探测或不适用（旧版代理 / 未实现探测的低权限副本）→ 按"未知"处理，不得猜测；
 // [] = 已探测且无命中（配置类标记参与后，非 Linux 平台的 marks 不再必然为空数组）；
 // null 非法按缺失处理；未知取值必须忽略。面板只直读该字段，不做 virtualization 字符串反推。
 
 export interface MarkMeta {
-  key: 'root' | 'kvm' | 'pterodactyl' | 'systemd' | 'fuse' | 'kstore' | 'kmode1' | 'kmode2';
+  key: 'root' | 'kvm' | 'pterodactyl' | 'systemd' | 'fuse' | 'kstore' | 'kmode1' | 'kmode2' | 'kmode3';
   /** 胶囊展示文案 */
   label: string;
   /** 胶囊前置 emoji（允许为空：空时仅渲染 label，渲染端须跳过图标与前导空格） */
@@ -116,6 +143,7 @@ export const MARK_META: MarkMeta[] = [
   { key: 'kstore', icon: '💾', label: '持久化', title: '任务持久化：KSTORE 已启用且密钥有效，任务数据加密落盘，重启后自动恢复' },
   { key: 'kmode1', icon: '🌀', label: 'KMODE·1', title: 'KMODE=1 启动：自动创建临时隧道，域名写入文件并监听 stdin 指令' },
   { key: 'kmode2', icon: '📡', label: 'KMODE·2', title: 'KMODE=2 启动（含 2q/2quic）：自动创建临时隧道并静默上报 shz.al；按配置值判定，不代表隧道域名已就绪' },
+  { key: 'kmode3', icon: '🛰️', label: 'KMODE·3', title: 'KMODE=3 启动：注册到自建 kisama-hub 公网中继（出站 WS 长连接）；按配置值判定，不代表中继已就绪，可用性以 GET /api/hub 为准' },
 ];
 
 /** 规范化读取节点能力标记：非数组（缺失 / null / 非法）→ []，未知值剔除，按固有顺序输出。

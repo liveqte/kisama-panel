@@ -110,8 +110,9 @@ export function toPythonUnicodeEscape(str: string): string {
 /** KMODE+KSTORE 注入条目（部署时由 kmodeEnvEntries + kstoreEnvEntries 合并而来） */
 export type PersistEnvEntry = { key: string; value: string };
 
-/** 注入集涉及的键白名单：提取原文件头时按此过滤，agent 体内对同名键的读写不会命中完整行格式 */
-export const PERSIST_ENV_KEYS: readonly string[] = ['KMODE', 'KPATH', 'KNAME', 'KNAME_KEY', 'KSTORE_KEY', 'KSTORE'];
+/** 注入集涉及的键白名单：提取原文件头时按此过滤，agent 体内对同名键的读写不会命中完整行格式
+ *  （KMODE 家族含 0.6.6 新增的 KMODE=3 hub 三键：KHUB/KNAME/KHUB_PORTS——KNAME 与模式2 shz.al 共用） */
+export const PERSIST_ENV_KEYS: readonly string[] = ['KMODE', 'KPATH', 'KNAME', 'KNAME_KEY', 'KHUB', 'KHUB_PORTS', 'KSTORE_KEY', 'KSTORE'];
 
 /** KSTORE_KEY 校验：64 位 hex 或解码后恰 32 字节的 std base64（口径对齐 agent 端，fail-closed） */
 export function isValidKstoreKey(v: string): boolean {

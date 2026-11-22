@@ -8,12 +8,18 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-header-bar",
     "ai-header-download",
     "ai-header-export",
+    "ai-header-hub-import",
     "ai-header-import",
     "ai-header-online-stat",
     "ai-header-settings",
     "ai-header-taskcenter",
     "ai-header-theme",
-    "ai-header-webdav"
+    "ai-header-webdav",
+    "ai-hub-import-cancel",
+    "ai-hub-import-close",
+    "ai-hub-import-confirm",
+    "ai-hub-import-title",
+    "ai-hub-import-url"
   ],
   "components/AgentDownload.vue": [
     "ai-download-cdn-custom",
@@ -26,6 +32,7 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-download-copy-embed",
     "ai-download-copy-go-deploy",
     "ai-download-copy-java-deploy",
+    "ai-download-copy-khub-url",
     "ai-download-copy-node-deploy",
     "ai-download-copy-npx",
     "ai-download-copy-py-deploy",
@@ -35,9 +42,12 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-download-generate-java",
     "ai-download-generate-nodejs",
     "ai-download-generate-python",
+    "ai-download-khub",
+    "ai-download-khub-ports",
     "ai-download-kmode-0",
     "ai-download-kmode-1",
     "ai-download-kmode-2",
+    "ai-download-kmode-3",
     "ai-download-kmode-quic",
     "ai-download-kname",
     "ai-download-kname-key",
@@ -76,7 +86,26 @@ export const ANCHOR_MAP: Record<string, string[]> = {
   "components/ArgoTunnel.vue": [
     "ai-argo-close",
     "ai-argo-quic",
-    "ai-argo-title"
+    "ai-argo-tab",
+    "ai-argo-title",
+    "ai-hub-kname-input",
+    "ai-hub-ports-input",
+    "ai-hub-refresh",
+    "ai-hub-reg-edit",
+    "ai-hub-reg-edit-save",
+    "ai-hub-register-btn",
+    "ai-hub-tab",
+    "ai-hub-url-input",
+    "ai-proxy-copy",
+    "ai-proxy-refresh",
+    "ai-proxy-tab",
+    "ai-proxy-test",
+    "ai-proxy-wl-clear",
+    "ai-proxy-wl-effective",
+    "ai-proxy-wl-env",
+    "ai-proxy-wl-input",
+    "ai-proxy-wl-save",
+    "p"
   ],
   "components/DialogModal.vue": [
     "ai-dialog-cancel",
@@ -329,7 +358,7 @@ export const ANCHOR_MAP: Record<string, string[]> = {
   ]
 };
 
-export const ANCHOR_COUNT = 278;
+export const ANCHOR_COUNT = 307;
 
 /** 全部锚点平铺列表（提示词注入用） */
 export const ALL_ANCHORS: string[] = Object.values(ANCHOR_MAP).flat();
