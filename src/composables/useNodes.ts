@@ -1,7 +1,7 @@
 // src/composables/useNodes.ts
 import { ref, computed, watch, type Ref } from 'vue'; // ✨ 引入 watch 监听器
 import { AgentClient, createClientForNode, effectiveNodeDomain, statusPageNodeSummary, type BaseInfo } from '../lib/agent-client';
-import { isShzDomain, resolveShzTarget } from '../lib/shz-resolver';
+import { isShzDomain, isShzHubAlias, resolveShzTarget } from '../lib/shz-resolver';
 import { clearNodeBackoff } from '../lib/node-backoff';
 import { withRetry, mapWithConcurrency } from '../lib/retry';
 import { probeProxyPoolHealth } from '../lib/proxy-health';
@@ -334,7 +334,7 @@ export function useNodes() {
       //    失败时若已有旧地址则保留退回试连（旧隧道可能还活着），从未解析成功则直接失败——
       //    绝不回落到 shz 域名当 agent 建连（那只会得到误导性的解密/认证错误）
       let syncTargetNode = currentNode;
-      if (isShzDomain(currentNode.domain)) {
+      if (isShzDomain(currentNode.domain) && !isShzHubAlias(currentNode.domain)) {
         try {
           const resolvedUrl = await resolveShzTarget(currentNode.domain);
           if (resolvedUrl !== currentNode.resolvedUrl) {

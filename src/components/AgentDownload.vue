@@ -21,6 +21,7 @@ import {
   type AgentReleaseInfo
 } from '../lib/agent-source';
 import { scheduleConfigSync } from '../lib/config-sync-scheduler';
+import { isShzHubAlias, normalizeHubIdentity } from '../lib/shz-resolver';
 
 // ============ 配置区域 ============
 // 版本渠道 + GitHub 加速前缀（均可持久化，见 localStorage: kisama_agent_source_config）
@@ -170,9 +171,11 @@ const kmodeInvalid = computed(() => !knameValid.value || !knameKeyValid.value ||
 // 模式2：控制端按约定 KNAME 直接计算上报查询地址（响应体即隧道域名，未上报时 404）
 const shzUrl = computed(() => kname.value.trim() ? `https://shz.al/~${kname.value.trim()}` : '');
 
-// 模式3：按 KHUB + KNAME 推导中继访问地址（agent 注册成功后面板把节点地址配为该 URL 即可访问）
+// 模式3：按 KHUB + KNAME 推导中继访问地址；shz.al Hub 别名必须等 agent 实际解析后才能确定
+const khubIsAlias = computed(() => isShzHubAlias(khub.value.trim()));
 const khubUrl = computed(() => {
-  const hub = khub.value.trim().replace(/\/+$/, '');
+  if (khubIsAlias.value) return '';
+  const hub = normalizeHubIdentity(khub.value.trim());
   return (khubValid.value && hub && kname.value.trim()) ? `${hub}/${kname.value.trim()}` : '';
 });
 
@@ -192,7 +195,7 @@ const kmodeEnvEntries = computed(() => {
   if (kmode.value === '3') {
     const entries = [
       { key: 'KMODE', value: '3' },
-      { key: 'KHUB', value: khub.value.trim().replace(/\/+$/, '') },
+      { key: 'KHUB', value: normalizeHubIdentity(khub.value.trim()) },
       { key: 'KNAME', value: kname.value.trim() }
     ];
     // KHUB_PORTS 归一为无空格逗号清单（空 = 不注入，agent 缺省禁用端口反代）
@@ -361,7 +364,7 @@ const persistExportLines = computed((): string => {
   const shQuoted = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
   return persistEnvEntries.value
     .map(({ key, value }) =>
-      key === 'KNAME' || key === 'KNAME_KEY'
+      key === 'KNAME' || key === 'KNAME_KEY' || key === 'KHUB'
         ? `export ${key}=${shQuoted(value)}`
         : key === 'KMODE'
           ? `export ${key}=${value}`
@@ -813,6 +816,9 @@ const copyCommand = (cmd: string) => {
               <input type="text" data-ai-id="ai-download-khub-ports" v-model="khubPorts" placeholder="如 8000,9000（留空 = 禁用 hub 端口反代）" spellcheck="false" />
             </label>
             <p class="kmode-url-hint">📶 白名单分组管理（0.6.7 续批六）：KHUB_PORTS 只构成 HUB 组 env——仅管控 hub 端口反代（/注册名/端口/*），注册项成立后注册端口自动并入 HUB 组（运行时可经面板「Hub 中继」注册项「✏️ 编辑端口」调整）；本地反代路由（/api/proxy/端口/*）使用独立的本地组 env KPROXY_PORTS，运行时经面板「📡 本地反代」tab 编辑，两组互不影响。</p>
+            <div v-if="knameValid && khubIsAlias" class="kmode-url" data-ai-id="ai-download-khub-alias">
+              <p class="kmode-url-hint">shz.al Hub 别名仅作为 KHUB 注入，不能直接推导中继地址；注册后在面板「Hub 中继」查看真实中继地址并应用到节点。</p>
+            </div>
             <div v-if="knameValid && khubUrl" class="kmode-url">
               <div class="kmode-url-row">
                 <span>中继地址:</span>

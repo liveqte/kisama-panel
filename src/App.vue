@@ -122,6 +122,16 @@ const {
 
 
 const showForm = ref(false);
+const showAddMenu = ref(false);
+const addMenuRef = ref<HTMLElement | null>(null);
+const closeAddMenuOnOutsideClick = (event: MouseEvent) => {
+  if (showAddMenu.value && addMenuRef.value && !addMenuRef.value.contains(event.target as Node)) {
+    showAddMenu.value = false;
+  }
+};
+const closeAddMenuOnEscape = (event: KeyboardEvent) => {
+  if (event.key === 'Escape') showAddMenu.value = false;
+};
 const showGlobalSettings = ref(false);
 const showAgentDownload = ref(false);
 // 🗂️ 全局任务中心：面板级聚合视图，不绑定单节点，走简单 ref 开关（不进 panels 注册表）
@@ -203,6 +213,11 @@ const handleSaveGlobalSettings = (payload: { config: any; customStyle: string; c
 };
 
 const editNode = ref<NodeFormData | null>(null);
+const openAddNode = () => {
+  showAddMenu.value = false;
+  editNode.value = null;
+  showForm.value = true;
+};
 
 // 🔥 修复 2️⃣：添加参数 + 传递给 addNode
 const handleAddSubmit = async (data: NodeFormData) => {
@@ -321,6 +336,10 @@ const handleImport = (e: Event) => {
 const showHubImport = ref(false);
 const hubImportUrl = ref('');
 const hubImporting = ref(false);
+const openHubImport = () => {
+  showAddMenu.value = false;
+  showHubImport.value = true;
+};
 const handleHubImport = async () => {
   const base = hubImportUrl.value.trim().replace(/\/+$/, '');
   if (!/^https?:\/\/.+/i.test(base)) {
@@ -436,6 +455,8 @@ registerAiBridge({
 let themeAutoTimer: number | null = null;
 onMounted(() => {
   initTheme();
+  document.addEventListener('click', closeAddMenuOnOutsideClick);
+  document.addEventListener('keydown', closeAddMenuOnEscape);
   // 自动档时钟驱动：每分钟核对一次夜间时段，页面开着跨过 18:00/06:00 边界时自动换肤
   themeAutoTimer = window.setInterval(() => {
     if (themeMode.value === 'auto') applyTheme(isNightTime());
@@ -453,6 +474,8 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  document.removeEventListener('click', closeAddMenuOnOutsideClick);
+  document.removeEventListener('keydown', closeAddMenuOnEscape);
   // 可选：应用卸载时停止（单页面应用通常不需要，但写上更严谨）
   taskDaemon.stop();
   if (themeAutoTimer) { clearInterval(themeAutoTimer); themeAutoTimer = null; }
@@ -531,18 +554,40 @@ const getTerminalWsUrl = (node: AgentNode) => {
             📥 导入
             <input type="file" accept=".json" @change="handleImport" style="display: none" />
           </label>
-          <button
-            class="btn secondary"
-            data-ai-id="ai-header-hub-import"
-            title="从 kisama-hub 订阅拉取节点名单（GET /sub?format=json），免密钥节点走全局密钥兜底"
-            @click="showHubImport = true"
-          >
-            🛰️ Hub 订阅
-          </button>
         </div>
 
-        <div class="action-group">
-          <button class="btn primary" data-ai-id="ai-header-add" @click="showForm = true">➕ 添加</button>
+        <div class="action-group add-menu" ref="addMenuRef">
+          <button
+            type="button"
+            class="btn primary add-menu-trigger"
+            data-ai-id="ai-header-add"
+            :aria-expanded="showAddMenu"
+            aria-haspopup="menu"
+            aria-controls="header-add-menu"
+            @click="showAddMenu = !showAddMenu"
+          >
+            <span>➕ 添加</span>
+            <span class="add-menu-chevron" :class="{ open: showAddMenu }" aria-hidden="true">▾</span>
+          </button>
+          <Transition name="add-menu">
+            <div v-if="showAddMenu" id="header-add-menu" class="add-menu-popover" role="menu" data-ai-id="ai-header-add-menu">
+              <button type="button" class="add-menu-item" role="menuitem" data-ai-id="ai-header-add-node" @click="openAddNode">
+                <span aria-hidden="true">➕</span>
+                <span>添加节点</span>
+              </button>
+              <button
+                type="button"
+                class="add-menu-item"
+                role="menuitem"
+                data-ai-id="ai-header-hub-import"
+                title="从 kisama-hub 订阅拉取节点名单（GET /sub?format=json），免密钥节点走全局密钥兜底"
+                @click="openHubImport"
+              >
+                <span aria-hidden="true">🛰️</span>
+                <span>Hub 订阅</span>
+              </button>
+            </div>
+          </Transition>
         </div>
       </div>
     </header>
@@ -730,6 +775,7 @@ const getTerminalWsUrl = (node: AgentNode) => {
 
   /* ============ 弹层 z-index 阶梯（全站唯一登记处，弹窗/抽屉统一引用） ============ */
   --z-preview: 900;       /* 节点悬浮预览卡（低于一切弹层：任何弹窗/抽屉打开时都盖住它） */
+  --z-header-menu: 950;   /* 顶栏下拉菜单：高于节点预览与页面内容，低于模态弹窗 */
   --z-modal-base: 1000;   /* 普通页面级弹窗（文件管理器/任务管理器/基础终端等重工作区） */
   --z-terminal: 1200;     /* 全能终端工作区（Terminal2）：盖过文件管理器/任务管理器/AI 命令/Argo 隧道等同级工作区弹窗 */
   --z-fab: 1500;          /* 悬浮按钮/悬浮件（回收站/通知中心入口/终端最小化悬浮窗） */
@@ -787,6 +833,9 @@ const getTerminalWsUrl = (node: AgentNode) => {
   --chip-mark-fuse-bg: #fdf2f8;
   --chip-mark-fuse-border: #fbcfe8;
   --chip-mark-fuse-text: #be185d;
+  --chip-mark-netadmin-bg: #fff7ed;
+  --chip-mark-netadmin-border: #fdba74;
+  --chip-mark-netadmin-text: #c2410c;
   /* 配置类标记（agent 0.6.4 起 kstore/kmode1/kmode2）：持久化=翠绿、KMODE·1=青、KMODE·2=靛蓝 */
   --chip-mark-kstore-bg: #ecfdf5;
   --chip-mark-kstore-border: #6ee7b7;
@@ -858,6 +907,9 @@ const getTerminalWsUrl = (node: AgentNode) => {
   --chip-mark-fuse-bg: rgba(236, 72, 153, 0.14);
   --chip-mark-fuse-border: rgba(236, 72, 153, 0.4);
   --chip-mark-fuse-text: #f9a8d4;
+  --chip-mark-netadmin-bg: rgba(249, 115, 22, 0.15);
+  --chip-mark-netadmin-border: rgba(249, 115, 22, 0.4);
+  --chip-mark-netadmin-text: #fb923c;
   --chip-mark-kstore-bg: rgba(16, 185, 129, 0.15);
   --chip-mark-kstore-border: rgba(16, 185, 129, 0.4);
   --chip-mark-kstore-text: #34d399;
@@ -1031,6 +1083,79 @@ body {
   gap: 8px;  
 }
 
+.add-menu {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.add-menu-trigger {
+  white-space: nowrap;
+}
+
+.add-menu-chevron {
+  font-size: 0.75rem;
+  transition: transform 0.15s ease;
+}
+
+.add-menu-chevron.open {
+  transform: rotate(180deg);
+}
+
+.add-menu-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: var(--z-header-menu);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 200px;
+  padding: 6px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-lg);
+}
+
+.add-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 40px;
+  padding: 9px 12px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.9rem;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.add-menu-item:hover,
+.add-menu-item:focus-visible {
+  background: var(--hover-bg);
+}
+
+.add-menu-item:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
+.add-menu-enter-active,
+.add-menu-leave-active {
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+.add-menu-enter-from,
+.add-menu-leave-to {
+  opacity: 0;
+  transform: translateY(-4px);
+}
+
 .status-badge {
   padding: 6px 14px;
   background: var(--chip-syncing-bg);
@@ -1063,6 +1188,11 @@ body {
     width: 100%;
     justify-content: flex-start;
     flex-wrap: wrap;
+  }
+  .add-menu-popover {
+    left: 0;
+    right: auto;
+    max-width: calc(100vw - 64px);
   }
   /* 📱 在线统计徽章随按钮组换行，紧凑化避免挤压操作按钮 */
   .status-badge.header-online-badge {
@@ -1310,7 +1440,7 @@ body {
 
 /* ========================================================
    6.5 🏷 主机能力标记胶囊（baseinfo.marks，agent 0.6.0+）
-       全局基类 + 五色修饰：NodeCard（全量五枚）/ NodeTable（单枚身份）
+       全局基类 + 十色修饰：NodeCard（全量十枚）/ NodeTable（单枚身份）
        / NodePreview（预览能力行）三处共用，大小覆写见各组件 scoped
    ======================================================== */
 .mark-chip {
@@ -1333,6 +1463,7 @@ body {
 .mark-chip.mark-pterodactyl { background: var(--chip-mark-ptero-bg); border-color: var(--chip-mark-ptero-border); color: var(--chip-mark-ptero-text); }
 .mark-chip.mark-systemd     { background: var(--chip-mark-systemd-bg); border-color: var(--chip-mark-systemd-border); color: var(--chip-mark-systemd-text); }
 .mark-chip.mark-fuse        { background: var(--chip-mark-fuse-bg); border-color: var(--chip-mark-fuse-border); color: var(--chip-mark-fuse-text); }
+.mark-chip.mark-netadmin    { background: var(--chip-mark-netadmin-bg); border-color: var(--chip-mark-netadmin-border); color: var(--chip-mark-netadmin-text); }
 .mark-chip.mark-kstore      { background: var(--chip-mark-kstore-bg); border-color: var(--chip-mark-kstore-border); color: var(--chip-mark-kstore-text); }
 .mark-chip.mark-kmode1      { background: var(--chip-mark-kmode1-bg); border-color: var(--chip-mark-kmode1-border); color: var(--chip-mark-kmode1-text); }
 .mark-chip.mark-kmode2      { background: var(--chip-mark-kmode2-bg); border-color: var(--chip-mark-kmode2-border); color: var(--chip-mark-kmode2-text); }

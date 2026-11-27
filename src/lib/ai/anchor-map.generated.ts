@@ -5,6 +5,8 @@
 export const ANCHOR_MAP: Record<string, string[]> = {
   "App.vue": [
     "ai-header-add",
+    "ai-header-add-menu",
+    "ai-header-add-node",
     "ai-header-bar",
     "ai-header-download",
     "ai-header-export",
@@ -43,6 +45,7 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-download-generate-nodejs",
     "ai-download-generate-python",
     "ai-download-khub",
+    "ai-download-khub-alias",
     "ai-download-khub-ports",
     "ai-download-kmode-0",
     "ai-download-kmode-1",
@@ -84,10 +87,20 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "aiprompt-ttl-input"
   ],
   "components/ArgoTunnel.vue": [
+    "ai-argo-bind",
+    "ai-argo-bind-form",
+    "ai-argo-bind-key",
+    "ai-argo-bind-name",
+    "ai-argo-bind-row-cancel",
+    "ai-argo-bind-row-confirm",
+    "ai-argo-bind-row-key",
+    "ai-argo-bind-row-name",
+    "ai-argo-bind-shz",
     "ai-argo-close",
     "ai-argo-quic",
     "ai-argo-tab",
     "ai-argo-title",
+    "ai-argo-unbind",
     "ai-hub-kname-input",
     "ai-hub-ports-input",
     "ai-hub-refresh",
@@ -142,6 +155,8 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-fm-newfile-cancel",
     "ai-fm-newfile-save",
     "ai-fm-newfolder-name",
+    "ai-fm-operation-result",
+    "ai-fm-operation-result-list",
     "ai-fm-path-jump",
     "ai-fm-permission",
     "ai-fm-permission-mode",
@@ -358,7 +373,7 @@ export const ANCHOR_MAP: Record<string, string[]> = {
   ]
 };
 
-export const ANCHOR_COUNT = 307;
+export const ANCHOR_COUNT = 322;
 
 /** 全部锚点平铺列表（提示词注入用） */
 export const ALL_ANCHORS: string[] = Object.values(ANCHOR_MAP).flat();

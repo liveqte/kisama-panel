@@ -2,7 +2,7 @@
 // 上传链路共享内核：分块大小决策、裸流重试、路径切分与
 // 裸流分块上传引擎（FileManager.vue 文件管理器与 update.ts agent 自更新
 // 两条上传链路共用，勿在调用方各自硬编码）
-import type { AgentClient } from './agent-client';
+import type { AgentClient, FileUploadRawResponse } from './agent-client';
 import type { NodeRelayMode } from '../types';
 import { readProxyConfig } from './proxy-health';
 import { withRetry } from './retry';
@@ -83,12 +83,23 @@ export interface UploadProgressPayload {
   chunkMs?: number;
 }
 
-/** 响应体带 status 字段时刚性校验（老版本 agent 可能不返回该字段，跳过校验保持兼容） */
-const assertUploadOk = (res: unknown, fallback: string) => {
-  if (res && typeof res === 'object' && 'status' in res && (res as any).status !== 'ok') {
-    throw new Error((res as any)?.message || fallback);
+function uploadErrorMessage(response: FileUploadRawResponse, fallback: string): string {
+  const primary = response.message || response.error || fallback;
+  const reason = response.reason?.trim();
+  return reason && !primary.includes(reason) ? `${primary}（${reason}）` : primary;
+}
+
+export function assertUploadResponse(response: FileUploadRawResponse, isFinal: boolean, fallback = '上传失败'): void {
+  if (!response || typeof response !== 'object') {
+    throw new Error(fallback);
   }
-};
+  if (response.status !== 'ok') {
+    throw new Error(uploadErrorMessage(response, fallback));
+  }
+  if (isFinal && response.completed !== true) {
+    throw new Error(uploadErrorMessage(response, '上传未完成：代理端未确认最终写入'));
+  }
+}
 
 /**
  * 🚀 高可用自适应裸流分块上传引擎（/api/fileraw）
@@ -110,7 +121,7 @@ export async function uploadFileInChunks(
     const startTime = performance.now();
     // 🚀 裸字节一次性直传
     const res = await client.uploadFileRaw({ path, filename, content: fileBlob });
-    assertUploadOk(res, '裸流直传异常');
+    assertUploadResponse(res, true, '裸流直传异常');
     onProgress?.({
       filename,
       currentChunk: 1,
@@ -142,7 +153,7 @@ export async function uploadFileInChunks(
           total_chunks: totalChunks
         })
       );
-      assertUploadOk(res, `第 ${i + 1} 块裸流分片传输失败`);
+      assertUploadResponse(res, i === totalChunks - 1, `第 ${i + 1} 块裸流分片传输失败`);
 
       uploadedBytes += segmentSize;
       if (onProgress) {

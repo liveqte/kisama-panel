@@ -144,15 +144,40 @@ export interface SystemStatus {
 // ... 保持其余原装接口契约完全不变 (ExecRequest, ExecResponse 等等均不变) ...
 export interface ExecRequest { cmd: string; cwd?: string; env?: Record<string, string>; }
 export interface ExecResponse { result: string; exitcode: number; timeout: boolean; cmd: string; }
-export interface FileListResponse { status: string; count: number; files: any[]; }
-export interface FileAuthQueryResponse { status: string; files: any[]; }
-export interface FileAuthSetResponse { status: string; total: number; success: number; results: any[]; }
+export interface FileListResponse { status: string; count?: number; files: any[]; message?: string; error?: string; reason?: string; }
+export interface FileAuthority {
+  path: string;
+  mode?: string;
+  mode_octal?: string;
+  type?: string;
+  readable?: boolean;
+  writable?: boolean;
+  executable?: boolean;
+  mount_readonly?: boolean;
+  error?: string;
+  message?: string;
+  reason?: string;
+  [key: string]: unknown;
+}
+export interface FileAuthQueryResponse { status: string; files: FileAuthority[]; message?: string; error?: string; reason?: string; }
+export interface FileMutationResult {
+  from?: string;
+  to?: string;
+  path?: string;
+  status: string;
+  error?: string | null;
+  message?: string | null;
+  reason?: string | null;
+  applied?: string;
+  [key: string]: unknown;
+}
+export interface FileAuthSetResponse { status: string; total?: number; success?: number; results?: FileMutationResult[]; message?: string; error?: string; reason?: string; }
 export interface FileCatResponse { status: string; path: string; content: string; encoding: string; is_binary: boolean; size: number; }
 export interface FileDownloadResponse { headers: Record<string, string>; body: string; }
-export interface FileDeleteResponse { status: string; results: any[]; }
-export interface FileMoveResponse { status: string; total: number; success: number; results: any[]; }
-export interface FileNewDirResponse { status: string; path: string; }
-export interface FileZipResponse { status: string; message?: string; path: string; entries: number; size: number; results: { item: string; status: string; added?: number }[]; }
+export interface FileDeleteResponse { status: string; results?: FileMutationResult[]; message?: string; error?: string; reason?: string; }
+export interface FileMoveResponse { status: string; total?: number; success?: number; results?: FileMutationResult[]; message?: string; error?: string; reason?: string; }
+export interface FileNewDirResponse { status: string; path?: string; message?: string; error?: string; reason?: string; }
+export interface FileZipResponse { status: string; message?: string; path: string; entries: number; size: number; results: { item: string; status: string; added?: number; error?: string }[]; }
 export interface FileUnzipResponse { status: string; message?: string; path: string; dest: string; extracted: number; skipped: number; files: string[]; files_truncated?: boolean; }
 export interface TaskListResponse { status: string; count: number; tasks: string[]; }
 export interface TaskSetResponse { status: string; count: number; tasks: string[]; executed: any[]; }
@@ -177,9 +202,120 @@ export interface FileUploadRawResponse {
   status: string;
   path?: string;
   chunk_id?: number;
-  completed: boolean;         // 指示文件是否在后端全部接收并合并完成
-  message: string;
+  completed?: boolean;
+  message?: string;
+  error?: string;
+  reason?: string;
 }
+
+export type FileOperationKind = 'mutation' | 'delete' | 'authority';
+export type FileOperationConclusion = 'success' | 'partial' | 'error' | 'unknown';
+export interface FileOperationItemSummary {
+  path: string;
+  status: string;
+  message: string;
+  raw: Record<string, unknown>;
+}
+export interface FileOperationSummary {
+  conclusion: FileOperationConclusion;
+  total: number;
+  success: number;
+  failed: number;
+  skipped: number;
+  notFound: number;
+  unknown: number;
+  message: string;
+  items: FileOperationItemSummary[];
+  inconsistent: boolean;
+}
+
+const normalizeFileStatus = (value: unknown): string => String(value ?? '').trim().toLowerCase();
+const firstFileMessage = (...values: unknown[]): string => {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return '';
+};
+const fileCount = (value: unknown): number | undefined => {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
+  return Math.floor(value);
+};
+const isFileRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
+
+function summarizeFileBatch(response: unknown, requestedCount: number, kind: FileOperationKind): FileOperationSummary {
+  const record = isFileRecord(response) ? response : {};
+  const outerStatus = normalizeFileStatus(record.status);
+  const rawResults = Array.isArray(record.results) ? record.results : null;
+  const declaredTotal = fileCount(record.total);
+  const declaredSuccess = fileCount(record.success);
+  const total = requestedCount > 0 ? requestedCount : declaredTotal ?? rawResults?.length ?? 0;
+  const items: FileOperationItemSummary[] = (rawResults ?? []).map((raw, index) => {
+    const item = isFileRecord(raw) ? raw : {};
+    const status = normalizeFileStatus(item.status) || 'unknown';
+    return {
+      path: firstFileMessage(item.path, item.to, item.from) || `第 ${index + 1} 项`,
+      status,
+      message: firstFileMessage(item.message, item.error, item.reason),
+      raw: item,
+    };
+  });
+
+  let success = 0;
+  let failed = 0;
+  let skipped = 0;
+  let notFound = 0;
+  let unknown = 0;
+  for (const item of items) {
+    if ((kind === 'delete' && item.status === 'deleted') || (kind !== 'delete' && item.status === 'ok')) success++;
+    else if (item.status === 'skipped') skipped++;
+    else if (item.status === 'not_found') notFound++;
+    else if (!item.status || item.status === 'unknown') unknown++;
+    else failed++;
+  }
+
+  const inconsistent = !!(
+    (declaredTotal !== undefined && declaredTotal !== total)
+    || (declaredSuccess !== undefined && rawResults !== null && declaredSuccess !== success)
+    || (rawResults !== null && rawResults.length !== total)
+  );
+  const message = firstFileMessage(record.message, record.error, record.reason);
+  let conclusion: FileOperationConclusion;
+
+  if (total === 0) {
+    conclusion = 'error';
+  } else if (rawResults !== null) {
+    const complete = kind === 'delete'
+      ? failed === 0 && unknown === 0 && items.length === total
+      : success === total && items.length === total;
+    if (outerStatus === 'error' || outerStatus === 'failed') conclusion = 'error';
+    else if (!outerStatus || outerStatus === 'ok') {
+      conclusion = complete && !inconsistent ? 'success' : (success > 0 || (kind === 'delete' && notFound > 0) ? 'partial' : 'error');
+    } else {
+      conclusion = success > 0 || (kind === 'delete' && notFound > 0) ? 'partial' : 'error';
+    }
+  } else if (kind === 'delete') {
+    conclusion = outerStatus === 'error' || outerStatus === 'failed' ? 'error' : 'unknown';
+  } else if (outerStatus === 'ok') {
+    const countsComplete = (declaredTotal === undefined || declaredTotal === total)
+      && (declaredSuccess === undefined || declaredSuccess === total);
+    if (kind === 'authority') {
+      conclusion = declaredTotal !== undefined && declaredSuccess !== undefined && countsComplete ? 'success' : 'unknown';
+    } else {
+      conclusion = countsComplete ? 'success' : 'unknown';
+    }
+  } else {
+    conclusion = outerStatus === 'partial' ? 'partial' : (outerStatus === 'error' || outerStatus === 'failed' ? 'error' : 'unknown');
+  }
+
+  return { conclusion, total, success, failed, skipped, notFound, unknown, message, items, inconsistent };
+}
+
+export const summarizeFileMutationResponse = (response: unknown, requestedCount: number): FileOperationSummary =>
+  summarizeFileBatch(response, requestedCount, 'mutation');
+export const summarizeFileDeleteResponse = (response: unknown, requestedCount: number): FileOperationSummary =>
+  summarizeFileBatch(response, requestedCount, 'delete');
+export const summarizeFileAuthorityResponse = (response: unknown, requestedCount: number): FileOperationSummary =>
+  summarizeFileBatch(response, requestedCount, 'authority');
 
 // ==================== Argo 临时隧道模块（内网映射） ====================
 
@@ -194,6 +330,9 @@ export interface ArgoTunnel {
   last_error_at?: string | null;      // 最近一次失败时间（ISO8601 UTC；java 版 null 时省略字段）
   consecutive_failures?: number;      // 当前连续失败轮数（成功注册即清零）
   last_registered_at?: string | null; // 最近一次成功注册时间（ISO8601 UTC；java 版 null 时省略字段）
+  // agent 0.6.8 additive：shz.al 上报绑定（§32「动态绑定 shz.al 上报」语义）。未绑定为 null / 字段省略（java 版 null 时省略）
+  shz_name?: string | null;           // 绑定上报名（缺省派生「KNAME-端口」）；绑定后恒可见（首次上报异步进行，不影响该字段出现）
+  shz_url?: string | null;            // 绑定上报地址（shz.al 发布页完整 URL）；管理密钥不随任何响应下发
 }
 export interface ArgoTunnelListResponse {
   status: string;
@@ -204,6 +343,11 @@ export interface ArgoCreateRequest {
   port?: number;              // 缺省时使用 agent 自身监听端口
   duplicate?: boolean;        // true 时允许同一端口重复创建
   quic?: boolean;             // agent 0.6.2 additive：该隧道边缘传输走 QUIC（UDP/7844），缺省 false = h2（TCP/7844）；旧版 agent 静默忽略
+  // agent 0.6.8 additive：创建后绑定 shz.al 上报（shz/shz_name/shz_key 任一非空即等效绑定）。
+  // 绑定参数在注册前校验（400/409 不建隧道，无孤儿隧道）；名称缺省派生「KNAME-端口」、密钥缺省派生「名称+123」
+  shz?: boolean;              // true = 创建后绑定（缺省派生名/密钥）
+  shz_name?: string;          // 显式上报名（完整覆盖派生值，不再拼端口；≥3 字符，限字母数字及 +_-$=@,;/[]*）
+  shz_key?: string;           // 显式管理密钥（完整覆盖派生值；≥8 字符）；不随查询/绑定响应下发
 }
 export interface ArgoCreateResponse {
   status: string;
@@ -216,6 +360,9 @@ export interface ArgoCreateResponse {
   last_error?: string | null;
   last_error_at?: string | null;
   consecutive_failures?: number;
+  // 0.6.8 additive：绑定成功时返回（shz_url 为预测发布页地址，首次上报异步进行）；未绑定时省略/null（py 端 exclude_none）
+  shz_name?: string | null;
+  shz_url?: string | null;
   message?: string;
 }
 export interface ArgoDeleteRequest {
@@ -226,8 +373,25 @@ export interface ArgoDeleteResponse {
   status: string;
   deleted: number;
   port: number;
-  tunnels?: ArgoTunnel[];
+  tunnels?: ArgoTunnel[];     // 0.6.8 起：绑定条目同样携带删除前的 shz_name/shz_url 供复核
   message?: string;
+}
+/** 绑定/解绑 shz.al 上报请求（POST /api/argo/bind 全字段；DELETE 仅取 port/tunnel_domain） */
+export interface ArgoBindRequest {
+  port: number;               // 必填：目标隧道转发端口
+  tunnel_domain?: string;     // 同端口多隧道时精确定位；缺省且仅一条隧道时直接绑定该条
+  shz_name?: string;          // 显式上报名（≥3 字符，限字母数字及 +_-$=@,;/[]*）；缺省派生「KNAME-端口」
+  shz_key?: string;           // 显式管理密钥（≥8 字符）；缺省派生「最终名称+123」；不随响应下发
+}
+export type ArgoUnbindRequest = Pick<ArgoBindRequest, 'port' | 'tunnel_domain'>;
+export interface ArgoBindResponse {
+  status: string;             // "ok" / "error"
+  bound: boolean;             // true=已绑定（POST 成功）/ false=失败；DELETE 成功恒 false
+  port: number;
+  tunnel_domain?: string;     // 目标隧道公网域名（成功时返回）
+  shz_name?: string | null;   // 绑定上报名（成功时返回；解绑成功后 null）
+  shz_url?: string | null;    // 绑定上报地址（成功时返回；解绑成功后 null）
+  message?: string;           // 失败原因（仅 status=error 时出现）
 }
 
 // ==================== Hub 中继模块（KMODE=3，agent 0.6.6+，py/js/java） ====================
@@ -238,9 +402,11 @@ export interface ArgoDeleteResponse {
 export interface HubRegistrationSnapshot {
   tunnel_status: 'alive' | 'reconnecting' | 'failed'; // 中继隧道状态（对齐 /api/argo 三态惯例）
   source: 'startup' | 'dynamic';                      // 注册来源：startup=KMODE=3 静态注册 / dynamic=POST /api/hub 动态注册
-  hub: string;                  // hub 基址（尾斜杠已剥）
+  hub: string;                  // 原始 hub 配置；shz.al 别名的尾斜杠属于别名身份
   kname: string;                // 注册名（注册表唯一键）
-  url: string;                  // 中继访问地址 = hub/kname（可直接用作面板节点 domain，签名路径自动剥 kname 前缀）
+  url: string;                  // 中继访问地址；别名首次解析前可能仍指向 shz.al
+  resolved_hub?: string | null; // 最后一次成功解析的真实 Hub，仅供展示，不是拨号缓存
+  public_url?: string | null;   // 公网 Hub 基址，不含 /{kname}
   ports: number[];              // 端口反代白名单（KHUB_PORTS，空 = 禁用端口反代）
   consecutive_failures: number; // 当前连续失败轮数
   last_error?: string | null;         // 最近一次失败原因
@@ -324,14 +490,39 @@ export class AgentAPIError extends Error {
   }
 }
 
-// 从非 2xx 响应体提取可读错误信息：优先 JSON 的 message 字段，其次剥离 HTML 标签后的纯文本（截断），兜底 HTTP 状态码
+// 从非 2xx 响应体提取可读错误信息：兼容 JSON 字符串与对象，优先 message/error/reason，再回退纯文本
 const extractErrorMessage = (data: unknown, statusCode: number): string => {
-  if (data && typeof data === 'object') {
-    const msg = (data as Record<string, unknown>).message;
-    if (typeof msg === 'string' && msg.trim()) return msg.trim();
-  } else if (typeof data === 'string' && data.trim()) {
-    const text = data.trim().replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
-    if (text) return text.length > 120 ? `${text.slice(0, 120)}…` : text;
+  const cleanText = (text: string): string => {
+    const cleaned = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    return cleaned.length > 120 ? `${cleaned.slice(0, 120)}…` : cleaned;
+  };
+  const fromObject = (value: unknown): string => {
+    if (!value || typeof value !== 'object') return '';
+    const record = value as Record<string, unknown>;
+    for (const key of ['message', 'error', 'reason']) {
+      const field = record[key];
+      if (typeof field === 'string' && field.trim()) return cleanText(field);
+      if (field && typeof field === 'object') {
+        const nested = fromObject(field);
+        if (nested) return nested;
+      }
+    }
+    return '';
+  };
+
+  if (typeof data === 'string') {
+    const text = data.trim();
+    if (text) {
+      try {
+        const parsed = JSON.parse(text);
+        const message = fromObject(parsed);
+        if (message) return message;
+      } catch { /* 非 JSON 错误体按纯文本处理 */ }
+      return cleanText(text);
+    }
+  } else {
+    const message = fromObject(data);
+    if (message) return message;
   }
   return `请求失败 (HTTP ${statusCode})`;
 };
@@ -1177,11 +1368,8 @@ export class AgentClient {
         body: data.content as any,
         signal: controller.signal
       });
-      if (res.status !== 200) {
-        throw new Error(`分块传输被网关拦截 (HTTP ${res.status}): ${res.statusText || '服务暂不可用或文件过大'}`);
-      }
       let rawText = await res.text();
-      
+
       // 6. 顺畅接入现有的 ECIES 密文响应流安全解密管道（同时嗅探节点运行模式）
       // 🌟 模式位规范 (docs/API.MD 第十节)：x-encrypted: false ⇒ 节点处于 DEBUG 模式
       const rawEncryptedHeader = res.headers.get("x-encrypted") || res.headers.get("X-Encrypted");
@@ -1198,10 +1386,26 @@ export class AgentClient {
       // 0.5.6+ 响应解密路由（docs/API.MD 十二）：fileraw 的 JSON 响应同样按端点/版本自适应
       // （请求体裸流不加密的约定不变，机密性由传输层承担）
       if (!this.plaintextMode && (isEncryptedHeader || this.eciesSkPem || this.sessionKey)) {
-        rawText = await this.decryptEncryptedJson(rawText, { isEncryptedHeader, isBaseInfoEndpoint: false });
+        try {
+          rawText = await this.decryptEncryptedJson(rawText, { isEncryptedHeader, isBaseInfoEndpoint: false });
+        } catch (decryptErr) {
+          if (res.ok) throw decryptErr;
+        }
       }
 
-      return JSON.parse(rawText) as FileUploadRawResponse;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        if (!res.ok) {
+          throw new AgentAPIError(extractErrorMessage(rawText, res.status), res.status, rawText);
+        }
+        throw new Error(`上传响应解析失败：${data.filename}`);
+      }
+      if (!res.ok) {
+        throw new AgentAPIError(extractErrorMessage(parsed, res.status), res.status, parsed);
+      }
+      return parsed as FileUploadRawResponse;
     } catch (err: any) {
       if (err.name === 'AbortError') throw new Error(`二进制直传超时 (${this.timeout}ms): ${data.filename}`);
       throw err;
@@ -1326,6 +1530,25 @@ export class AgentClient {
    */
   async deleteArgoTunnel(data: ArgoDeleteRequest): Promise<ArgoDeleteResponse> {
     return this.request<ArgoDeleteResponse>("DELETE", "/api/argo", data);
+  }
+
+  /**
+   * 🔗 绑定隧道的 shz.al 上报（agent 0.6.8+，py/js/java/java11 四端）
+   * POST /api/argo/bind —— 给已启动的临时隧道绑定 shz.al 静默上报（复用 KMODE=2 协议）。
+   * 名称/密钥缺省派生（KNAME-端口 / 名称+123）；绑定成功写入 KSTORE data.argobinds 并异步首次上报。
+   * KMODE=1/2 自建隧道拒绝（409）；该端口已有其他绑定隧道拒绝（409）；重复绑定同一隧道 = 幂等重报。
+   */
+  async bindArgoShz(data: ArgoBindRequest): Promise<ArgoBindResponse> {
+    return this.request<ArgoBindResponse>("POST", "/api/argo/bind", data);
+  }
+
+  /**
+   * ✂️ 解绑隧道的 shz.al 上报（agent 0.6.8+）
+   * DELETE /api/argo/bind —— 保留隧道本身，清绑定字段与 KSTORE 持久化条目，并后台删除远端 shz.al 记录
+   * （删除失败静默，远端记录 7 天自然过期兜底）。目标隧道无绑定时 404。
+   */
+  async unbindArgoShz(data: ArgoUnbindRequest): Promise<ArgoBindResponse> {
+    return this.request<ArgoBindResponse>("DELETE", "/api/argo/bind", data);
   }
 
   // ==================== Hub 中继（KMODE=3，agent 0.6.6+） ====================

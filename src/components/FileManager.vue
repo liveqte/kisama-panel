@@ -7,8 +7,8 @@ const lastPathByDomain = new Map<string, string>()
 
 <script setup lang="ts">
 import { ref, shallowRef, computed, watch, nextTick, type Ref } from 'vue'
-import { AgentClient, createClientForNode, effectiveNodeDomain } from '../lib/agent-client'
-import { getUploadChunkSize, uploadFileInChunks } from '../lib/upload-chunk'
+import { AgentClient, createClientForNode, effectiveNodeDomain, summarizeFileMutationResponse, summarizeFileDeleteResponse, summarizeFileAuthorityResponse, type FileAuthQueryResponse, type FileOperationSummary } from '../lib/agent-client'
+import { assertUploadResponse, getUploadChunkSize, uploadFileInChunks } from '../lib/upload-chunk'
 import { useDirPicker, getParentPath } from '../composables/useDirPicker'
 import { isVersionAtLeast } from '../lib/version'
 import { formatBytes } from '../lib/format'
@@ -43,6 +43,7 @@ const uploadSpeed = ref('')
 const client = shallowRef<AgentClient | null>(null)
 const lastNodeDomain = ref<string>('')
 const loading = ref(false)
+const loadError = ref('')
 const currentPath = ref('./')
 const pathHistory = ref<string[]>([])
 const files = ref<any[]>([])
@@ -50,7 +51,7 @@ const selectedFiles = ref<Set<string>>(new Set())
 const agentVersion = ref<string>('')
 
 const isQueryingAuth = ref(false)
-const authDetails = ref<{ readable?: boolean; writable?: boolean; executable?: boolean }>({})
+const authDetails = ref<{ readable?: boolean; writable?: boolean; executable?: boolean; mount_readonly?: boolean }>({})
 const editableContent = ref('')
 
 const isPreviewEditable = computed(() => {
@@ -172,7 +173,7 @@ function onEditorScroll(e: Event, gutter: HTMLElement | null) {
   if (gutter) gutter.scrollTop = (e.target as HTMLElement).scrollTop
 }
 
-const isDirectory = (file: any) => file.type === 'dir' || file.type === 'directory'
+const isDirectory = (file: any) => String(file?.type ?? '').trim().toLowerCase() === 'dir' || String(file?.type ?? '').trim().toLowerCase() === 'directory'
 
 // 📦 ZIP 压缩/解压（/api/file/zip、/api/file/unzip）：0.5.4 起各语言版本（php/go/py）均可用
 const canArchive = computed(() => isVersionAtLeast(agentVersion.value, '0.5.4'))
@@ -191,15 +192,14 @@ async function saveNewFile() {
   showNewFileEditor.value = false;
 
   try {
+    await assertWritableTarget(targetDir)
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
     const res = await client.value!.uploadFileRaw({
       path: targetDir,
       filename: filename,
       content: blob
     });
-    if (!res || res.status !== 'ok') {
-      throw new Error(res?.message || '探针接收裸流异常');
-    }
+    assertUploadResponse(res, true, '探针接收裸流异常');
     showToast(`文件 “${filename}” 创建成功`, 'success');
     refresh(); 
   } catch (err: any) {
@@ -265,8 +265,10 @@ async function loadFiles(path?: string) {
   if (!client.value) return
   const targetPath = path ?? currentPath.value
   loading.value = true
+  loadError.value = ''
   try {
     const res = await client.value.listFiles(targetPath, false)
+    assertFileResponseOk(res, '代理端未返回目录状态')
     // 版本/模式位随首个成功响应落定（响应头嗅探或预热会话），同步展示态
     syncSessionDisplayState()
     files.value = res.files || []
@@ -275,7 +277,8 @@ async function loadFiles(path?: string) {
     selectedFiles.value.clear()
   } catch (err: any) {
     console.error(`[FileManager] 请求失败:`, err)
-    showToast(`加载目录失败: ${err.message}`, 'error')
+    loadError.value = err.message || '未知错误'
+    showToast(`加载目录失败: ${loadError.value}`, 'error')
   } finally {  // 🎯 修正为 finally
     loading.value = false
   }
@@ -358,8 +361,8 @@ const sortedFiles = computed(() => {
     return sortAsc.value ? valA - valB : valB - valA
   })
   return list.sort((a, b) => {
-    if (a.type === 'dir' && b.type !== 'dir') return -1
-    if (a.type !== 'dir' && b.type === 'dir') return 1
+    if (isDirectory(a) && !isDirectory(b)) return -1
+    if (!isDirectory(a) && isDirectory(b)) return 1
     return 0
   })
 })
@@ -429,7 +432,9 @@ async function createNewFolder() {
   const targetPath = joinPath(currentPath.value, folderName)
   newFolderName.value = ''
   try {
-    await client.value!.createDirectory(targetPath)
+    await assertWritableTarget(currentPath.value)
+    const res = await client.value!.createDirectory(targetPath)
+    assertFileResponseOk(res, '代理端未返回目录创建状态')
     refresh()
     showToast(`文件夹 “${folderName}” 创建成功`, 'success')
   } catch (err: any) {
@@ -440,6 +445,67 @@ async function createNewFolder() {
 const showDeleteConfirmDialog = ref(false)
 const pendingDeletePaths = ref<string[]>([])
 const pendingDeleteCount = computed(() => pendingDeletePaths.value.length)
+
+const showOperationResultDialog = ref(false)
+const operationResult = ref<{ title: string; summary: FileOperationSummary } | null>(null)
+
+function fileResponseMessage(response: { message?: string; error?: string; reason?: string } | null | undefined, fallback: string): string {
+  return response?.message || response?.error || response?.reason || fallback
+}
+
+function assertFileResponseOk(response: { status?: string; message?: string; error?: string; reason?: string } | null | undefined, fallback: string): void {
+  if (!response || response.status !== 'ok') {
+    throw new Error(fileResponseMessage(response, fallback))
+  }
+}
+
+function normalizeAuthorityPath(path: string): string {
+  return path.replace(/\\/g, '/').replace(/\/+$/, '') || '/'
+}
+
+async function assertWritableTarget(targetPath: string): Promise<void> {
+  if (!client.value) return
+  let response: FileAuthQueryResponse
+  try {
+    response = await client.value.queryFileAuthority([targetPath])
+  } catch {
+    return
+  }
+  if (response?.status !== 'ok' || !Array.isArray(response.files)) return
+  const target = normalizeAuthorityPath(targetPath)
+  const info = response.files.find(item => item && typeof item.path === 'string' && normalizeAuthorityPath(item.path) === target)
+  if (info?.mount_readonly === true) {
+    throw new Error(`只读挂载，禁止写入：${targetPath}`)
+  }
+}
+
+function operationResultMessage(title: string, summary: FileOperationSummary): string {
+  const parts = [`${title}：成功 ${summary.success}/${summary.total}`]
+  if (summary.failed) parts.push(`失败 ${summary.failed}`)
+  if (summary.skipped) parts.push(`跳过 ${summary.skipped}`)
+  if (summary.notFound) parts.push(`已不存在 ${summary.notFound}`)
+  if (summary.unknown) parts.push(`未知 ${summary.unknown}`)
+  if (summary.conclusion === 'unknown') parts.push('结果不可确认，请刷新核对')
+  if (summary.message) parts.push(summary.message)
+  return parts.join('，')
+}
+
+function finishFileOperation(title: string, summary: FileOperationSummary, successMessage: string): void {
+  refresh()
+  if (summary.conclusion === 'success') {
+    showToast(successMessage, 'success')
+    return
+  }
+  showToast(operationResultMessage(title, summary), summary.conclusion === 'partial' ? 'info' : 'error')
+  operationResult.value = { title, summary }
+  showOperationResultDialog.value = true
+}
+
+function permissionTag(value: boolean | undefined, positive: string, negative: string): { text: string; cls: string } {
+  if (value === true) return { text: positive, cls: 'ok' }
+  if (value === false) return { text: negative, cls: 'no' }
+  return { text: '未知', cls: 'unknown' }
+}
 
 function deleteSelected() {
   const paths = Array.from(selectedFiles.value)
@@ -456,9 +522,10 @@ async function confirmDelete() {
   try {
     // 🌟 PHP 代理优先 POST /api/file/delete 的路由决策已下沉至 AgentClient.deleteFiles
     // （依据 baseinfo/x-agent-version 识别 PHP），此处统一调用即可
-    await client.value!.deleteFiles(paths)
-    refresh()
-    showToast(`成功删除 ${count} 个项目`, 'success')
+    const res = await client.value!.deleteFiles(paths)
+    const summary = summarizeFileDeleteResponse(res, count)
+    const successMessage = `成功删除 ${summary.success} 个项目${summary.notFound ? `，${summary.notFound} 个已不存在` : ''}`
+    finishFileOperation('删除', summary, successMessage)
   } catch (err: any) {
     showToast(`删除失败：${err.message}`, 'error')
   }
@@ -487,6 +554,7 @@ async function doRename() {
     return
   }
   const oldPath = renameTarget.value.path
+  const oldName = renameTarget.value.name
   const newNameTrim = newName.value.trim()
   const parent = getParentPath(oldPath)
   const newPath = joinPath(parent, newNameTrim)
@@ -500,9 +568,9 @@ async function doRename() {
   }
 
   try {
-    await client.value!.moveFiles({ [oldPath]: newPath })
-    refresh()
-    showToast(`重命名成功：${renameTarget.value.name} → ${newNameTrim}`, 'success')
+    const res = await client.value!.moveFiles({ [oldPath]: newPath })
+    const summary = summarizeFileMutationResponse(res, 1)
+    finishFileOperation('重命名', summary, `重命名成功：${oldName} → ${newNameTrim}`)
   } catch (err: any) {
     showToast(`重命名失败：${err.message}`, 'error')
   } finally {
@@ -572,6 +640,7 @@ async function handleUpload(e: Event) {
     const dir = currentPath.value === '.' ? './' : currentPath.value
     const targetFullPath = dir === './' ? `${dir}${file.name}` : `${dir.replace(/\/$/, '')}/${file.name}`
 
+    await assertWritableTarget(dir)
     await uploadFileInChunks(client.value!, targetFullPath, file, (p) => {
       currentChunk.value = p.currentChunk
       uploadProgress.value = p.progress
@@ -623,13 +692,14 @@ async function saveAndClosePreview() {
   const filename = fileContentPath.value.split('/').pop() || 'untitled'
   const targetDir = getParentPath(fileContentPath.value)   
   try {
+    await assertWritableTarget(fileContentPath.value)
     const blob = new Blob([editableContent.value], { type: 'text/plain;charset=utf-8' });
     const res = await client.value!.uploadFileRaw({
       path: targetDir,
       filename: filename,
       content: blob
     });
-    if (!res || res.status !== 'ok') throw new Error(res?.message || '保存裸数据异常');
+    assertUploadResponse(res, true, '保存裸数据异常');
     showToast(`文件 “${filename}” 保存成功`, 'success')
     refresh()                    
     showFileContentDialog.value = false
@@ -653,22 +723,26 @@ async function openPermissionDialog(file: any) {
     if (!client.value) return
     const res = await client.value.queryFileAuthority([file.path])
     if (res.status === 'ok' && res.files && res.files.length > 0) {
-      const info = res.files[0]
-      if (info.mode_octal) {
-        permissionMode.value = info.mode_octal.replace(/^0o/, '')
-      } else {
-        const match = info.mode.match(/[0-7]{3,4}$/)
-        permissionMode.value = match ? match[0] : '644'
-      }
-      authDetails.value = {
-        readable: info.readable,
-        writable: info.writable,
-        executable: info.executable
+      const target = normalizeAuthorityPath(file.path)
+      const info = res.files.find(item => normalizeAuthorityPath(item.path) === target)
+      if (info) {
+        if (info.mode_octal) {
+          permissionMode.value = info.mode_octal.replace(/^0o/, '')
+        } else {
+          const match = info.mode?.match(/[0-7]{3,4}$/)
+          permissionMode.value = match ? match[0] : '644'
+        }
+        authDetails.value = {
+          readable: info.readable,
+          writable: info.writable,
+          executable: info.executable,
+          mount_readonly: info.mount_readonly
+        }
       }
     }
   } catch (err: any) {
     console.error('获取权限详情失败:', err)
-    const match = file.mode.match(/[0-7]{3,4}$/)
+    const match = file.mode?.match(/[0-7]{3,4}$/)
     permissionMode.value = match ? match[0] : '644'
   } finally {
     isQueryingAuth.value = false
@@ -682,11 +756,15 @@ async function doSetPermission() {
     showPermissionDialog.value = false
     return
   }
+  if (authDetails.value.mount_readonly === true) {
+    showToast('只读挂载，禁止修改权限', 'error')
+    return
+  }
   showPermissionDialog.value = false
   try {
-    await client.value!.setFileAuthority({ [target.path]: mode })
-    refresh()
-    showToast(`权限设置成功：${target.name} → ${mode}`, 'success')
+    const res = await client.value!.setFileAuthority({ [target.path]: mode })
+    const summary = summarizeFileAuthorityResponse(res, 1)
+    finishFileOperation('权限设置', summary, `权限设置成功：${target.name} → ${mode}`)
   } catch (err: any) {
     showToast(`权限设置失败：${err.message}`, 'error')
   }
@@ -717,9 +795,9 @@ async function doCut() {
     mappings[file.path] = destPath
   }
   try {
-    await client.value!.moveFiles(mappings)
-    refresh()
-    showToast(`成功剪切 ${targets.length} 个项目到 ${dest}`, 'success')
+    const res = await client.value!.moveFiles(mappings)
+    const summary = summarizeFileMutationResponse(res, targets.length)
+    finishFileOperation('剪切', summary, `成功剪切 ${summary.success} 个项目到 ${dest}`)
   } catch (err: any) {
     showToast(`剪切失败：${err.message}`, 'error')
   }
@@ -755,6 +833,7 @@ async function doCopy() {
 
   try {
     const destRes = await client.value!.listFiles(destDir, false)
+    assertFileResponseOk(destRes, '无法读取目标目录')
     const existingNames = (destRes.files || []).map(f => f.name)
     const mappings: Record<string, string> = {}
 
@@ -766,9 +845,9 @@ async function doCopy() {
       }
       mappings[file.path] = joinPath(destDir, destName)
     }
-    await client.value!.copyFiles(mappings)
-    refresh()
-    showToast(`成功复制 ${targets.length} 个项目到 ${destDir}`, 'success')
+    const res = await client.value!.copyFiles(mappings)
+    const summary = summarizeFileMutationResponse(res, targets.length)
+    finishFileOperation('复制', summary, `成功复制 ${summary.success} 个项目到 ${destDir}`)
   } catch (err: any) {
     showToast(`复制失败：${err.message}`, 'error')
   }
@@ -823,7 +902,6 @@ const showCompressDialog = ref(false)
 const compressZipName = ref('')
 const compressTargets = ref<any[]>([])
 const archiveBusyText = ref('')
-
 function generateZipName(baseName: string, existingNames: string[]): string {
   const stem = baseName.replace(/\.zip$/i, '')
   let candidate = `${stem}.zip`
@@ -1133,8 +1211,11 @@ function handleContextAction(action: 'enter' | 'preview' | 'download' | 'rename'
                     <button class="action-btn delete-btn" data-ai-id="ai-fm-delete-single" @click.stop="deleteSingle(file)" title="删除">🗑️</button>
                   </td>
                 </tr>
-                <tr v-if="files.length === 0 && !loading">
+                <tr v-if="files.length === 0 && !loading && !loadError">
                   <td colspan="5" class="empty-msg">目录为空</td>
+                </tr>
+                <tr v-else-if="files.length === 0 && !loading && loadError">
+                  <td colspan="5" class="empty-msg error-msg">目录加载失败：{{ loadError }}</td>
                 </tr>
               </tbody>
             </table>
@@ -1208,12 +1289,13 @@ function handleContextAction(action: 'enter' | 'preview' | 'download' | 'rename'
         <div class="file-info"><span>当前项目：</span><code>{{ permissionTarget?.path }}</code></div>
         <div class="input-group">
           <label>八进制权限（Octal）</label>
-          <input v-model="permissionMode" data-ai-id="ai-fm-permission-mode" :placeholder="isQueryingAuth ? '正在同步云端权限...' : '例如：755 或 644'" :disabled="isQueryingAuth" autofocus />
+          <input v-model="permissionMode" data-ai-id="ai-fm-permission-mode" :placeholder="isQueryingAuth ? '正在同步云端权限...' : '例如：755 或 644'" :disabled="isQueryingAuth || authDetails.mount_readonly === true" autofocus />
         </div>
+        <div v-if="authDetails.mount_readonly === true" class="mount-readonly-warning">只读挂载：权限位可写不代表文件系统可写，禁止修改权限。</div>
         <div v-if="!isQueryingAuth" class="status-tags">
-          <div :class="['tag', authDetails.readable ? 'ok' : 'no']">{{ authDetails.readable ? '✔ 可读' : '✘ 不可读' }}</div>
-          <div :class="['tag', authDetails.writable ? 'ok' : 'no']">{{ authDetails.writable ? '✔ 可写' : '✘ 不可写' }}</div>
-          <div :class="['tag', authDetails.executable ? 'ok' : 'no']">{{ authDetails.executable ? '✔ 可执行' : '✘ 不可执行' }}</div>
+          <div :class="['tag', permissionTag(authDetails.readable, '✔ 可读', '✘ 不可读').cls]">{{ permissionTag(authDetails.readable, '✔ 可读', '✘ 不可读').text }}</div>
+          <div :class="['tag', permissionTag(authDetails.writable, '✔ 可写', '✘ 不可写').cls]">{{ permissionTag(authDetails.writable, '✔ 可写', '✘ 不可写').text }}</div>
+          <div :class="['tag', permissionTag(authDetails.executable, '✔ 可执行', '✘ 不可执行').cls]">{{ permissionTag(authDetails.executable, '✔ 可执行', '✘ 不可执行').text }}</div>
         </div>
       </div>
     </DialogModal>
@@ -1259,6 +1341,42 @@ function handleContextAction(action: 'enter' | 'preview' | 'download' | 'rename'
         <p class="warning-icon">⚠️</p>
         <p>确定要删除 <strong>{{ pendingDeleteCount }}</strong> 个项目吗？</p>
         <p class="warning-text">此操作不可撤销。</p>
+      </div>
+    </DialogModal>
+
+    <DialogModal
+      v-model="showOperationResultDialog"
+      :title="`${operationResult?.title || '文件操作'}结果`"
+      width="large"
+      auto-height
+      confirm-text="知道了"
+      @confirm="showOperationResultDialog = false"
+    >
+      <div v-if="operationResult" class="operation-result" data-ai-id="ai-fm-operation-result" data-ai-node="文件操作结果">
+        <div class="operation-result-stats">
+          <span>共 <strong>{{ operationResult.summary.total }}</strong></span>
+          <span class="success">成功 <strong>{{ operationResult.summary.success }}</strong></span>
+          <span v-if="operationResult.summary.failed" class="failed">失败 <strong>{{ operationResult.summary.failed }}</strong></span>
+          <span v-if="operationResult.summary.skipped">跳过 <strong>{{ operationResult.summary.skipped }}</strong></span>
+          <span v-if="operationResult.summary.notFound">已不存在 <strong>{{ operationResult.summary.notFound }}</strong></span>
+          <span v-if="operationResult.summary.unknown">未知 <strong>{{ operationResult.summary.unknown }}</strong></span>
+        </div>
+        <p v-if="operationResult.summary.message" class="operation-result-message">{{ operationResult.summary.message }}</p>
+        <p v-if="operationResult.summary.inconsistent" class="operation-result-message warning">响应计数与逐项结果不一致，请刷新目录核对。</p>
+        <div class="operation-result-list" data-ai-id="ai-fm-operation-result-list">
+          <div
+            v-for="(item, index) in operationResult.summary.items"
+            :key="`${item.path}-${index}`"
+            class="operation-result-item"
+            :data-ai-item="String(index)"
+            :data-ai-label="`${item.path} ${item.status}${item.message ? ' ' + item.message : ''}`"
+          >
+            <code>{{ item.path }}</code>
+            <span class="operation-result-status">{{ item.status }}</span>
+            <p v-if="item.message">{{ item.message }}</p>
+          </div>
+          <div v-if="operationResult.summary.items.length === 0" class="operation-result-empty">代理端未返回逐项结果，请刷新目录核对。</div>
+        </div>
       </div>
     </DialogModal>
     
@@ -1383,6 +1501,28 @@ function handleContextAction(action: 'enter' | 'preview' | 'download' | 'rename'
 .tag { flex: 1; text-align: center; font-size: 1.05rem; font-weight: 700; padding: 16px 0; border-radius: 12px; border: 2px solid transparent; display: flex; align-items: center; justify-content: center; gap: 8px; transition: all 0.25s ease; }
 .tag.ok { background-color: var(--chip-online-bg); color: var(--chip-online-text); border-color: var(--chip-online-border); }
 .tag.no { background-color: var(--chip-offline-bg); color: var(--chip-offline-text); border-color: var(--chip-offline-border); }
+.tag.unknown { background-color: var(--surface-3); color: var(--muted); border-color: var(--border); }
+.mount-readonly-warning { padding: 12px 16px; border: 1px solid var(--chip-error-border); border-radius: 10px; background: var(--hover-tint-red); color: var(--chip-error-text); line-height: 1.6; }
+.error-msg { color: var(--chip-error-text); }
+.operation-result { min-width: 0; }
+.operation-result-stats { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
+.operation-result-stats span { padding: 8px 12px; border-radius: 9px; background: var(--surface-3); color: var(--text-soft); }
+.operation-result-stats .success { color: var(--success); }
+.operation-result-stats .failed { color: var(--chip-error-text); }
+.operation-result-message { margin: 8px 0 14px; color: var(--text-soft); line-height: 1.6; overflow-wrap: anywhere; }
+.operation-result-message.warning { color: var(--chip-warning-text, #d29922); }
+.operation-result-list { max-height: 50vh; max-height: 50dvh; overflow-y: auto; border: 1px solid var(--border); border-radius: 12px; }
+.operation-result-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 14px; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+.operation-result-item:last-child { border-bottom: none; }
+.operation-result-item code { min-width: 0; color: var(--text); overflow-wrap: anywhere; word-break: break-word; }
+.operation-result-status { color: var(--muted); font-weight: 700; text-transform: uppercase; }
+.operation-result-item p { grid-column: 1 / -1; margin: 0; color: var(--chip-error-text); overflow-wrap: anywhere; }
+.operation-result-empty { padding: 24px; text-align: center; color: var(--muted); }
+@media (max-width: 480px) {
+  .operation-result-stats { display: grid; grid-template-columns: 1fr 1fr; }
+  .operation-result-item { grid-template-columns: minmax(0, 1fr); }
+  .operation-result-status { justify-self: start; }
+}
 .preview-dialog-body { height: 100%; box-sizing: border-box; padding: 4px 0 12px; display: flex; flex-direction: column; gap: 10px; /* 桌面保持 1050px 最小宽；⚠️ 不能写 min(1050px, 100%)——百分比相对收缩适应的弹窗内容盒解析会塌缩为 0，导致桌面弹窗失去最小宽度；移动端由下方媒体查询收纳 */ min-width: 1050px; }
 .preview-dialog-body.fullscreen { min-width: 0; }
 /* 📱 弹窗体最小宽移动端收纳：桌面（>768px）保持原像素最小宽与视觉完全不变，

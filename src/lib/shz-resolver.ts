@@ -24,6 +24,19 @@ export function isShzDomain(domain: string): boolean {
   return !!host && SHZ_HOST_RE.test(host);
 }
 
+/** Hub 别名只接受 HTTPS、精确 shz.al 主机与 /~ 别名路径；尾斜杠属于别名身份 */
+const SHZ_HUB_ALIAS_RE = /^https:\/\/shz\.al(?::443)?\/~[A-Za-z0-9+_\-$=@,;\/\[\]*]{3,}\/?$/i;
+
+export function isShzHubAlias(domain: string): boolean {
+  return SHZ_HUB_ALIAS_RE.test(String(domain || '').trim());
+}
+
+/** Hub 身份归一化：shz.al 别名原样保留，普通直连 Hub 仅剥除尾斜杠 */
+export function normalizeHubIdentity(domain: string): string {
+  const raw = String(domain || '').trim();
+  return isShzHubAlias(raw) ? raw : raw.replace(/\/+$/, '');
+}
+
 const WITH_PROTO_RE = /https?:\/\/([a-z0-9-]+\.trycloudflare\.com)/i;
 const BARE_HOST_RE = /(?:^|[^a-z0-9-])((?:[a-z0-9-]+\.)+trycloudflare\.com)/i;
 

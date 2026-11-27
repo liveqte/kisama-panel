@@ -1,7 +1,7 @@
 // src/lib/node-meta.ts
 // 🏷️ 节点元信息展示与版本特性开关（NodeCard / NodeTable 两种视图共用，
 //    原先 8 组函数在两个组件里逐行复制，现统一收敛于此）
-import { isVersionAtLeast, isGoVersion, getVersionSuffix } from './version';
+import { isVersionAtLeast, isGoVersion } from './version';
 import type { AgentNode } from '../types';
 
 /** 面板支持的最低 Agent 版本（0.4.8 V2 五段签名协议代际；更早版本无法连接，角标提示手动升级） */
@@ -39,17 +39,25 @@ export const supportsArgoQuic = (node: AgentNode): boolean => {
   return hasArgoTunnel(node) && isVersionAtLeast(node.baseinfo?.version, ARGO_QUIC_AGENT_VERSION);
 };
 
+/** 🔗 agent 0.6.8 起 /api/argo/bind 双端点（POST 绑定 / DELETE 解绑 shz.al 上报）与 /api/argo 的 shz 绑定参数——py/js/java/java11 四端 */
+export const ARGO_BIND_AGENT_VERSION = '0.6.8';
+
+/** 🔗 隧道 shz.al 绑定管理入口 —— 在内网映射可用基础上要求 agent >= 0.6.8
+ *  （hasArgoTunnel 已排除 php/go；0.6.8 绑定四端 py/js/java/java11 ✅、go ❌ 无 argo 模块，口径自然对齐）。 */
+export const supportsArgoBind = (node: AgentNode): boolean => {
+  return hasArgoTunnel(node) && isVersionAtLeast(node.baseinfo?.version, ARGO_BIND_AGENT_VERSION);
+};
+
 /** 🛰️ agent 0.6.6 起 /api/hub 三端点（GET 查询 / POST 动态注册 / DELETE 注销）——KMODE=3 hub 中继管理，py/js/java 三端 */
 export const HUB_API_AGENT_VERSION = '0.6.6';
 
-/** 🛰️ Hub 中继管理入口 —— 仅 0.6.6+ 且 py/js/java 三端（排除 php 探针、go、java11）。
+/** 🛰️ Hub 中继管理入口 —— 0.6.6+ 且 py/js/java/java11 四端（排除 php 探针与 go）。
  *  版本串 OR marks 双通道判定：正式发版的 0.6.6-* 走版本号；版本 bump 留待 publish 统一期间，
  *  已带 0.6.6 代码但版本串仍 0.6.5-* 的构建由 marks 的 kmode3 标记放行（该标记仅 0.6.6 代码输出，不会误放行旧版）。
  *  marks 的 kmode3 只是配置事实不代表中继就绪，可用性由 Hub tab 内 GET /api/hub 实查。 */
 export const hasHubRelay = (node: AgentNode): boolean => {
   if (isPhpNode(node)) return false;
   if (isGoVersion(node.baseinfo?.version)) return false;
-  if (getVersionSuffix(node.baseinfo?.version) === 'java11') return false;
   const version = node.baseinfo?.version;
   if (isVersionAtLeast(version, HUB_API_AGENT_VERSION)) return true;
   return Array.isArray(node.baseinfo?.marks) && node.baseinfo!.marks!.includes('kmode3');
@@ -59,7 +67,7 @@ export const hasHubRelay = (node: AgentNode): boolean => {
 export const PROXY_WHITELIST_AGENT_VERSION = '0.6.7';
 
 /** 📡 运行时端口白名单编辑入口 —— 0.6.7+ 且非 php / 非 go（API.MD 二十节支持矩阵，go 明确不实现）。
- *  java11 支持 API 但 Hub tab 对其隐藏（同 hasHubRelay 口径），随 tab 一并不可达。 */
+ *  java11 同样支持 API，与 Hub tab 一并开放。 */
 export const supportsProxyWhitelist = (node: AgentNode): boolean => {
   if (isPhpNode(node)) return false;
   if (isGoVersion(node.baseinfo?.version)) return false;
@@ -116,14 +124,15 @@ export const formatArch = (archText?: string): string => {
 };
 
 // ========== 🏷 主机能力标记（baseinfo.marks，agent 0.6.0 additive，NodeCard / NodeTable / NodePreview 共用） ==========
-// 契约（Kisama_agent API.MD 第十五节）：marks 为 string[]，值域当前九枚两类、顺序固定：
-// 主机探测标记五枚（Linux 语义）在前，配置类标记四枚（agent 部署配置事实，全平台输出，agent 0.6.4 起三枚 / 0.6.6 起增 kmode3）追加在末尾；
+// 契约（Kisama_agent API.MD 第十五节）：marks 为 string[]，值域当前十枚两类、顺序固定：
+// 主机探测标记六枚（Linux 语义；0.6.8 起增 netadmin，插在主机组末尾）在前，
+// 配置类标记四枚（agent 部署配置事实，全平台输出，agent 0.6.4 起三枚 / 0.6.6 起增 kmode3）追加在末尾；
 // 字段缺失 = 未探测或不适用（旧版代理 / 未实现探测的低权限副本）→ 按"未知"处理，不得猜测；
 // [] = 已探测且无命中（配置类标记参与后，非 Linux 平台的 marks 不再必然为空数组）；
 // null 非法按缺失处理；未知取值必须忽略。面板只直读该字段，不做 virtualization 字符串反推。
 
 export interface MarkMeta {
-  key: 'root' | 'kvm' | 'pterodactyl' | 'systemd' | 'fuse' | 'kstore' | 'kmode1' | 'kmode2' | 'kmode3';
+  key: 'root' | 'kvm' | 'pterodactyl' | 'systemd' | 'fuse' | 'netadmin' | 'kstore' | 'kmode1' | 'kmode2' | 'kmode3';
   /** 胶囊展示文案 */
   label: string;
   /** 胶囊前置 emoji（允许为空：空时仅渲染 label，渲染端须跳过图标与前导空格） */
@@ -139,6 +148,7 @@ export const MARK_META: MarkMeta[] = [
   { key: 'pterodactyl', icon: '', label: '翼龙', title: '翼龙容器：运行在翼龙面板（wings）托管的容器里' },
   { key: 'systemd', icon: '⚙️', label: 'systemd', title: 'systemd：环境可驱动 systemctl 管理系统服务' },
   { key: 'fuse', icon: '💽', label: 'FUSE', title: 'FUSE：可把网络存储挂载为本地磁盘（rclone mount / sshfs 等）' },
+  { key: 'netadmin', icon: '🕸️', label: 'NET·ADMIN', title: '网络管理（agent 0.6.8 起）：进程持有 CAP_NET_ADMIN（CapEff 第 12 位），可创建/配置网络接口与改写路由/防火墙规则——组网/分流类任务的前提能力；不依据 root 推断，容器未显式授予（--cap-add NET_ADMIN）时不报' },
   // ── 配置类标记（agent 0.6.4 起，全平台输出）：agent 自身部署配置的布尔事实，非主机探测 ──
   { key: 'kstore', icon: '💾', label: '持久化', title: '任务持久化：KSTORE 已启用且密钥有效，任务数据加密落盘，重启后自动恢复' },
   { key: 'kmode1', icon: '🌀', label: 'KMODE·1', title: 'KMODE=1 启动：自动创建临时隧道，域名写入文件并监听 stdin 指令' },

@@ -1,8 +1,10 @@
 <!-- src/components/ArgoTunnel.vue
   🌐 隧道与中继管理面板（三 tab）：
   - ⚡ 内网映射 tab：基于 /api/argo 路由
-    - GET  /api/argo   查询当前存活中的 Cloudflare 临时隧道列表
-    - POST /api/argo   创建临时隧道（将指定端口转发为 https://<随机>.trycloudflare.com）
+    - GET    /api/argo       查询当前存活中的 Cloudflare 临时隧道列表（0.6.8+ 条目含 shz_name/shz_url 绑定字段）
+    - POST   /api/argo       创建临时隧道（将指定端口转发为 https://<随机>.trycloudflare.com；0.6.8+ 支持 shz 创建后绑定上报）
+    - POST   /api/argo/bind  给已启动隧道绑定 shz.al 上报（0.6.8+，缺省派生「KNAME-端口」/「名称+123」，KSTORE data.argobinds）
+    - DELETE /api/argo/bind  解绑 shz.al 上报（保留隧道，后台删远端记录；删除隧道时 agent 自动清绑定）
   - 🛰️ Hub 中继 tab：基于 /api/hub 路由（注册项「✏️ 编辑端口」= HUB 组白名单运行时编辑入口）
     - GET    /api/hub  查询 hub 注册状态（KMODE=3 静态实例 + 动态注册表快照）（agent 0.6.6+，py/js/java）
     - POST   /api/hub  动态注册/切换 hub（agent 出站 WS 连 hub，KSTORE 启用时落盘重启恢复；ports 并入 HUB 组白名单）
@@ -18,8 +20,8 @@
 <script setup lang="ts">
 import { ref, watch, computed } from 'vue';
 import { AgentClient, createClientForNode, AgentAPIError, type ArgoTunnel, type HubRegistrationSnapshot } from '../lib/agent-client';
-import { hasArgoTunnel, supportsArgoQuic, hasHubRelay, supportsProxyWhitelist } from '../lib/node-meta';
-import { isShzDomain, resolveShzTarget } from '../lib/shz-resolver';
+import { hasArgoTunnel, supportsArgoQuic, supportsArgoBind, hasHubRelay, supportsProxyWhitelist } from '../lib/node-meta';
+import { isShzDomain, isShzHubAlias, normalizeHubIdentity, resolveShzTarget } from '../lib/shz-resolver';
 import { useConfirm } from '../composables/useConfirm';
 import { useNodes } from '../composables/useNodes';
 
@@ -41,7 +43,7 @@ const creating = ref(false);
 const error = ref<string | null>(null);
 const tunnels = ref<ArgoTunnel[]>([]);
 const createError = ref<string | null>(null);
-const createSuccess = ref<{ tunnel_domain: string; port: number; transport?: 'quic' | 'h2' } | null>(null);
+const createSuccess = ref<{ tunnel_domain: string; port: number; transport?: 'quic' | 'h2'; shz_name?: string | null; shz_url?: string | null } | null>(null);
 
 // ⚠️ type="number" 输入框的 v-model 会自动将值转成 number，因此用 string | number 并统一 String() 归一化
 const portInput = ref<string | number>('');
@@ -49,14 +51,25 @@ const duplicate = ref(false);
 // ⚡ agent 0.6.2 起 /api/argo 支持按隧道选择 QUIC 边缘传输（缺省 h2）；旧版节点不渲染该选项
 const quic = ref(false);
 const canQuic = computed(() => supportsArgoQuic(props.node));
+// 🔗 shz.al 绑定（agent 0.6.8+，py/js/java/java11）：创建表单可勾选创建后绑定（缺省派生名/密钥可显式覆盖），
+//    列表行内可对未绑定隧道一键绑定 / 已绑定隧道解绑。KMODE=1/2 自建隧道 agent 侧拒绝（409），UI 不预判。
+const canBind = computed(() => supportsArgoBind(props.node));
+const bindShz = ref(false);
+const bindName = ref('');
+const bindKey = ref('');
+const bindingDomains = ref<Set<string>>(new Set());
+const unbindDomains = ref<Set<string>>(new Set());
+// 🔗 行内绑定表单：展开中的隧道域名（至多一条）+ 显式上报名/密钥（均选填，留空走 agent 缺省派生）
+const bindFormDomain = ref<string | null>(null);
+const bindFormName = ref('');
+const bindFormKey = ref('');
 const copiedDomain = ref('');
 const deletingDomains = ref<Set<string>>(new Set());
 
-// ============ 三 tab 能力门槛：内网映射（argo）/ Hub 中继（0.6.6+ py/js/java）/ 本地反代（0.6.7+） ============
+// ============ 三 tab 能力门槛：内网映射（argo）/ Hub 中继（0.6.6+ py/js/java/java11）/ 本地反代（0.6.7+） ============
 const canArgo = computed(() => hasArgoTunnel(props.node));
 const canHub = computed(() => hasHubRelay(props.node));
 // 📡 本地反代 tab + 本地组白名单编辑器：agent 0.6.7+（py/js/java/java11；go/php 不实现）
-// java11 也放行——API.MD 二十节支持矩阵 ✅，Hub tab 对其隐藏但本地反代可用
 const canProxyRoute = computed(() => supportsProxyWhitelist(props.node));
 // 默认 tab 由打开时的节点能力决定（多能力都有时保持既有行为落内网映射）
 const activeTab = ref<'argo' | 'hub' | 'proxy'>('argo');
@@ -70,6 +83,36 @@ const portValid = computed(() => {
   }
   return { valid: true, msg: '' };
 });
+
+// 🔗 shz.al 绑定参数校验（对齐 agent 0.6.8 侧约束，均为选填：留空走缺省派生）
+const SHZ_NAME_RE = /^[A-Za-z0-9+_=$@,;\/[\]*-]{3,}$/;
+const bindNameValid = computed(() => {
+  const raw = bindName.value.trim();
+  if (!raw) return { valid: true, msg: '' };
+  if (!SHZ_NAME_RE.test(raw)) return { valid: false, msg: '上报名需 ≥3 字符，限字母数字及 +_-$=@,;/[]*' };
+  return { valid: true, msg: '' };
+});
+const bindKeyValid = computed(() => {
+  const raw = bindKey.value;
+  if (!raw) return { valid: true, msg: '' };
+  if (raw.length < 8) return { valid: false, msg: '管理密钥需 ≥8 字符' };
+  return { valid: true, msg: '' };
+});
+const bindFormValid = computed(() => !bindShz.value || (bindNameValid.value.valid && bindKeyValid.value.valid));
+// 行内绑定表单的同款校验（与创建表单独立成对，互不干扰）
+const bindRowNameValid = computed(() => {
+  const raw = bindFormName.value.trim();
+  if (!raw) return { valid: true, msg: '' };
+  if (!SHZ_NAME_RE.test(raw)) return { valid: false, msg: '上报名需 ≥3 字符，限字母数字及 +_-$=@,;/[]*' };
+  return { valid: true, msg: '' };
+});
+const bindRowKeyValid = computed(() => {
+  const raw = bindFormKey.value;
+  if (!raw) return { valid: true, msg: '' };
+  if (raw.length < 8) return { valid: false, msg: '管理密钥需 ≥8 字符' };
+  return { valid: true, msg: '' };
+});
+const bindRowFormValid = computed(() => bindRowNameValid.value.valid && bindRowKeyValid.value.valid);
 
 const buildClient = (): AgentClient => {
   const ecdsaKey = props.node.ecdsaPrivateKey || props.globalConfig?.ecdsaPrivateKey || '';
@@ -123,19 +166,35 @@ const handleCreate = async () => {
   try {
     const client = buildClient();
     // 🔀 零预备请求策略：直接创建隧道，会话由 AgentClient 内部按需补握手（见 loadTunnels）
-    const req: { port?: number; duplicate: boolean; quic?: boolean } = { duplicate: duplicate.value };
+    const req: { port?: number; duplicate: boolean; quic?: boolean; shz?: boolean; shz_name?: string; shz_key?: string } = { duplicate: duplicate.value };
     const trimmed = String(portInput.value).trim();
     if (trimmed) req.port = Number(trimmed);
     // ⚡ 仅在节点支持且用户勾选时附加 quic 字段（旧 agent 会忽略未知字段，但保持旧载荷原样更稳）
     if (canQuic.value && quic.value) req.quic = true;
+    // 🔗 创建后绑定 shz.al 上报（0.6.8 additive）：勾选即 shz=true，显式名/密钥仅非空时附加（留空走 agent 缺省派生）
+    if (canBind.value && bindShz.value) {
+      req.shz = true;
+      const name = bindName.value.trim();
+      if (name) req.shz_name = name;
+      if (bindKey.value) req.shz_key = bindKey.value;
+    }
     const res = await client.createArgoTunnel(req);
     if (res.status !== 'ok' || !res.created) {
       throw new Error(res.message || `创建失败（HTTP 冲突或内部错误）`);
     }
-    createSuccess.value = { tunnel_domain: res.tunnel_domain || '', port: res.port, transport: res.transport };
+    createSuccess.value = {
+      tunnel_domain: res.tunnel_domain || '',
+      port: res.port,
+      transport: res.transport,
+      shz_name: res.shz_name ?? null,
+      shz_url: res.shz_url ?? null,
+    };
     portInput.value = '';
     duplicate.value = false;
     quic.value = false;
+    bindShz.value = false;
+    bindName.value = '';
+    bindKey.value = '';
     await loadTunnels(true);
   } catch (err: any) {
     createError.value = err.message || '创建隧道失败';
@@ -150,12 +209,16 @@ const handleDelete = async (t: ArgoTunnel) => {
   const failedHint = statusOf(t) === 'failed'
     ? '\n\n⚠️ 注意：该隧道当前已失效（域名不可用），删除仅会从列表移除条目。'
     : '';
+  // 0.6.8：绑定隧道删除时 agent 自动清绑定（KSTORE 条目 + 后台删远端 shz.al 记录），确认框明示
+  const boundHint = t.shz_name
+    ? `\n\n🔗 该隧道已绑定 shz.al 上报（${t.shz_name}）：删除将同时解除绑定、移除持久化条目并后台删除远端 shz.al 记录。`
+    : '';
   if (!(await confirmDialog({
     title: '删除隧道',
     message: `域名: ${t.tunnel_domain}
 端口: ${t.port}
 
-删除后该公网域名将立即失效，且不可恢复。${failedHint}`,
+删除后该公网域名将立即失效，且不可恢复。${boundHint}${failedHint}`,
     danger: true,
   }))) return;
   deletingDomains.value.add(t.tunnel_domain);
@@ -171,6 +234,75 @@ const handleDelete = async (t: ArgoTunnel) => {
     error.value = err.message || '删除隧道失败';
   } finally {
     deletingDomains.value.delete(t.tunnel_domain);
+  }
+};
+
+// 🔗 shz.al 发布页地址（shz_url 缺省时按 §32 命名规则推得，两字段绑定后恒成对出现）
+const shzUrlOf = (t: ArgoTunnel): string => t.shz_url || `https://shz.al/~${t.shz_name}`;
+
+// 🔗 行内绑定：展开/收起该条目的绑定表单（同一时刻至多一条展开）
+const openBindForm = (t: ArgoTunnel) => {
+  if (bindFormDomain.value === t.tunnel_domain) {
+    bindFormDomain.value = null;
+    return;
+  }
+  bindFormDomain.value = t.tunnel_domain;
+  bindFormName.value = '';
+  bindFormKey.value = '';
+};
+const cancelBindForm = () => {
+  bindFormDomain.value = null;
+  bindFormName.value = '';
+  bindFormKey.value = '';
+};
+
+// 🔗 提交行内绑定：POST /api/argo/bind，显式名/密钥仅非空时附加（留空走 agent 缺省派生「节点名-端口」/「名称+123」）
+const handleBind = async (t: ArgoTunnel) => {
+  if (bindingDomains.value.has(t.tunnel_domain)) return;
+  if (!bindRowFormValid.value) return;
+  bindingDomains.value.add(t.tunnel_domain);
+  try {
+    const client = buildClient();
+    // 🔀 零预备请求策略：直接绑定，会话由 AgentClient 内部按需补握手（见 loadTunnels）
+    const req: { port: number; tunnel_domain: string; shz_name?: string; shz_key?: string } = { port: t.port, tunnel_domain: t.tunnel_domain };
+    const name = bindFormName.value.trim();
+    if (name) req.shz_name = name;
+    if (bindFormKey.value) req.shz_key = bindFormKey.value;
+    const res = await client.bindArgoShz(req);
+    if (res.status !== 'ok' || !res.bound) {
+      throw new Error(res.message || '绑定失败');
+    }
+    cancelBindForm();
+    await loadTunnels(true);
+  } catch (err: any) {
+    error.value = err.message || '绑定 shz.al 上报失败';
+  } finally {
+    bindingDomains.value.delete(t.tunnel_domain);
+  }
+};
+
+// ✂️ 行内解绑：DELETE /api/argo/bind，保留隧道本身，agent 后台删除远端记录（失败静默，7 天自然过期兜底）
+const handleUnbind = async (t: ArgoTunnel) => {
+  if (unbindDomains.value.has(t.tunnel_domain)) return;
+  if (!(await confirmDialog({
+    title: '解绑 shz.al 上报',
+    message: `上报名: ${t.shz_name}
+域名: ${t.tunnel_domain}
+
+解绑保留隧道本身（域名继续可用），仅解除 shz.al 上报、移除持久化条目，并后台删除远端 shz.al 记录（删除失败静默，远端记录 7 天自然过期）。`,
+  }))) return;
+  unbindDomains.value.add(t.tunnel_domain);
+  try {
+    const client = buildClient();
+    const res = await client.unbindArgoShz({ port: t.port, tunnel_domain: t.tunnel_domain });
+    if (res.status !== 'ok') {
+      throw new Error(res.message || '解绑失败');
+    }
+    await loadTunnels(true);
+  } catch (err: any) {
+    error.value = err.message || '解绑 shz.al 上报失败';
+  } finally {
+    unbindDomains.value.delete(t.tunnel_domain);
   }
 };
 
@@ -348,6 +480,14 @@ const hubDisplayList = computed<HubRegistrationSnapshot[]>(() => {
   if (hubTunnel.value && !seen.has(hubTunnel.value.kname)) list.unshift(hubTunnel.value);
   return list;
 });
+const hubRelayUrl = (r: HubRegistrationSnapshot): string => {
+  const url = String(r?.url || '').trim();
+  return url && !isShzHubAlias(url) ? url : '';
+};
+const isHubDomainApplied = (r: HubRegistrationSnapshot): boolean => {
+  const url = hubRelayUrl(r);
+  return !!url && liveNodeDomain.value === url;
+};
 const hubStatusLabel = (r: HubRegistrationSnapshot): { text: string; cls: string; title: string } => {
   if (r.tunnel_status === 'failed') {
     const err = r.last_error ? `最近失败：${r.last_error}` : '最近失败：未知';
@@ -461,7 +601,7 @@ const handleHubRegister = async () => {
         //    注册名冲突报 409）。实查注册表：同 kname + 同 hub 的注册项已存在 → 视作成功，不误报。
         await loadHubStatus(true);
         const mine = hubRegistrations.value.find(
-          x => x.kname === hubFormKname.value.trim() && x.hub === hubFormHub.value.trim().replace(/\/+$/, '')
+          x => x.kname === hubFormKname.value.trim() && normalizeHubIdentity(x.hub) === normalizeHubIdentity(hubFormHub.value.trim())
         );
         if (mine) {
           hubRegisterSuccess.value = { registration: mine, persisted: true };
@@ -590,19 +730,24 @@ const saveRegEdit = async () => {
 // 应用中继地址为节点域名：后续面板全部请求走 hub 公网线路（签名路径自动剥 kname 前缀，无需额外配置）
 const applyHubDomain = async (r: HubRegistrationSnapshot) => {
   if (applyingKnames.value.has(r.kname)) return;
+  const relayUrl = hubRelayUrl(r);
+  if (!relayUrl) {
+    hubError.value = 'Hub 别名尚未解析出真实中继地址，请稍后刷新状态';
+    return;
+  }
   const current = liveNodeDomain.value;
-  if (current === r.url) return;
+  if (current === relayUrl) return;
   if (!(await confirmDialog({
     title: '应用为中继地址',
     message: `将节点「${props.node.name}」的连接地址改为 hub 中继地址：
 
-${current || '（未配置）'} ➜ ${r.url}
+${current || '（未配置）'} ➜ ${relayUrl}
 
 后续面板对该节点的全部请求（含终端/文件/任务）都将经 hub 公网线路中继。`,
   }))) return;
   applyingKnames.value.add(r.kname);
   try {
-    updateNode(props.node.id, { domain: r.url });
+    updateNode(props.node.id, { domain: relayUrl, resolvedUrl: undefined });
   } finally {
     applyingKnames.value.delete(r.kname);
   }
@@ -827,6 +972,9 @@ watch(() => props.visible, (v) => {
     error.value = null;
     createError.value = null;
     createSuccess.value = null;
+    bindFormDomain.value = null;
+    bindFormName.value = '';
+    bindFormKey.value = '';
     resetHubState();
     resetWhitelistState();
     resetProxyState();
@@ -851,21 +999,17 @@ watch(() => props.visible, (v) => {
           <button class="btn icon" data-ai-id="ai-argo-close" title="关闭" @click="emit('close')">×</button>
         </div>
 
-        <!-- 三 tab：⚡ 内网映射（argo） / 🛰️ Hub 中继（/api/hub，agent 0.6.6+ py/js/java） / 📡 本地反代（/api/proxy，agent 0.6.7+） -->
+        <!-- 三 tab：⚡ 内网映射（argo） / 🛰️ Hub 中继（/api/hub，agent 0.6.6+ py/js/java） / 📡 本地反代（/api/proxy，agent 0.6.7+）；tab 说明改悬停 title -->
         <div v-if="canArgo || canHub || canProxyRoute" class="argo-tabs" role="tablist">
-          <button v-if="canArgo" class="argo-tab" :class="{ active: activeTab === 'argo' }" role="tab" data-ai-id="ai-argo-tab" @click="switchTab('argo')">⚡ 内网映射</button>
-          <button v-if="canHub" class="argo-tab" :class="{ active: activeTab === 'hub' }" role="tab" data-ai-id="ai-hub-tab" @click="switchTab('hub')">🛰️ Hub 中继</button>
-          <button v-if="canProxyRoute" class="argo-tab" :class="{ active: activeTab === 'proxy' }" role="tab" data-ai-id="ai-proxy-tab" @click="switchTab('proxy')">📡 本地反代</button>
-        </div>
-
-        <div v-if="activeTab === 'argo'" class="argo-subtitle">
-          基于 Cloudflare 快速隧道（/api/argo），将节点内网端口暴露为临时公网域名，随进程退出自动失效
-        </div>
-        <div v-else-if="activeTab === 'hub'" class="argo-subtitle">
-          基于自建 kisama-hub 公网中继（/api/hub，agent 0.6.6+）：agent 出站 WebSocket 长连接注册，经 hub 公网线路访问节点；KSTORE 启用时注册落盘、agent 重启自动恢复
-        </div>
-        <div v-else-if="activeTab === 'proxy'" class="argo-subtitle">
-          基于 agent 本地反代路由（/api/proxy/{端口}/*，agent 0.6.7+）：反代端口挂在 agent 路由后，浏览器直接访问
+          <button v-if="canArgo" class="argo-tab" :class="{ active: activeTab === 'argo' }" role="tab" data-ai-id="ai-argo-tab"
+            title="基于 Cloudflare 快速隧道（/api/argo）：将节点内网端口暴露为临时公网域名，随进程退出自动失效；可绑定 shz.al 上报获得固定访问名（0.6.8+）"
+            @click="switchTab('argo')">⚡ 内网映射</button>
+          <button v-if="canHub" class="argo-tab" :class="{ active: activeTab === 'hub' }" role="tab" data-ai-id="ai-hub-tab"
+            title="基于自建 kisama-hub 公网中继（/api/hub，agent 0.6.6+）：agent 出站 WebSocket 长连接注册，经 hub 公网线路访问节点；KSTORE 启用时注册落盘、agent 重启自动恢复"
+            @click="switchTab('hub')">🛰️ Hub 中继</button>
+          <button v-if="canProxyRoute" class="argo-tab" :class="{ active: activeTab === 'proxy' }" role="tab" data-ai-id="ai-proxy-tab"
+            title="基于 agent 本地反代路由（/api/proxy/{端口}/*，agent 0.6.7+）：反代端口挂在 agent 路由后，浏览器直接访问"
+            @click="switchTab('proxy')">📡 本地反代</button>
         </div>
 
         <div v-if="activeTab === 'argo'" class="argo-grid">
@@ -879,32 +1023,58 @@ watch(() => props.visible, (v) => {
             </div>
             <div class="create-form">
               <div class="form-field">
-                <label for="argo-port">转发端口</label>
+                <label for="argo-port" title="转发端口 1~65535；留空则使用 Agent 默认监听端口（默认 8000）">转发端口</label>
                 <input
                   id="argo-port"
                   v-model="portInput"
                   type="number"
                   min="1"
                   max="65535"
-                  placeholder="留空则使用 Agent 默认监听端口 (默认 8000)"
+                  placeholder="留空=Agent 默认端口"
                 />
                 <p v-if="!portValid.valid" class="field-error">{{ portValid.msg }}</p>
               </div>
               <div class="form-field">
-                <label class="checkbox-label">
+                <label class="checkbox-label" title="允许同一端口重复创建（duplicate: true）；关闭时若端口已有隧道，创建会被拒绝（409）">
                   <input v-model="duplicate" type="checkbox" />
-                  允许同一端口重复创建（duplicate: true）
+                  允许同端口重复创建
                 </label>
-                <p class="field-hint">关闭时若端口已有隧道，创建会被拒绝 (409)</p>
               </div>
               <div v-if="canQuic" class="form-field">
-                <label class="checkbox-label">
+                <label class="checkbox-label" title="边缘传输走 QUIC（UDP/7844，0.6.2+）；QUIC 连续建连失败时 Agent 自动回退 h2；目标机 UDP 出方向被拦截时不建议开启">
                   <input v-model="quic" type="checkbox" data-ai-id="ai-argo-quic" />
-                  ⚡ 边缘传输走 QUIC（UDP/7844）
+                  ⚡ 边缘传输走 QUIC
                 </label>
-                <p class="field-hint">0.6.2+：QUIC 连续建连失败时 Agent 自动回退 h2；目标机 UDP 出方向被拦截时不建议开启</p>
               </div>
-              <button class="btn primary btn-sm create-btn" @click="handleCreate" :disabled="creating || loading">
+              <div v-if="canBind" class="form-field">
+                <label class="checkbox-label" title="0.6.8+：创建后绑定 shz.al 上报，固定经 shz.al/~上报名 访问本隧道；上报名缺省派生「节点名-端口」、密钥缺省「上报名+123」；KSTORE 启用时落盘、重启自动重建重报">
+                  <input v-model="bindShz" type="checkbox" data-ai-id="ai-argo-bind-shz" />
+                  🔗 创建后绑定 shz.al 上报
+                </label>
+              </div>
+              <div v-if="canBind && bindShz" class="form-field">
+                <label for="argo-shz-name" title="≥3 字符，限字母数字及 +_-$=@,;/[]*；显式指定完整覆盖派生值，不再拼接端口">上报名（选填）</label>
+                <input
+                  id="argo-shz-name"
+                  v-model="bindName"
+                  type="text"
+                  data-ai-id="ai-argo-bind-name"
+                  placeholder="缺省：节点名-端口"
+                />
+                <p v-if="!bindNameValid.valid" class="field-error">{{ bindNameValid.msg }}</p>
+              </div>
+              <div v-if="canBind && bindShz" class="form-field">
+                <label for="argo-shz-key" title="≥8 字符；显式指定覆盖派生值（上报名+123）；仅用于管理 shz.al 远端记录（覆盖/删除），不随任何响应下发">管理密钥（选填）</label>
+                <input
+                  id="argo-shz-key"
+                  v-model="bindKey"
+                  type="text"
+                  data-ai-id="ai-argo-bind-key"
+                  placeholder="缺省：上报名+123"
+                />
+                <p v-if="!bindKeyValid.valid" class="field-error">{{ bindKeyValid.msg }}</p>
+              </div>
+              <button class="btn primary btn-sm create-btn" @click="handleCreate" :disabled="creating || loading || !bindFormValid">
                 {{ creating ? '⏳ 正在创建...' : '🚀 创建隧道' }}
               </button>
             </div>
@@ -915,6 +1085,14 @@ watch(() => props.visible, (v) => {
               <span v-if="createSuccess.transport" class="port-chip transport-chip" :class="createSuccess.transport">
                 {{ createSuccess.transport === 'quic' ? '⚡ QUIC' : 'H2' }}
               </span>
+              <a
+                v-if="createSuccess.shz_name"
+                class="port-chip shz-chip"
+                :href="createSuccess.shz_url || `https://shz.al/~${createSuccess.shz_name}`"
+                target="_blank"
+                rel="noopener"
+                title="已绑定 shz.al 上报（首次上报异步进行，发布页就绪前可能短暂 404）"
+              >🪪 {{ createSuccess.shz_name }}</a>
               <button class="btn secondary btn-sm" @click="copyDomain(createSuccess.tunnel_domain)">
                 {{ copiedDomain === createSuccess.tunnel_domain ? '✅ 已复制' : '📋 复制' }}
               </button>
@@ -959,6 +1137,14 @@ watch(() => props.visible, (v) => {
                     <span v-if="t.transport" class="port-chip transport-chip" :class="t.transport">
                       {{ t.transport === 'quic' ? '⚡ QUIC' : 'H2' }}
                     </span>
+                    <a
+                      v-if="t.shz_name"
+                      class="port-chip shz-chip"
+                      :href="shzUrlOf(t)"
+                      target="_blank"
+                      rel="noopener"
+                      :title="`已绑定 shz.al 上报：${shzUrlOf(t)}（首次上报异步进行；密钥不随查询下发）`"
+                    >🪪 {{ t.shz_name }}</a>
                     <span class="time-chip">🕒 {{ formatTime(t.created_at) }}</span>
                     <span v-if="statusOf(t) !== 'alive' && t.last_error_at" class="time-chip" :title="t.last_error || ''">
                       ⚠️ {{ formatTime(t.last_error_at) }}
@@ -966,6 +1152,26 @@ watch(() => props.visible, (v) => {
                   </div>
                 </div>
                 <div class="tunnel-actions">
+                  <button
+                    v-if="canBind && !t.shz_name"
+                    class="btn secondary btn-sm"
+                    data-ai-id="ai-argo-bind"
+                    :disabled="bindingDomains.has(t.tunnel_domain)"
+                    :title="bindFormDomain === t.tunnel_domain ? '收起绑定表单' : '绑定 shz.al 上报（上报名/管理密钥可选填自定义，留空按缺省派生）'"
+                    @click="openBindForm(t)"
+                  >
+                    {{ bindingDomains.has(t.tunnel_domain) ? '⏳ 绑定中...' : (bindFormDomain === t.tunnel_domain ? '✖️ 收起' : '🔗 绑定') }}
+                  </button>
+                  <button
+                    v-if="canBind && t.shz_name"
+                    class="btn secondary btn-sm"
+                    data-ai-id="ai-argo-unbind"
+                    :disabled="unbindDomains.has(t.tunnel_domain)"
+                    title="解绑 shz.al 上报（保留隧道，后台删除远端记录）"
+                    @click="handleUnbind(t)"
+                  >
+                    {{ unbindDomains.has(t.tunnel_domain) ? '⏳ 解绑中...' : '✂️ 解绑' }}
+                  </button>
                   <button class="btn secondary btn-sm" @click="copyDomain(t.tunnel_domain)">
                     {{ copiedDomain === t.tunnel_domain ? '✅ 已复制' : '📋 复制' }}
                   </button>
@@ -977,6 +1183,52 @@ watch(() => props.visible, (v) => {
                   >
                     {{ deletingDomains.has(t.tunnel_domain) ? '⏳' : '🗑️ 删除' }}
                   </button>
+                </div>
+                <!-- 🔗 行内绑定表单：上报名/管理密钥均选填，留空走 agent 缺省派生（节点名-端口 / 名称+123） -->
+                <div v-if="bindFormDomain === t.tunnel_domain" class="bind-inline-form" data-ai-id="ai-argo-bind-form">
+                  <div class="bind-form-fields">
+                    <div class="form-field">
+                      <label for="argo-row-shz-name" title="≥3 字符，限字母数字及 +_-$=@,;/[]*；留空按 agent 缺省派生「节点名-端口」">上报名（选填）</label>
+                      <input
+                        id="argo-row-shz-name"
+                        v-model="bindFormName"
+                        type="text"
+                        data-ai-id="ai-argo-bind-row-name"
+                        placeholder="缺省：节点名-端口"
+                        @keyup.enter="handleBind(t)"
+                      />
+                      <p v-if="!bindRowNameValid.valid" class="field-error">{{ bindRowNameValid.msg }}</p>
+                    </div>
+                    <div class="form-field">
+                      <label for="argo-row-shz-key" title="≥8 字符；留空按 agent 缺省派生「上报名+123」；仅用于管理 shz.al 远端记录，不随任何响应下发">管理密钥（选填）</label>
+                      <input
+                        id="argo-row-shz-key"
+                        v-model="bindFormKey"
+                        type="text"
+                        data-ai-id="ai-argo-bind-row-key"
+                        placeholder="缺省：上报名+123"
+                        @keyup.enter="handleBind(t)"
+                      />
+                      <p v-if="!bindRowKeyValid.valid" class="field-error">{{ bindRowKeyValid.msg }}</p>
+                    </div>
+                  </div>
+                  <div class="bind-form-actions">
+                    <button
+                      class="btn secondary btn-sm"
+                      data-ai-id="ai-argo-bind-row-cancel"
+                      :disabled="bindingDomains.has(t.tunnel_domain)"
+                      @click="cancelBindForm()"
+                    >取消</button>
+                    <button
+                      class="btn primary btn-sm"
+                      data-ai-id="ai-argo-bind-row-confirm"
+                      :disabled="bindingDomains.has(t.tunnel_domain) || !bindRowFormValid"
+                      title="POST /api/argo/bind；显式值仅非空时附加，KMODE=1/2 自建隧道将被 agent 409 拒绝"
+                      @click="handleBind(t)"
+                    >
+                      {{ bindingDomains.has(t.tunnel_domain) ? '⏳ 绑定中...' : '🔗 确认绑定' }}
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -1009,7 +1261,7 @@ watch(() => props.visible, (v) => {
                 <p v-if="hubFormHubError" class="field-error">{{ hubFormHubError }}</p>
               </div>
               <div class="form-field">
-                <label for="hub-kname">注册名（KNAME）</label>
+                <label for="hub-kname" title="中继地址 = hub 地址 / 注册名；注册名在 hub 上全局唯一（重复注册被拒 409）；空值时默认预填节点名称的 hub 口径清洗值，手改值永不被覆盖">注册名（KNAME）</label>
                 <input
                   id="hub-kname"
                   v-model="hubFormKname"
@@ -1020,10 +1272,12 @@ watch(() => props.visible, (v) => {
                   @keyup.enter="editingReg ? saveRegEdit() : handleHubRegister()"
                 />
                 <p v-if="hubFormKnameError" class="field-error">{{ hubFormKnameError }}</p>
-                <p class="field-hint">中继地址 = hub 地址 / 注册名，注册名在 hub 上全局唯一（重复注册被拒 409）</p>
               </div>
               <div class="form-field">
-                <label for="hub-ports">{{ editingReg ? '端口（保存后并入 HUB 组白名单）' : '端口反代白名单（选填）' }}</label>
+                <label
+                  for="hub-ports"
+                  title="多个端口逗号分隔，注册项成立后端口自动并入 HUB 组白名单并即时生效（KSTORE 启用时持久化），注销注册不收回已并入端口；HUB 组只管 hub 端口反代 /注册名/端口/*，本地反代路由用独立本地组（📡 本地反代 tab 管理）"
+                >{{ editingReg ? '端口（保存后并入 HUB 组白名单）' : '端口反代白名单（选填）' }}</label>
                 <input
                   id="hub-ports"
                   v-model="hubFormPorts"
@@ -1033,7 +1287,6 @@ watch(() => props.visible, (v) => {
                   @keyup.enter="editingReg ? saveRegEdit() : handleHubRegister()"
                 />
                 <p v-if="hubFormPortsError" class="field-error">{{ hubFormPortsError }}</p>
-                <p class="field-hint">多个端口逗号分隔，允许经 hub 公网按 /注册名/端口/* 访问；注册项成立后端口自动并入 HUB 组白名单并即时生效（KSTORE 启用时持久化），注销注册不收回已并入端口；本地反代路由（📡 tab）使用独立的本地组白名单，不受注册影响</p>
               </div>
               <button
                 v-if="!editingReg"
@@ -1058,7 +1311,9 @@ watch(() => props.visible, (v) => {
             </div>
             <p v-if="hubRegisterError" class="create-error">❌ {{ hubRegisterError }}</p>
             <div v-if="hubRegisterSuccess" class="create-success">
-              {{ hubRegisterSuccess.viaEdit ? '✅ 端口已更新并重注册：' : '✅ 注册成功：' }}<a :href="hubRegisterSuccess.registration.url" target="_blank" rel="noopener">{{ hubRegisterSuccess.registration.url }}</a>
+              {{ hubRegisterSuccess.viaEdit ? '✅ 端口已更新并重注册：' : '✅ 注册成功：' }}
+              <a v-if="hubRelayUrl(hubRegisterSuccess.registration)" :href="hubRelayUrl(hubRegisterSuccess.registration)" target="_blank" rel="noopener">{{ hubRelayUrl(hubRegisterSuccess.registration) }}</a>
+              <span v-else class="pending-hub-url">等待 Hub 解析（{{ hubRegisterSuccess.registration.url }}）</span>
               <span v-if="!hubRegisterSuccess.persisted" class="port-chip" title="KSTORE 未启用：注册仅保存在内存，agent 重启后失效">仅内存</span>
             </div>
           </div>
@@ -1074,7 +1329,7 @@ watch(() => props.visible, (v) => {
             </div>
 
             <div v-else-if="hubUnsupported" class="argo-error">
-              <p>❌ 当前 agent 不支持 Hub 管理：需 agent 0.6.6+（py/js/java 端）</p>
+              <p>❌ 当前 agent 不支持 Hub 管理：需 agent 0.6.6+（py/js/java/java11 端）</p>
               <button class="btn primary btn-sm" @click="loadHubStatus()">🔄 重试</button>
             </div>
 
@@ -1097,15 +1352,18 @@ watch(() => props.visible, (v) => {
                 :data-ai-label="`${r.kname} (${r.hub})`"
               >
                 <div class="tunnel-info">
-                  <a :href="r.url" target="_blank" rel="noopener" class="tunnel-domain" :title="r.url">
-                    🛰️ {{ r.kname }} · {{ r.url }}
+                  <a v-if="hubRelayUrl(r)" :href="hubRelayUrl(r)" target="_blank" rel="noopener" class="tunnel-domain" :title="hubRelayUrl(r)">
+                    🛰️ {{ r.kname }} · {{ hubRelayUrl(r) }}
                   </a>
+                  <span v-else class="tunnel-domain pending-hub-url" :title="r.url">🛰️ {{ r.kname }} · 等待 Hub 解析</span>
                   <div class="tunnel-meta">
                     <span class="status-badge" :class="hubStatusLabel(r).cls" :title="hubStatusLabel(r).title">
                       {{ hubStatusLabel(r).text }}
                     </span>
                     <span class="port-chip source-chip" :title="sourceLabel(r).title">{{ sourceLabel(r).text }}</span>
                     <span class="port-chip hub-chip" :title="`hub 基址 ${r.hub}`">{{ r.hub }}</span>
+                    <span v-if="r.resolved_hub" class="port-chip" title="最后一次成功解析的真实 Hub；仅展示，不作为拨号缓存">解析 {{ r.resolved_hub }}</span>
+                    <span v-if="r.public_url" class="port-chip" title="公网 Hub 基址，不含注册名路径">公网 {{ r.public_url }}</span>
                     <span v-if="r.ports?.length" class="port-chip" title="注册并入 HUB 组白名单（hub 端口反代 /{KNAME}/{端口}/*）">端口 {{ r.ports.join(', ') }}</span>
                     <span class="time-chip">🔁 中继 {{ r.relay_count ?? 0 }} 次</span>
                     <span v-if="r.tunnel_status !== 'alive' && r.last_error_at" class="time-chip" :title="r.last_error || ''">
@@ -1126,11 +1384,11 @@ watch(() => props.visible, (v) => {
                   </button>
                   <button
                     class="btn secondary btn-sm"
-                    :disabled="liveNodeDomain === r.url || applyingKnames.has(r.kname)"
-                    title="把节点连接地址切换为该 hub 中继地址（签名路径自动适配，无需其他配置）"
+                    :disabled="!hubRelayUrl(r) || isHubDomainApplied(r) || applyingKnames.has(r.kname)"
+                    :title="!hubRelayUrl(r) ? 'Hub 别名尚未解析为真实中继地址，解析后才能应用为节点地址' : '把节点连接地址切换为该 hub 中继地址（签名路径自动适配，无需其他配置）'"
                     @click="applyHubDomain(r)"
                   >
-                    {{ liveNodeDomain === r.url ? '✅ 当前地址' : '📌 应用为节点地址' }}
+                    {{ !hubRelayUrl(r) ? '⏳ 等待 Hub 解析' : isHubDomainApplied(r) ? '✅ 当前地址' : '📌 应用为节点地址' }}
                   </button>
                   <button
                     class="btn secondary btn-sm delete-tunnel-btn"
@@ -1152,12 +1410,9 @@ watch(() => props.visible, (v) => {
           <!-- 左：📶 本地组白名单（反代放行）——放行端口即挂在 agent 路由后 /api/proxy/{端口}/ -->
           <div class="create-panel">
             <div class="create-title">
-              <span>📶 本地组白名单</span>
+              <span title="反代端口挂在 agent 路由后：{节点地址}/api/proxy/{端口}/ 浏览器直接访问，WS 用 /api/proxyws/{端口}/；白名单外一律 403。">📶 本地组白名单</span>
               <button class="btn secondary btn-sm" data-ai-id="ai-proxy-refresh" @click="handleProxyRefresh" :disabled="wlLoading">🔄 刷新白名单</button>
             </div>
-            <p class="wl-guide">
-              反代端口挂在 agent 路由后：<code>{节点地址}/api/proxy/{端口}/</code> 浏览器直接访问，WS 用 <code>/api/proxyws/{端口}/</code>；白名单外一律 403。
-            </p>
 
             <div v-if="wlLoading" class="argo-status">
               <span class="spinner"></span> 正在查询白名单...
@@ -1342,10 +1597,6 @@ watch(() => props.visible, (v) => {
   font-size: 1.3rem;
   font-weight: 600;
 }
-.argo-subtitle {
-  font-size: 0.85rem;
-  color: var(--muted, #64748b);
-}
 
 /* 🛰️ 双 tab 切换条：内网映射 / Hub 中继 */
 .argo-tabs {
@@ -1438,11 +1689,6 @@ watch(() => props.visible, (v) => {
   gap: 8px;
   cursor: pointer;
   font-weight: 500 !important;
-}
-.field-hint {
-  font-size: 0.78rem;
-  color: var(--muted, #64748b);
-  margin-left: 22px;
 }
 .field-error {
   font-size: 0.78rem;
@@ -1542,6 +1788,27 @@ watch(() => props.visible, (v) => {
   gap: 8px;
   flex-shrink: 0;
 }
+/* 🔗 行内绑定表单（0.6.8）：展开于隧道条目内，flex:1 0 100% 借 tunnel-item 的 wrap 换行铺满整行 */
+.bind-inline-form {
+  flex: 1 0 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px dashed var(--border, #e2e8f0);
+  border-radius: 8px;
+  background: var(--surface-2, #f8fafc);
+}
+.bind-form-fields {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.bind-form-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
 .delete-tunnel-btn:hover:not(:disabled) {
   background: var(--hover-tint-red);
   border-color: var(--chip-offline-border);
@@ -1563,6 +1830,12 @@ watch(() => props.visible, (v) => {
 }
 .tunnel-domain:hover {
   text-decoration: underline;
+}
+.pending-hub-url,
+.pending-hub-url:hover {
+  color: var(--muted, #64748b);
+  cursor: default;
+  text-decoration: none;
 }
 .tunnel-meta {
   display: flex;
@@ -1586,6 +1859,15 @@ watch(() => props.visible, (v) => {
 .transport-chip.quic {
   color: var(--primary, #2563eb);
   border-color: var(--primary, #2563eb);
+}
+/* 🔗 shz.al 绑定徽章（0.6.8 additive）：链接形态胶囊，去掉链接下划线、hover 提示可点 */
+.shz-chip {
+  color: var(--primary, #2563eb);
+  border-color: var(--primary, #2563eb);
+  text-decoration: none;
+}
+.shz-chip:hover {
+  text-decoration: underline;
 }
 /* 🛡️ 状态徽（0.6.4 additive）：Agent 端判定三态，Panel 只展示 */
 .status-badge {
@@ -1646,19 +1928,7 @@ watch(() => props.visible, (v) => {
   vertical-align: middle;
 }
 
-/* 📡 本地组白名单编辑器（本地反代 tab）：分组口径三视图展示 + 编辑行（wl-guide 指引段落） */
-.wl-guide {
-  margin: 0;
-  font-size: 0.78rem;
-  color: var(--muted, #64748b);
-  line-height: 1.6;
-}
-.wl-guide code {
-  font-size: 0.75rem;
-  background: var(--surface-3);
-  border-radius: 4px;
-  padding: 1px 5px;
-}
+/* 📡 本地组白名单编辑器（本地反代 tab）：分组口径三视图展示 + 编辑行 */
 .wl-rows {
   display: flex;
   flex-direction: column;
@@ -1754,6 +2024,10 @@ watch(() => props.visible, (v) => {
     width: 100%;
     justify-content: flex-end;
     flex-wrap: wrap;
+  }
+  /* 🔗 行内绑定表单：窄屏双列改单列纵排 */
+  .bind-form-fields {
+    grid-template-columns: 1fr;
   }
   .hub-chip {
     max-width: 100%;

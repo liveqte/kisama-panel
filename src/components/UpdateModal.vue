@@ -151,6 +151,9 @@ const probeRemoteEnvironment = async () => {
       const info = await client.getBaseInfo();
       if (info?.version) currentVersion.value = info.version;
       const res = await client.listFiles('./', false);
+      if (res.status !== 'ok') {
+        throw new Error(res.message || res.error || res.reason || '代理端未返回目录状态');
+      }
       remoteFiles.value = (res.files || []).map((f: any) => f.name);
     } catch (fileErr) {
       console.warn('[Update Probe] 远端核心文件资产列表扫描受限，将依赖版本特征与默认值兜底:', fileErr);

@@ -35,16 +35,21 @@ export function useDirPicker(
   const loading = ref(false);
   const history = ref<string[]>([]);
 
-  async function load(path: string) {
+  async function load(path: string): Promise<boolean> {
     const client = getClient();
-    if (!client) return;
+    if (!client) return false;
     loading.value = true;
     try {
       const res = await client.listFiles(path, false);
+      if (res.status !== 'ok') {
+        throw new Error(res.message || res.error || res.reason || '代理端未返回目录状态');
+      }
       entries.value = res.files || [];
       currentPath.value = path;
+      return true;
     } catch (err: any) {
       onError?.(`加载目录失败: ${err.message}`);
+      return false;
     } finally {
       loading.value = false;
     }
@@ -54,29 +59,34 @@ export function useDirPicker(
   async function open(path = './') {
     history.value = [];
     selectedDest.value = '';
-    await load(path);
-    selectedDest.value = path;
+    if (await load(path)) selectedDest.value = path;
   }
 
   /** 进入子目录（压入访问历史，供 back() 返回）；选中态同步为该目录 */
   async function enter(path: string) {
-    if (path !== currentPath.value) history.value.push(currentPath.value);
-    await load(path);
-    selectedDest.value = path;
+    const previous = currentPath.value;
+    if (await load(path)) {
+      if (path !== previous) history.value.push(previous);
+      selectedDest.value = path;
+    }
   }
 
   /** 返回上级目录（按父路径逐级向上，不依赖历史栈） */
   async function goUp() {
     const parent = getParentPath(currentPath.value);
-    await load(parent);
-    selectedDest.value = parent;
+    if (await load(parent)) selectedDest.value = parent;
   }
 
   /** 沿访问历史回退一步（UpdateModal 文件浏览器的「返回上级」语义）；无可回退返回 false */
   async function back(): Promise<boolean> {
     if (history.value.length === 0) return false;
-    await load(history.value.pop()!);
-    return true;
+    const target = history.value.pop()!;
+    if (await load(target)) {
+      selectedDest.value = target;
+      return true;
+    }
+    history.value.push(target);
+    return false;
   }
 
   return { currentPath, entries, selectedDest, loading, history, load, open, enter, goUp, back };

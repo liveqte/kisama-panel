@@ -11,6 +11,7 @@ import type { AgentNode } from '../types'
 import { markRaw } from 'vue';
 import TerminalCmdLibrary from './TerminalCmdLibrary.vue';
 import { useToast } from '../composables/useToast';
+import { copyTextToClipboard, decodeOsc52Payload } from '../lib/clipboard';
 
 // ============ 类型定义 ============
 interface TerminalTab {
@@ -47,6 +48,9 @@ interface TerminalTab {
   nativeIncognito?: boolean;               // agent 已确认原生无痕生效（跳过面板命令注入兜底）
   legacyInjectTimer?: ReturnType<typeof setTimeout>; // 旧版 agent 无痕命令注入定时器（welcome 确认后取消）
   welcomeTimer?: ReturnType<typeof setTimeout>;      // welcome 帧超时回退推测定时器
+  mouseOffUntil?: number;                // 🔥 鼠标上报抑制窗口截止时间（TUI 退出收尾，见 detectMouseOff）
+  mouseSeqTail?: string;                 // 🔥 上一输出帧尾部缓存（跨帧截断的 DECSET 复位序列检测用）
+  mouseModeActive?: boolean;             // 🔥 TUI 是否处于鼠标跟踪模式（DECSET h/l 双向跟踪，ctrl+c 预防开窗用）
 }
 
 interface TerminalSettings {
@@ -291,9 +295,70 @@ const createTerminal = (): { terminal: Terminal; fitAddon: FitAddon } => {
   
   terminal.loadAddon(fitAddon);
   terminal.loadAddon(webLinksAddon);
-  
+
+  // 🔥 OSC 52 剪贴板写入：TUI 程序（opencode/vim/tmux 等）的"复制"走该序列
+  //    （ESC ] 52 ; c ; <base64> ST），xterm 5.3 默认静默丢弃 → TUI 自报
+  //    「已复制」而真实剪贴板为空。真实 SSH 正常是因为本地终端模拟器处理了它。
+  //    成功不弹面板 toast（TUI 自带提示，避免双重）；失败弹 error 揭示真相。
+  terminal.parser.registerOscHandler(52, (data) => {
+    const text = decodeOsc52Payload(data);
+    if (text) {
+      copyTextToClipboard(text).then(ok => {
+        if (!ok) showToast('📋 复制失败：浏览器剪贴板写入被拒，TUI 显示的「已复制」不生效', 'error');
+      });
+    }
+    return true; // 一律消费（含安全忽略的读取请求），禁止落入未知 OSC
+  });
+
   return { terminal, fitAddon };
 };
+
+// ============ TUI 退出残余鼠标上报抑制 ============
+// 🔥 现象：opencode/vim/htop 等开启鼠标跟踪（SGR 1006 + any-motion 1003）的 TUI 退出后，
+//    shell 提示符后出现 "35;67;23M35;69;23M..." 类乱码。
+// 根因：TUI 退出时向终端下发 mouse-off 复位序列（DECSET ?1000/1002/1003/1006l，常伴随 ?1049l），
+//    但 xterm 对退出输出是分块异步解析的——解析完成前的鼠标移动仍被当作鼠标事件转发进 PTY；
+//    bash 从未申请鼠标模式，readline 吃掉 \x1b[< 前缀后，参数段就成了字面文本落在提示符后。
+// 修法（两层）：① 渲染源头（write 之前）检测到复位序列时立即开 300ms 抑制窗，丢弃窗口期内
+//    鼠标上报形态的 onData（SGR \x1b[<b;x;yM|m 与 X10 \x1b[M+3字节）；② 但退出按键到复位序列
+//    经 WS 回到浏览器存在一个 RTT 空窗（中转/高延迟节点可达数百 ms），期间鼠标移动仍在被转发——
+//    故跟踪鼠标模式状态（DECSET h/l 双向检测），onData 见到 ctrl+c 且鼠标模式激活时预防性开
+//    1000ms 抑制窗（ctrl+c 本身照发不误；窗口内 TUI 若未退出仅短暂无鼠标输入，无副作用）。
+//    正常键盘输入不匹配上报形态、不受影响；主屏 shell 会话无鼠标模式，窗口不会开启。
+const MOUSE_REPORT_RE = /^(?:\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[M[\x20-\x7e]{3})+$/;
+const MOUSE_OFF_SCAN_RE = /\x1b\[\?([\d;]+)l/g;
+const MOUSE_ON_SCAN_RE = /\x1b\[\?([\d;]+)h/g;
+const MOUSE_OFF_MODES = new Set(['1000', '1002', '1003', '1006', '1049']);
+const MOUSE_SUPPRESS_MS = 300;
+const MOUSE_EXIT_SUPPRESS_MS = 1000;
+
+/** 渲染源头检测：每个到达的 PTY 输出帧调用一次；跟踪鼠标模式状态并在复位时开启抑制窗口 */
+function detectMouseOff(tab: TerminalTab, chunk: string): void {
+  if (!chunk) return;
+  // 转义序列可能被 WS/PTY 拆帧截断：保留上一帧尾部 24 字符拼接后再扫，扫完更新尾部缓存
+  const data = (tab.mouseSeqTail || '') + chunk;
+  tab.mouseSeqTail = data.slice(-24);
+  if (!data.includes('\x1b[?')) return;
+  let m: RegExpExecArray | null;
+  MOUSE_OFF_SCAN_RE.lastIndex = 0;
+  while ((m = MOUSE_OFF_SCAN_RE.exec(data)) !== null) {
+    if (m[1].split(';').some(p => MOUSE_OFF_MODES.has(p))) {
+      tab.mouseModeActive = false;
+      tab.mouseOffUntil = Date.now() + MOUSE_SUPPRESS_MS;
+    }
+  }
+  MOUSE_ON_SCAN_RE.lastIndex = 0;
+  while ((m = MOUSE_ON_SCAN_RE.exec(data)) !== null) {
+    if (m[1].split(';').some(p => MOUSE_OFF_MODES.has(p))) {
+      tab.mouseModeActive = true;
+    }
+  }
+}
+
+/** 输入侧守门：抑制窗口期内的鼠标上报形态输入不转发给 PTY */
+function isStrayMouseReport(tab: TerminalTab, data: string): boolean {
+  return !!tab.mouseOffUntil && Date.now() < tab.mouseOffUntil && MOUSE_REPORT_RE.test(data);
+}
 
 // 🔥 新增：专门处理大文本切片串行发送的工具函数
 // 🔥 修复后的：专门处理大文本切片串行发送的工具函数
@@ -382,6 +447,13 @@ const addTab = () => {
         }, { capture: true }); // 稳稳开启核心捕获阶段拦截
       }
       terminal.onData(data => {
+        // 🔥 ctrl+c 在鼠标模式 TUI 内多为退出/取消信号：预防性开窗覆盖复位序列到达前的 RTT 空窗，
+        //    窗口内的鼠标上报会被下方守门丢弃；ctrl+c 本身不匹配上报形态、照常发出（SIGINT 必须送达）
+        if (data === '\x03' && (newTab as unknown as TerminalTab).mouseModeActive) {
+          (newTab as unknown as TerminalTab).mouseOffUntil = Date.now() + MOUSE_EXIT_SUPPRESS_MS;
+        }
+        // 🔥 TUI 退出收尾期的残余鼠标上报直接丢弃（见 detectMouseOff 注释），防止 "35;67;23M" 类乱码落进 shell
+        if (isStrayMouseReport(newTab as unknown as TerminalTab, data)) return;
         if (newTab.ws && newTab.ws.readyState === WebSocket.OPEN) {
           if (newTab.useNoise) {
             const cipher = newTab.cipher;
@@ -803,6 +875,9 @@ const connectWebSocket = async (tab: TerminalTab) => {
         } else if (typeof dataToWrite === 'string') {
           textCheck = dataToWrite;
         }
+
+        // 🔥 TUI 退出乱码防护：渲染前检测 mouse-off/alt-screen 复位序列，开启残余上报抑制窗口
+        detectMouseOff(tab, textCheck);
 
         const cleanText = textCheck.replace(/\0/g, '').trim();
 
