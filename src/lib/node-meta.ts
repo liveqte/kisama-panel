@@ -24,6 +24,14 @@ export const hasAiAutomation = (node: AgentNode): boolean => {
   return isVersionAtLeast(node.baseinfo?.version, '0.4.3');
 };
 
+/** ⏳ agent 0.7.0 起 /api/tempkey ttl 上限 168 小时（7 天）→ 8760 小时（365 天），默认有效期同步放宽为 365 天（五端） */
+export const TEMPKEY_LONG_TTL_AGENT_VERSION = '0.7.0';
+
+/** ⏳ 临时密钥 365 天长有效期（AI 自动化授权弹窗的预设芯片/自定义范围/默认值随节点版本切换） */
+export const supportsLongTempKeyTtl = (node: AgentNode): boolean => {
+  return isVersionAtLeast(node.baseinfo?.version, TEMPKEY_LONG_TTL_AGENT_VERSION);
+};
+
 /** 🌐 内网映射（Argo 临时隧道）按钮 —— 仅版本 >= 0.4.5 且非 GO 版本可用（/api/argo 仅 Python 版实现） */
 export const hasArgoTunnel = (node: AgentNode): boolean => {
   if (isPhpNode(node)) return false;

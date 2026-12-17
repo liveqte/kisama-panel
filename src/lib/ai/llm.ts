@@ -91,6 +91,19 @@ export function sanitizeOutbound(text: string): string {
 
 const TOOLS_SUPPORT_KEY = 'kisama_ai_tools_support';
 
+/** 读取当前 baseURL/model 的探测缓存；未探测/缓存损坏/配置不匹配均返回 null */
+export function readCachedToolsSupport(baseURL: string, model: string): boolean | null {
+  try {
+    const raw = localStorage.getItem(TOOLS_SUPPORT_KEY);
+    if (!raw) return null;
+    const cached = JSON.parse(raw);
+    if (cached?.baseURL === baseURL && cached?.model === model && typeof cached?.supported === 'boolean') {
+      return cached.supported;
+    }
+  } catch { /* 缓存损坏按未检测处理 */ }
+  return null;
+}
+
 /**
  * 探测当前模型是否支持原生 tools 参数：
  * 发一个最小 tools 请求，接口正常返回 JSON 即视为支持。结果按 model 名缓存，
@@ -104,13 +117,8 @@ export function probeToolsSupport(cfg: { baseURL: string; model: string; apiKey?
       requestMode: (cfg.requestMode === 'direct' || cfg.requestMode === 'relay' || cfg.requestMode === 'auto') ? cfg.requestMode : 'auto',
     } as { baseURL: string; apiKey: string; requestMode: AiRequestMode };
     try {
-      const raw = localStorage.getItem(TOOLS_SUPPORT_KEY);
-      if (raw) {
-        const cached = JSON.parse(raw);
-        if (cached?.baseURL === cfg.baseURL && cached?.model === cfg.model && typeof cached?.supported === 'boolean') {
-          return cached.supported;
-        }
-      }
+      const cached = readCachedToolsSupport(cfg.baseURL, cfg.model);
+      if (cached !== null) return cached;
       const res = await Promise.race([
           postChat(
             {

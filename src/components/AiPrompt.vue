@@ -1,11 +1,13 @@
 <!-- src/components/AiPrompt.vue
-  🎫 AI 自动化授权面板：先设置临时密钥有效期（默认 3 天），点「生成」才请求
-  临时密钥对 (GET /api/tempkey?format=short)，生成临时凭证授权 Prompt
-  （到期时间 + 连接串），供 AI 连接并管理本服务器
+  🎫 AI 自动化授权面板：先设置临时密钥有效期（默认随节点版本：agent 0.7.0+ 30 天 / 旧版 3 天），
+  点「生成」才请求临时密钥对 (GET /api/tempkey?format=short)，生成临时凭证授权 Prompt
+  （到期时间 + 连接串），供 AI 连接并管理本服务器。
+  支持 MCP 的代理（/api/tempkey 响应自动携带 mcp_token，无需识别版本号）额外提供
+  Skill / MCP 两个页签：默认 Skill，MCP 在后，展示可直接粘贴的 MCP 客户端配置。
 -->
 <script setup lang="ts">
 import { ref, watch, computed } from 'vue';
-import { createClientForNode, type TempKeyResponse } from '../lib/agent-client';
+import { createClientForNode, effectiveNodeDomain, type TempKeyResponse } from '../lib/agent-client';
 import {
   AGENT_REPO,
   fetchLatestReleaseTagOrMain,
@@ -16,6 +18,7 @@ import {
   isSourceConfigInvalid
 } from '../lib/agent-source';
 import { sanitizeKeyInput } from '../lib/key-normalize';
+import { supportsLongTempKeyTtl } from '../lib/node-meta';
 import { buildNodeShareLink } from '../lib/share-link';
 import type { AgentNode } from '../types';
 
@@ -83,6 +86,14 @@ const copied = ref(false);
 const copiedEcdsa = ref(false);
 const copiedEcies = ref(false);
 const copiedShare = ref(false);
+const copiedMcpToken = ref(false);
+
+// 🔌 MCP 授权（支持 MCP 的代理自动返回 mcp_token）：不按版本号判定，
+//    以 /api/tempkey 响应是否带 mcp_token 为准；无 token 时 MCP 页签不开放
+const mcpToken = ref('');
+const mcpExpiresAt = ref('');
+const mcpAvailable = computed(() => !!mcpToken.value);
+const activeTab = ref<'skill' | 'mcp'>('skill');
 
 // ✅ 节点运行模式（x-encrypted 模式位随真实响应嗅探落定）：'encrypted' | 'plain' | 'debug'
 // 仅用于 UI 模式徽标与 DEBUG 免凭证判定；连接方式说明不再写入提示词（由技能包承载）
@@ -99,17 +110,24 @@ const skillUrl = ref(KISAMA_SKILL_FALLBACK);
 const skillRef = ref('main');
 const skillIsFallback = computed(() => skillRef.value === 'main');
 
-// 🕒 临时密钥有效期（天）：打开弹窗先进入设置态（沿用上次选择，默认 3 天），
-// 点「生成」才发起请求——替代旧版「打开即请求 24 小时」。
-// 代理端 ttl 单位为小时、范围 1~168，这里以 0.5~7 天表述并换算
+// 🕒 临时密钥有效期（天）：打开弹窗先进入设置态，点「生成」才发起请求——
+//    替代旧版「打开即请求 24 小时」。默认与范围随节点 agent 版本切换（0.7.0 起
+//    /api/tempkey 上限 168 → 8760 小时）：0.7.0+ 预设 30/90/180/365 天（默认 30），
+//    旧版预设 1/3/7 天（默认 3）；代理端 ttl 单位为小时，这里以天表述并换算
 const started = ref(false);
-const ttlDays = ref(3);
+const longTtl = computed(() => supportsLongTempKeyTtl(props.node));
+const ttlDays = ref(supportsLongTempKeyTtl(props.node) ? 30 : 3);
 const ttlHours = computed(() => {
   const d = Number(ttlDays.value);
-  if (!Number.isFinite(d) || d <= 0) return 72;
-  return Math.min(168, Math.max(1, Math.round(d * 24)));
+  if (!Number.isFinite(d) || d <= 0) return longTtl.value ? 30 * 24 : 72;
+  return Math.min(longTtl.value ? 8760 : 168, Math.max(1, Math.round(d * 24)));
 });
 const isPresetActive = (d: number) => ttlHours.value === d * 24;
+
+// 💡 节点切换（弹窗挂载期间版本信息被探针刷新）导致长有效期能力翻转时，钳制越界的存量选择
+watch(longTtl, (v) => {
+  if (!v && ttlDays.value > 7) ttlDays.value = 3;
+});
 
 const copyText = async (text: string, flag: { value: boolean }) => {
   try {
@@ -121,7 +139,6 @@ const copyText = async (text: string, flag: { value: boolean }) => {
   }
 };
 
-const copyPrompt = () => copyText(promptText.value, copied);
 const copyEcdsaKey = () => copyText(ecdsaKey.value, copiedEcdsa);
 const copyEciesKey = () => copyText(eciesHex.value, copiedEcies);
 
@@ -141,6 +158,62 @@ const shareLink = computed(() =>
   })
 );
 const copyShareLink = () => copyText(shareLink.value, copiedShare);
+
+// 🔌 MCP 端点：与 AgentClient 同口径解析节点域（resolvedUrl 优先），
+//    统一走 /api/mcp 别名——直连代理与 KMODE=3 hub 中继（/{KNAME}/api/*）均可达；
+//    PHP 反代节点 "host#target[/path]" 的 target 需作为 x-target-host 请求头带上
+const mcpEndpoint = computed<{ url: string; targetHost: string }>(() => {
+  const raw = effectiveNodeDomain(props.node).trim();
+  if (!raw) return { url: '', targetHost: '' };
+  const [cleanDomain, frag] = raw.split('#', 2);
+  let base = cleanDomain.replace(/\/+$/, '').trim();
+  if (!/^https?:\/\//i.test(base)) base = `http://${base}`;
+  let targetHost = '';
+  if (frag?.trim()) {
+    const f = frag.trim().replace(/^\/+|\/+$/g, '');
+    const slash = f.indexOf('/');
+    targetHost = slash === -1 ? f : f.slice(0, slash);
+    const tPath = slash === -1 ? '' : f.slice(slash);
+    if (tPath) base += tPath;
+  }
+  base = base.replace(/\/+$/, '');
+  return { url: `${base}/api/mcp`, targetHost };
+});
+
+// ⚠️ MCP 响应与 Bearer Token 均为明文传输；http:// 端点存在凭据泄露风险，仅推荐 https:// 使用
+const mcpIsInsecure = computed(() => /^http:\/\//i.test(mcpEndpoint.value.url));
+
+// 📋 MCP 客户端配置（Streamable HTTP）：多数 MCP 客户端直接粘贴 mcpServers JSON 即可
+const mcpConfigText = computed(() => {
+  if (!mcpToken.value) return '';
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${mcpToken.value}`,
+  };
+  if (mcpEndpoint.value.targetHost) headers['x-target-host'] = mcpEndpoint.value.targetHost;
+  return JSON.stringify(
+    {
+      mcpServers: {
+        kisama: {
+          type: 'http',
+          url: mcpEndpoint.value.url,
+          headers,
+        },
+      },
+    },
+    null,
+    2
+  );
+});
+
+const copyMcpToken = () => copyText(mcpToken.value, copiedMcpToken);
+// 底部主复制按钮随当前页签复制对应内容（Skill Prompt / MCP 配置）
+const activeOutputText = computed(() =>
+  activeTab.value === 'mcp' && mcpAvailable.value ? mcpConfigText.value : promptText.value
+);
+const copyActiveOutput = () => copyText(activeOutputText.value, copied);
+watch(activeTab, () => {
+  copied.value = false;
+});
 
 // 🌟 提示词三要素：临时凭证条款（含到期时间）+ 连接串 + AI 技能包获取。
 // 连接/认证细节全部由技能包与连接串承载：运行模式由 AI 按技能包流程探测（x-encrypted 模式位），
@@ -174,12 +247,18 @@ let loadSeq = 0;
 const isNetworkishError = (err: any): boolean =>
   /请求超时|timeout|Failed to fetch|NetworkError|Network request failed|ERR_\w+/i.test(String(err?.message || err || ''));
 
-// 💡 归一化非法/越界的输入并回显，保证发出去的 ttl 一定落在代理端 1~168 小时内
+// 💡 归一化非法/越界的输入并回显，保证发出去的 ttl 一定落在代理端范围内
+//    （旧版 1~168 小时，0.7.0+ 1~8760 小时）
 const normalizeTtl = () => {
   const d = Number(ttlDays.value);
-  if (!Number.isFinite(d) || d <= 0) ttlDays.value = 3;
-  else ttlDays.value = Math.min(7, Math.max(0.5, d));
+  if (!Number.isFinite(d) || d <= 0) ttlDays.value = longTtl.value ? 30 : 3;
+  else ttlDays.value = Math.min(longTtl.value ? 365 : 7, Math.max(0.5, d));
 };
+
+// 💡 范围提示随节点版本切换；ttl 变更重建仅旧版需要注明版本门槛（0.7.0+ 天然满足）
+const ttlHint = computed(() => longTtl.value
+  ? '范围 0.5~365 天（agent 0.7.0+ 代理端上限 8760 小时）；同参数重复请求返回同一份密钥，更换时长将作废旧密钥并重新生成（旧 Prompt/分享链接随之失效，需重新复制），到期自动作废。'
+  : '范围 0.5~7 天（代理端上限 168 小时）；同参数重复请求返回同一份密钥，更换时长将作废旧密钥并重新生成（旧 Prompt/分享链接随之失效，需重新复制；ttl 变更重建需节点 agent 0.6.3+ 支持），到期自动作废。');
 
 // 🎫 用户确认有效期后才真正发起请求；backToSetup 供错误态/结果态返回设置区调整时长
 const startGenerate = () => {
@@ -197,6 +276,9 @@ const load = async () => {
   loading.value = true;
   error.value = null;
   copied.value = false;
+  copiedMcpToken.value = false;
+  mcpToken.value = '';
+  mcpExpiresAt.value = '';
   try {
     if (!props.node.ecdsaPrivateKey && !props.globalConfig?.ecdsaPrivateKey) {
       throw new Error('该节点缺少 ECDSA/ECIES 控制端密钥配置，无法通过认证获取临时密钥');
@@ -233,8 +315,14 @@ const load = async () => {
       }
     }
     if (seq !== loadSeq) return;
+    // 🔌 MCP 凭证：支持 MCP 的代理（0.7.2+）在 /api/tempkey 响应顶层自动返回 mcp_token /
+    //    mcp_expires_at；旧版无此字段则保持空、MCP 页签不开放（不按版本号判定）。
+    //    DEBUG 模式下临时密钥对仍按既有语义置空，但 MCP 认证仍强制 Bearer，token 照常保留
+    mcpToken.value = typeof key?.mcp_token === 'string' ? key.mcp_token : '';
+    mcpExpiresAt.value = key?.mcp_expires_at || key?.expires_at || '';
     // 🌟 模式位最终落定：UI 徽标展示 + DEBUG 免凭证语义（认证形同虚设，即便拿到 key 也视作无凭证）
     if (syncConnMode() === 'debug') key = null;
+    if (!mcpAvailable.value) activeTab.value = 'skill';
     tempKey.value = key;
     // 🔒 密钥净化：展示与一键复制均为干净格式（ECDSA 归一为 64 位 hex 短格式；debug 模式无密钥）
     ecdsaKey.value = key ? sanitizeKeyInput(key.ecdsa.private_key, 'ecdsa') : '';
@@ -263,6 +351,9 @@ watch(() => props.visible, (v) => {
     started.value = false;
     error.value = null;
     loading.value = false;
+    activeTab.value = 'skill';
+    mcpToken.value = '';
+    mcpExpiresAt.value = '';
   }
 }, { immediate: true });
 </script>
@@ -291,21 +382,30 @@ watch(() => props.visible, (v) => {
           </div>
         </div>
 
-        <!-- 🕒 设置态：先选定有效期（默认 3 天），点「生成」才发起请求 -->
+        <!-- 🕒 设置态：先选定有效期（默认随节点版本 30/3 天），点「生成」才发起请求 -->
         <div v-else-if="!started" class="ai-setup">
           <div class="ttl-row">
             <span class="ttl-label">⏳ 临时密钥有效期</span>
             <div class="ttl-presets">
-              <button class="btn btn-sm" :class="{ primary: isPresetActive(1) }" data-ai-id="aiprompt-ttl-1d" @click="ttlDays = 1">1 天</button>
-              <button class="btn btn-sm" :class="{ primary: isPresetActive(3) }" data-ai-id="aiprompt-ttl-3d" @click="ttlDays = 3">3 天</button>
-              <button class="btn btn-sm" :class="{ primary: isPresetActive(7) }" data-ai-id="aiprompt-ttl-7d" @click="ttlDays = 7">7 天</button>
+              <!-- ⏳ 预设随节点 agent 版本：0.7.0+ 30/90/180/365 天（上限 8760 小时），旧版 1/3/7 天（上限 168 小时） -->
+              <template v-if="longTtl">
+                <button class="btn btn-sm" :class="{ primary: isPresetActive(30) }" data-ai-id="aiprompt-ttl-30d" @click="ttlDays = 30">30 天</button>
+                <button class="btn btn-sm" :class="{ primary: isPresetActive(90) }" data-ai-id="aiprompt-ttl-90d" @click="ttlDays = 90">90 天</button>
+                <button class="btn btn-sm" :class="{ primary: isPresetActive(180) }" data-ai-id="aiprompt-ttl-180d" @click="ttlDays = 180">180 天</button>
+                <button class="btn btn-sm" :class="{ primary: isPresetActive(365) }" data-ai-id="aiprompt-ttl-365d" @click="ttlDays = 365">365 天</button>
+              </template>
+              <template v-else>
+                <button class="btn btn-sm" :class="{ primary: isPresetActive(1) }" data-ai-id="aiprompt-ttl-1d" @click="ttlDays = 1">1 天</button>
+                <button class="btn btn-sm" :class="{ primary: isPresetActive(3) }" data-ai-id="aiprompt-ttl-3d" @click="ttlDays = 3">3 天</button>
+                <button class="btn btn-sm" :class="{ primary: isPresetActive(7) }" data-ai-id="aiprompt-ttl-7d" @click="ttlDays = 7">7 天</button>
+              </template>
             </div>
             <label class="ttl-custom">
               <input
                 type="number"
                 class="ttl-input"
                 min="0.5"
-                max="7"
+                :max="longTtl ? 365 : 7"
                 step="0.5"
                 v-model.number="ttlDays"
                 data-ai-id="aiprompt-ttl-input"
@@ -313,7 +413,7 @@ watch(() => props.visible, (v) => {
               天
             </label>
           </div>
-          <p class="ttl-hint">范围 0.5~7 天（代理端上限 168 小时）；同参数重复请求返回同一份密钥，更换时长将作废旧密钥并重新生成（旧 Prompt/分享链接随之失效，需重新复制；ttl 变更重建需节点 agent 0.6.3+ 支持），到期自动作废。</p>
+          <p class="ttl-hint">{{ ttlHint }}</p>
           <button class="btn primary generate-btn" data-ai-id="aiprompt-generate" @click="startGenerate">🎫 生成临时密钥与 Prompt</button>
         </div>
 
@@ -322,47 +422,98 @@ watch(() => props.visible, (v) => {
             <span v-if="tempKey" class="key-chip" title="密钥 ID">🆔 {{ tempKey.key_id }}</span>
             <span v-if="tempKey" class="key-chip" title="有效期（秒）">⏳ {{ tempKey.ttl_seconds }}s</span>
             <span v-if="tempKey" class="key-chip" title="到期时间">🔒 {{ tempKey.expires_at }}</span>
+            <span v-if="activeTab === 'mcp' && !tempKey && mcpExpiresAt" class="key-chip" title="MCP Token 到期时间">🔒 {{ mcpExpiresAt }}</span>
             <span class="key-chip" :class="`mode-chip-${connMode}`" :title="connMode === 'encrypted' ? '生产加密模式 (x-encrypted: true)' : connMode === 'plain' ? '生产明文认证模式 (x-encrypted: plain)' : 'DEBUG 明文模式 (x-encrypted: false)'">
               {{ connMode === 'encrypted' ? '🔒 加密' : connMode === 'plain' ? '⚠️ plain 明文' : '🔓 DEBUG 明文' }}
             </span>
-            <span class="key-chip skill-chip" :title="skillUrl">🎯 {{ skillIsFallback ? 'main' : skillRef }}</span>
+            <span v-if="activeTab === 'skill' || !mcpAvailable" class="key-chip skill-chip" :title="skillUrl">🎯 {{ skillIsFallback ? 'main' : skillRef }}</span>
+            <span v-else class="key-chip mcp-chip" :title="mcpEndpoint.url">🔌 MCP · Bearer</span>
+          </div>
+
+          <!-- 🗂️ 输出页签：支持 MCP 的节点（响应带 mcp_token）才出现；默认 Skill，MCP 在后 -->
+          <div v-if="mcpAvailable" class="ai-tabs" role="tablist" aria-label="授权方式">
+            <button
+              type="button"
+              class="ai-tab"
+              :class="{ active: activeTab === 'skill' }"
+              role="tab"
+              :aria-selected="activeTab === 'skill'"
+              data-ai-id="aiprompt-tab-skill"
+              @click="activeTab = 'skill'"
+            >🧩 Skill</button>
+            <button
+              type="button"
+              class="ai-tab"
+              :class="{ active: activeTab === 'mcp' }"
+              role="tab"
+              :aria-selected="activeTab === 'mcp'"
+              data-ai-id="aiprompt-tab-mcp"
+              @click="activeTab = 'mcp'"
+            >🔌 MCP</button>
           </div>
 
           <div class="ai-actions">
-            <span class="ai-result-status">{{ connMode === 'debug' ? '🔓 DEBUG 明文模式，无需密钥，Prompt 已就绪' : '✅ 临时密钥已就绪，AI 可直接沿用下方 Prompt' }}</span>
+            <span class="ai-result-status">{{ activeTab === 'mcp' && mcpAvailable ? '✅ MCP Token 已就绪，可直接复制下方客户端配置' : connMode === 'debug' ? '🔓 DEBUG 明文模式，无需密钥，Prompt 已就绪' : '✅ 临时密钥已就绪，AI 可直接沿用下方 Prompt' }}</span>
             <button class="btn primary btn-sm" data-ai-id="aiprompt-regen" title="返回有效期设置，可调整时长后重新生成" @click="backToSetup">🔄 重新获取</button>
           </div>
 
-          <textarea
-            class="prompt-box"
-            :value="promptText"
-            readonly
-            spellcheck="false"
-          ></textarea>
+          <template v-if="activeTab === 'skill' || !mcpAvailable">
+            <textarea
+              class="prompt-box"
+              :value="promptText"
+              readonly
+              spellcheck="false"
+              data-ai-id="aiprompt-skill-prompt"
+            ></textarea>
 
-          <div v-if="ecdsaKey || eciesHex || shareDomain" class="key-copy-row">
-            <button v-if="ecdsaKey" class="btn secondary btn-sm" @click="copyEcdsaKey">
-              {{ copiedEcdsa ? '✅ ECDSA 私钥已复制' : '🔑 复制 ECDSA 私钥' }}
-            </button>
-            <button v-if="eciesHex" class="btn secondary btn-sm" @click="copyEciesKey">
-              {{ copiedEcies ? '✅ ECIES 私钥已复制' : '🔐 复制 ECIES 私钥' }}
-            </button>
-            <!-- 🔗 分享入口一：携带临时密钥的节点分享链接（DEBUG/plaint 模式仅含地址与已有密钥） -->
-            <button
-              v-if="shareDomain"
-              class="btn secondary btn-sm"
-              :title="tempKey
-                ? '分享链接含临时密钥（' + tempKey.ttl_seconds + ' 秒内有效），对方面板粘贴导入后作为其节点级密钥'
-                : '当前节点无临时密钥（DEBUG 等模式），链接仅含节点地址'"
-              @click="copyShareLink"
-            >
-              {{ copiedShare ? '✅ 分享链接已复制' : '🔗 复制分享链接' }}
-            </button>
-          </div>
+            <div v-if="ecdsaKey || eciesHex || shareDomain" class="key-copy-row">
+              <button v-if="ecdsaKey" class="btn secondary btn-sm" @click="copyEcdsaKey">
+                {{ copiedEcdsa ? '✅ ECDSA 私钥已复制' : '🔑 复制 ECDSA 私钥' }}
+              </button>
+              <button v-if="eciesHex" class="btn secondary btn-sm" @click="copyEciesKey">
+                {{ copiedEcies ? '✅ ECIES 私钥已复制' : '🔐 复制 ECIES 私钥' }}
+              </button>
+              <!-- 🔗 分享入口一：携带临时密钥的节点分享链接（DEBUG/plaint 模式仅含地址与已有密钥） -->
+              <button
+                v-if="shareDomain"
+                class="btn secondary btn-sm"
+                :title="tempKey
+                  ? '分享链接含临时密钥（' + tempKey.ttl_seconds + ' 秒内有效），对方面板粘贴导入后作为其节点级密钥'
+                  : '当前节点无临时密钥（DEBUG 等模式），链接仅含节点地址'"
+                @click="copyShareLink"
+              >
+                {{ copiedShare ? '✅ 分享链接已复制' : '🔗 复制分享链接' }}
+              </button>
+            </div>
+          </template>
+
+          <template v-else>
+            <div v-if="mcpIsInsecure" class="mcp-warning" role="alert">
+              ⚠️ 当前 MCP 端点使用 <strong>http://</strong> 明文连接：Bearer Token 与 MCP 请求/响应内容可能被窃取或篡改，存在凭据泄露风险；仅推荐在 <strong>https://</strong> 连接下使用 MCP。
+            </div>
+
+            <textarea
+              class="prompt-box"
+              :value="mcpConfigText"
+              readonly
+              spellcheck="false"
+              data-ai-id="aiprompt-mcp-config"
+            ></textarea>
+
+            <p class="mcp-hint">
+              把上面的 JSON 合并到支持 Streamable HTTP 的 MCP 客户端；Bearer Token 等价于主机写/执行权限，与临时密钥共用有效期，更换有效期或到期后立即失效，请勿写入 URL 或公开分享。
+            </p>
+
+            <div class="key-copy-row">
+              <button class="btn secondary btn-sm" data-ai-id="aiprompt-copy-mcp-token" @click="copyMcpToken">
+                {{ copiedMcpToken ? '✅ Bearer Token 已复制' : '🔑 复制 Bearer Token' }}
+              </button>
+            </div>
+          </template>
 
           <div class="modal-footer">
-            <button class="btn primary" @click="copyPrompt">
-              {{ copied ? '✅ 已复制' : '📋 复制完整 Prompt' }}
+            <button class="btn primary" data-ai-id="aiprompt-copy-output" @click="copyActiveOutput">
+              {{ copied ? '✅ 已复制' : activeTab === 'mcp' && mcpAvailable ? '📋 复制 MCP 配置' : '📋 复制完整 Prompt' }}
             </button>
           </div>
         </div>
@@ -463,6 +614,7 @@ watch(() => props.visible, (v) => {
 .ttl-presets {
   display: flex;
   gap: 8px;
+  flex-wrap: wrap;
 }
 .ttl-custom {
   display: inline-flex;
@@ -514,6 +666,59 @@ watch(() => props.visible, (v) => {
   border: 1px dashed rgba(37, 99, 235, 0.4);
   color: var(--primary, #2563eb);
   cursor: help;
+}
+.mcp-chip {
+  font-family: inherit;
+  background: rgba(124, 58, 237, 0.08);
+  border: 1px dashed rgba(124, 58, 237, 0.4);
+  color: #7c3aed;
+  cursor: help;
+}
+.ai-tabs {
+  display: inline-flex;
+  gap: 4px;
+  padding: 4px;
+  align-self: flex-start;
+  max-width: 100%;
+  background: var(--surface-2);
+  border: 1px solid var(--border, #e2e8f0);
+  border-radius: var(--radius-sm, 10px);
+}
+.ai-tab {
+  padding: 6px 16px;
+  border: none;
+  border-radius: calc(var(--radius-sm, 10px) - 4px);
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s, color 0.15s;
+}
+.ai-tab:hover {
+  color: var(--text);
+  background: var(--hover-bg, rgba(0, 0, 0, 0.04));
+}
+.ai-tab.active {
+  background: var(--card, #ffffff);
+  color: var(--primary, #2563eb);
+  box-shadow: var(--shadow-sm);
+}
+.mcp-hint {
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.5;
+  color: var(--muted, #64748b);
+}
+.mcp-warning {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm, 10px);
+  border: 1px solid rgba(217, 119, 6, 0.45);
+  background: rgba(217, 119, 6, 0.12);
+  color: var(--text, #1e293b);
+  font-size: 0.82rem;
+  line-height: 1.55;
 }
 .mode-chip-encrypted {
   background: rgba(34, 197, 94, 0.1);
@@ -579,6 +784,13 @@ watch(() => props.visible, (v) => {
   }
   .ttl-row {
     align-items: flex-start;
+  }
+  .ai-tabs {
+    align-self: stretch;
+  }
+  .ai-tab {
+    flex: 1;
+    min-height: 38px;
   }
 }
 </style>

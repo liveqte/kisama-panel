@@ -1,7 +1,7 @@
 // src/composables/useNodes.ts
 import { ref, computed, watch, type Ref } from 'vue'; // ✨ 引入 watch 监听器
 import { AgentClient, createClientForNode, effectiveNodeDomain, statusPageNodeSummary, type BaseInfo } from '../lib/agent-client';
-import { isShzDomain, isShzHubAlias, resolveShzTarget } from '../lib/shz-resolver';
+import { isShzDomain, resolveShzTarget } from '../lib/shz-resolver';
 import { clearNodeBackoff } from '../lib/node-backoff';
 import { withRetry, mapWithConcurrency } from '../lib/retry';
 import { probeProxyPoolHealth } from '../lib/proxy-health';
@@ -237,6 +237,76 @@ const autoPushToStatusPage = async () => {
     console.error('[Status Page] 自动发布解析异常:', e);
   }
 };
+
+// ---- 📊 监测面板（Kisama Infrastructure Status Board）关联地址：顶栏「📊 监测面板」返回入口的唯一数据源 ----
+// statusBoardUrl 保存用户显式填写的地址；留空时默认回退为「接收端 PHP URL 同目录的 index.html」。
+// 显式键不在 configsync 排除清单 → 随导出包 / 云端 kisama.json 的 extraStorage 漫游；
+// 清空也落显式空串而非删键——extraStorage 恢复是"只写不删"，删键无法把「已清空」带到他机
+const STATUS_BOARD_URL_KEY = 'kisama_status_board_url';
+const STATUS_PAGE_CONFIG_KEY = 'kisama_status_page_config';
+
+/** 地址归一化（入口最终落 <a href>，只认 http/https）：trim → 省略协议按 https 补全 → URL 解析失败 /
+ *  协议非 http(s) / 无主机名一律返回 ''（javascript: 等伪协议在此拦下）。
+ *  返回值取 URL 解析后的 href 而非原字符串：解析器会容忍并剥掉地址内嵌的换行/制表符，
+ *  若回传原串，这类脏值就会原样落盘并进入 href——以解析结果为准才能保证"校验过的"与"写入的"是同一个值 */
+export const normalizeStatusBoardUrl = (raw: unknown): string => {
+  const text = String(raw ?? '').trim();
+  if (!text) return '';
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`;
+  try {
+    const u = new URL(candidate);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    if (!u.hostname) return '';
+    // 内嵌空白一律视为笔误：解析器虽能容忍，但几乎不可能是有意输入
+    if (/\s/.test(text)) return '';
+    return u.href;
+  } catch {
+    return '';
+  }
+};
+
+/** 默认监测面板地址：取接收端 PHP URL 同目录的 index.html（如 https://host/sub/receiver.php → https://host/sub/index.html）。
+ *  接收端 URL 归一化失败（空 / 非 http(s) / 含空白）时返回 ''，由调用方决定不显示入口 */
+export const deriveStatusBoardUrl = (receiverUrl: unknown): string => {
+  const normalized = normalizeStatusBoardUrl(receiverUrl);
+  if (!normalized) return '';
+  try {
+    return new URL('index.html', normalized).href;
+  } catch {
+    return '';
+  }
+};
+
+const readStatusBoardUrl = () => normalizeStatusBoardUrl(localStorage.getItem(STATUS_BOARD_URL_KEY));
+const readStatusPageReceiverUrl = (): string => {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(STATUS_PAGE_CONFIG_KEY) || 'null');
+    return typeof parsed?.url === 'string' ? parsed.url.trim() : '';
+  } catch {
+    return '';
+  }
+};
+const statusBoardUrl = ref(readStatusBoardUrl());
+// 接收端 URL 是默认回退地址的来源：冗余一份响应式镜像，保存/备份还原后即时刷新顶栏入口
+const statusPageReceiverUrl = ref(readStatusPageReceiverUrl());
+const statusBoardFallbackUrl = computed(() => deriveStatusBoardUrl(statusPageReceiverUrl.value));
+// 顶栏入口真正消费的生效地址：显式设置优先，留空时回退接收端同目录 index.html
+const statusBoardEffectiveUrl = computed(() => statusBoardUrl.value || statusBoardFallbackUrl.value);
+
+// 写入点只有设置弹窗「保存生效」：归一化后落盘，顶栏入口即时跟随
+const saveStatusBoardUrl = (raw: string, receiverUrl?: string): string => {
+  if (receiverUrl !== undefined) statusPageReceiverUrl.value = receiverUrl.trim();
+  statusBoardUrl.value = normalizeStatusBoardUrl(raw);
+  localStorage.setItem(STATUS_BOARD_URL_KEY, statusBoardUrl.value);
+  // ☁️ 用户配置意图 → 数秒内上云（与设置大保存的 'global-settings' 触发同簇，防抖合并为一轮）
+  scheduleConfigSync('status-board-url');
+  return statusBoardUrl.value;
+};
+// 备份包 / 云端配置应用后从落盘结果重读（applyFullBackupBundle 直写 localStorage，不经 saveStatusBoardUrl）
+const reloadStatusBoardUrl = () => {
+  statusBoardUrl.value = readStatusBoardUrl();
+  statusPageReceiverUrl.value = readStatusPageReceiverUrl();
+};
 // 批量同步时抑制自动推送的标志
 let _suppressStatusPage = false;
 
@@ -333,8 +403,11 @@ export function useNodes() {
       //    解析成功且值有变化才回写（防 updatedAt 无谓刷新触发云同步比对）；
       //    失败时若已有旧地址则保留退回试连（旧隧道可能还活着），从未解析成功则直接失败——
       //    绝不回落到 shz 域名当 agent 建连（那只会得到误导性的解密/认证错误）
+      //    ⚠️ 不要用 isShzHubAlias 跳过解析：节点 domain 的 shz.al/~name 恒为发布页
+      //    （带 https:// 前缀同样如此），Hub 别名只出现在 KHUB/中继配置里、面板从不写入
+      //    节点 domain；误跳过会让请求直接拼成 https://shz.al/~name/api/baseinfo 而解析失效
       let syncTargetNode = currentNode;
-      if (isShzDomain(currentNode.domain) && !isShzHubAlias(currentNode.domain)) {
+      if (isShzDomain(currentNode.domain)) {
         try {
           const resolvedUrl = await resolveShzTarget(currentNode.domain);
           if (resolvedUrl !== currentNode.resolvedUrl) {
@@ -783,7 +856,7 @@ export function useNodes() {
 
   return {
     nodes,
-    
+
     filterStatus,
     sortKey,
     sortOrder,
@@ -808,6 +881,11 @@ export function useNodes() {
     importConfig,
     globalConfig,
     saveGlobalConfig,
+    statusBoardUrl,
+    statusBoardFallbackUrl,
+    statusBoardEffectiveUrl,
+    saveStatusBoardUrl,
+    reloadStatusBoardUrl,
     refresh: loadFromStorage
   };
 }

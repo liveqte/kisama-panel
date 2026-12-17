@@ -903,9 +903,16 @@ const proxyTesting = ref<Set<number>>(new Set());
 const proxyTestResult = ref<Record<number, { text: string; cls: string }>>({});
 const copiedProxyKey = ref('');
 
-const proxyBase = computed(() => liveNodeDomain.value.replace(/\/+$/, ''));
+// 节点 domain 常为裸 host:port（AgentClient 默认补 http://），直接作为 href/fetch 地址会被浏览器
+// 解析成面板自身源下的相对路径（如 http://面板IP:端口/节点IP:端口/api/proxy/...）；此处补齐协议，
+// 已带 http:// / https:// 前缀的节点保留原协议（HTTPS 节点仍走 https://）。
+const proxyBase = computed(() => {
+  const raw = liveNodeDomain.value.replace(/\/+$/, '');
+  if (!raw) return '';
+  return /^https?:\/\//i.test(raw) ? raw : `http://${raw}`;
+});
 
-// 反代 URL 构造：{节点域名}/api/proxy[{ws 前缀 proxyws}]/{端口}{rest}——直连域名与 hub 中继域名同构
+// 反代 URL 构造：{节点协议://节点域名}/api/proxy[{ws 前缀 proxyws}]/{端口}{rest}——直连域名与 hub 中继域名同构
 const buildProxyUrl = (port: number, path = '/', ws = false): string => {
   const rest = path && !path.startsWith('/') ? `/${path}` : (path || '/');
   return `${proxyBase.value}/${ws ? 'api/proxyws' : 'api/proxy'}/${port}${rest === '/' ? '/' : rest}`;

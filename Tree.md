@@ -6,6 +6,8 @@
 src/
 ├── main.ts                          # 🚀 应用入口：创建 Vue 实例并挂载（全局样式统一收敛在 App.vue 非 scoped <style>，无独立全局 css）
 ├── App.vue                          # 🧩 主页面壳：Header（在线统计/任务中心/主题切换/登录/设置/探针下载/导入导出）、
+│                                    #    📖 监测面板书页翻角返回入口（fixed 恒贴网站右上角、独立预留行零遮挡，
+│                                    #    平贴→悬停绕对角线掀开翻落，通用设置关联地址后出现）、
 │                                    #    节点列表挂载、panels 开窗注册表（弹窗调度中枢）、全局确认弹窗 Host、
 │                                    #    弹层 z-index 阶梯变量唯一登记处、全局样式唯一承载（主题变量/移动端基底层/
 │                                    #    基准字号 18px→≤1024px 16px/触控与 safe-area 约定）、自定义样式/脚本热应用
@@ -49,7 +51,7 @@ src/
 │                                    #    📱 移动端(≤768px)强制卡片渲染（不写回 agent_view_mode，桌面偏好不受影响）
 │   ├── NodePreview.vue              # 🧩 节点悬浮预览卡：悬停卡片时展示详细信息（z-index 走 --z-preview，低于一切弹层——弹窗/抽屉/确认框打开时被盖住）
 │   ├── NodeTable.vue                # 🧩 节点表格视图：紧凑列布局的全量节点操作表（与 NodeCard 共享 lib/node-meta）；wrapper 横向滚动兜底
-│   ├── Setting.vue                  # 🧩 全局设置弹窗四 Tab：🔐密钥 / ⚙️通用(中转池+看板发布) / 🎨样式美化 / ⚡脚本注入；tab 栏窄屏横向滚动
+│   ├── Setting.vue                  # 🧩 全局设置弹窗四 Tab：🔐密钥 / ⚙️通用(中转池+看板发布+监测面板入口) / 🎨样式美化 / ⚡脚本注入；tab 栏窄屏横向滚动
 │   ├── TaskManager.vue              # 🧩 节点任务管理：启动(onetime)与定时(cron)任务的查看/编辑/日志
 │   │                                #    增删改按「条」操作（与全局任务中心同语义）：一条 = 一段完整可多行脚本，
 │   │                                #    列表折叠 3 行可展开、行内编辑框按行数自适应、cron 新增支持多行脚本
@@ -69,7 +71,7 @@ src/
 │   │                                #    client 由调用方复用（FileManager 剪切复制与 UpdateModal 远程浏览共用）
 │   ├── useEscClose.ts               # 🏪 Esc 关闭监听：显隐源 + 关闭回调（FileViewer/RecycleBin/NotificationCenter 共用）
 │   ├── useNodes.ts                  # 🏪 节点核心仓库（模块级单例）：增删改查、防抖落盘+flushPersist、单/全部同步、
-│   │                                #    导入导出(id 去重)、全局密钥、筛选排序视图状态、看板资产自动推送、
+│   │                                #    导入导出(id 去重)、全局密钥、筛选排序视图状态、看板资产自动推送、监测面板关联地址(顶栏返回入口的数据源)、
 │   │                                #    useFlagStatuses 国旗状态统一探测
 │   ├── useNotificationCenter.ts      # 🏪 通知中心：公告拉取与 toast 历史存档
 │   ├── usePreview.ts                # 🏪 悬浮预览开关状态：「显示预览/预览常驻」偏好持久化
@@ -180,6 +182,7 @@ src/
 | `kisama_theme` / `kisama_terminal_theme` | App / Terminal2 | 应用主题 / 终端主题 |
 | `kisama_proxy_config` | Setting | 中转站点池（domains / healthyDomains / enabled / allSites） |
 | `kisama_status_page_config` | Setting | 看板发布地址与令牌 |
+| `kisama_status_board_url` | useNodes / Setting | 监测面板（Kisama Infrastructure Status Board）自定义地址：留空时默认取 `kisama_status_page_config` 接收端 PHP URL 同目录的 `index.html`，两者皆空才不显示顶栏入口 |
 | `kisama_custom_style` / `kisama_custom_script` | Setting | 注入的美化样式与脚本 |
 | `kisama_webdav_config` | WebDavLogin | WebDAV 连接参数（不随云同步上云） |
 | `kisama_ai_config` | lib/ai/types | AI 助手接口配置（baseURL / apiKey / model / 请求模式） |

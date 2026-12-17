@@ -97,6 +97,10 @@ export interface TempKeyResponse {
   expires_at: string;
   ecdsa: TempEcdsaKey;
   ecies: TempEciesKey;
+  /** 🔌 MCP Bearer Token（支持 MCP 的代理 0.7.2+ 自动返回；旧版无此字段） */
+  mcp_token?: string;
+  /** 🔌 MCP Bearer Token 过期时间（与 expires_at 同值） */
+  mcp_expires_at?: string;
 }
 
 export interface BaseInfo {
@@ -1045,6 +1049,14 @@ export class AgentClient {
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
+    // 调用方可选 signal（如升级弹窗关闭时取消在飞的探测下载）：fetch 只接受一个 signal，
+    // 故把外部 abort 转发进超时控制器；finally 摘除监听，避免长命 signal 累积监听器。
+    const externalSignal = options.signal || undefined;
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) controller.abort();
+      else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
 
     try {
       const res = await fetch(finalUrl, { ...options, headers, body, signal: controller.signal });
@@ -1086,10 +1098,15 @@ export class AgentClient {
 
       return { res, data: rawText };
     } catch (err: any) {
-      if (err.name === 'AbortError') throw new Error(`请求超时 (${this.timeout}ms): ${url}`);
+      if (err.name === 'AbortError') {
+        // 外部主动取消：原样上抛 AbortError（调用方据此静默收尾，不当成超时诊断）
+        if (externalSignal?.aborted) throw err;
+        throw new Error(`请求超时 (${this.timeout}ms): ${url}`);
+      }
       throw err;
     } finally {
       clearTimeout(timeoutId);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
     }
   }
 
@@ -1413,7 +1430,7 @@ export class AgentClient {
       clearTimeout(timeoutId);
     }
   }
-  async downloadFile(path: string, opts?: { dlEnc?: boolean }): Promise<{ headers: Record<string, string>, blob: Blob }> {
+  async downloadFile(path: string, opts?: { dlEnc?: boolean; signal?: AbortSignal }): Promise<{ headers: Record<string, string>, blob: Blob }> {
     // 🔐 0.6.1 下载加密契约 (docs/API.MD 下载加密小节): 请求带 x-dl-enc:1 opt-in, 文件
     // ≤ DOWNLOAD_ENCRYPT_MAX(缺省 4MiB) 的响应为 AES-GCM(session_key) 容器 (x-encrypted:
     // true) → 解密回原始字节; 超阈值 / 旧代理 / DEBUG 节点 → 原始字节直返。一律按
@@ -1424,7 +1441,7 @@ export class AgentClient {
     //    一次（不带该头全版本预检必过，0.6.1+ 不带 opt-in 头即返回原始字节）；调用方明确
     //    dlEnc:false（如热升级读文件头）则直接裸流，不付一次注定失败的预检。
     const attempt = (useEnc: boolean) => this.safeFetch(`${this.baseURL}/api/file/download`,
-      { method: "POST", body: JSON.stringify({ path }), responseType: 'blob', headers: useEnc ? { 'x-dl-enc': '1' } : {} });
+      { method: "POST", body: JSON.stringify({ path }), responseType: 'blob', headers: useEnc ? { 'x-dl-enc': '1' } : {}, signal: opts?.signal });
     let res, data;
     const wantEnc = opts?.dlEnc !== false;
     try {
@@ -1482,12 +1499,14 @@ export class AgentClient {
    * 🎫 获取临时密钥对（临时授权第三方，如 AI Agent）
    * GET /api/tempkey?ttl=24&format=short —— 短格式：ecdsa 私钥为 64 位 hex 标量（API.MD 第十四节）
    * - 有效期内重复请求返回同一份密钥（幂等），过期后自动生成新密钥
-   * - ttl 单位为小时，范围 1~168，超出范围抛出 422 错误
+   * - ttl 单位为小时：agent 0.6.9- 上限 168（7 天）、0.7.0+ 上限 8760（365 天），超范围代理端 422；
+   *   本守卫只拦面板侧明显 bug，分版本上限由调用方按节点版本归一（node-meta.supportsLongTempKeyTtl）
    * - 兼容旧代理（<0.5.8）：忽略 format 参数返回 PKCS#8 PEM，面板侧 sanitizeKeyInput 自动转换
+   * - 支持 MCP 的代理（0.7.2+）响应顶层额外返回扁平 mcp_token / mcp_expires_at（面板按字段是否存在判定，不校验版本号）
    */
   async getTempKey(ttl = 24): Promise<TempKeyResponse> {
-    if (!Number.isInteger(ttl) || ttl < 1 || ttl > 168) {
-      throw new AgentAPIError(`ttl 超出范围 (1~168)，收到: ${ttl}`, 422);
+    if (!Number.isInteger(ttl) || ttl < 1 || ttl > 8760) {
+      throw new AgentAPIError(`ttl 超出范围 (1~8760)，收到: ${ttl}`, 422);
     }
     return this.request<TempKeyResponse>("GET", "/api/tempkey", undefined, { ttl, format: "short" });
   }

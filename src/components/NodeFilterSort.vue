@@ -14,6 +14,7 @@ const toggleOrder = () => {
 const handlePreviewChange = () => {
   savePreviewSettings();
 };
+
 </script>
 
 <template>

@@ -116,7 +116,8 @@ const {
   nodes, loading, onlineCount,
   addNode, updateNode, syncAllNodes, syncNodeBaseInfo, syncOfflineNodes,
   importConfig,
-  globalConfig, saveGlobalConfig
+  globalConfig, saveGlobalConfig,
+  statusBoardEffectiveUrl
 } = useNodes();
 
 
@@ -332,7 +333,7 @@ const handleImport = (e: Event) => {
 };
 
 // ---- 🛰️ Hub 订阅一次性导入：拉 kisama-hub 的 /sub?format=json（面板纯节点资产包同构）复用 importConfig 落库 ----
-// hub 导出 nodes 仅含 id/name/domain（密钥缺省走全局配置兜底），无密钥节点可后续在编辑表单补填
+// hub 导出 nodes 仅含 id/name/domain（密钥缺省走全局配置兜底），无密钥节点可后续在编辑表单补填。
 const showHubImport = ref(false);
 const hubImportUrl = ref('');
 const hubImporting = ref(false);
@@ -678,6 +679,29 @@ const getTerminalWsUrl = (node: AgentNode) => {
       />
       
     </main>
+
+    <!-- 📖 返回监测面板入口：书页翻角样式，固定在视口右上角；
+         未翻开时透明融入背景只显示返回图标，不占用页面顶部留白。
+         通用设置里关联了监测面板地址或填写了接收端 PHP URL（默认同目录 index.html）才出现，点击新页签打开，完整名称与地址见悬停提示 -->
+    <a
+      v-if="statusBoardEffectiveUrl"
+      class="status-board-fold"
+      data-ai-id="ai-status-board-fold"
+      :href="statusBoardEffectiveUrl"
+      target="_blank"
+      rel="noopener noreferrer"
+      aria-label="返回监测面板 Kisama Infrastructure Status Board（新页签打开）"
+      :title="`返回监测面板 Kisama Infrastructure Status Board（新页签打开）\n${statusBoardEffectiveUrl}`"
+    >
+      <span class="fold-back" aria-hidden="true"></span>
+      <span class="fold-flap" aria-hidden="true"></span>
+      <span class="fold-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+          <path d="M9 14 4 9l5-5" />
+          <path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5 5.5 5.5 0 0 1-5.5 5.5H11" />
+        </svg>
+      </span>
+    </a>
 
     <Transition name="global-toast">
       <div v-if="toastState.show" class="global-toast" :class="toastState.type">
@@ -1264,6 +1288,174 @@ body {
   cursor: not-allowed;
 }
 
+/* ========================================================
+   4.5 ↩️ 监测面板书页翻角入口（网站右上角）
+   收起（默认）＝完全透明融入页面背景，只在右上角浮着一枚「返回」图标；
+   悬停时沿对角线翻开一个书页角：
+     .fold-back   底页背衬——占右上三角，悬停时淡入，折起后从角位露出
+     .fold-flap   可翻起的页角——占右上三角，悬停时绕左上→右下折痕
+                  3D 翻落到左下（露出底页），移开回落并淡出
+     .fold-icon   ↩️ 返回 SVG——不随纸面翻转（会镜像）：静止居中，
+                  翻开后滑到露出的底页三角中心
+   交互：鼠标移入（仅 hover+fine 指针）翻开角；键盘聚焦/触屏按住同待遇。
+   定位：fixed 恒贴视口右上角，不占用页面顶部留白（.app 保持原生 padding），
+   超宽屏也不跟随内容区右缘。
+   层级取 --z-preview 与 --z-header-menu 之间：盖住页面内容，但低于一切弹窗/抽屉/确认框
+   ======================================================== */
+.status-board-fold {
+  position: fixed;
+  right: var(--safe-right);
+  top: var(--safe-top);
+  width: 64px;
+  height: 64px;
+  z-index: 940;
+  display: block;
+  text-decoration: none;
+  -webkit-tap-highlight-color: transparent;
+  /* 3D 透视：翻开时纸角向观察者抬起，折叠过程有纵深 */
+  perspective: 520px;
+}
+
+/* 底页背衬：只占右上三角；静止透明隐藏，悬停快速淡入，移开延迟到页角回落时淡出 */
+.status-board-fold .fold-back {
+  position: absolute;
+  inset: 0;
+  clip-path: polygon(0 0, 100% 0, 100% 100%);
+  background:
+    linear-gradient(225deg, rgba(0, 0, 0, 0) 55%, rgba(0, 0, 0, 0.18) 100%),
+    linear-gradient(135deg, var(--surface-2) 0%, var(--surface-3) 100%);
+  opacity: 0;
+  transition: opacity 0.16s linear 0.36s;
+  z-index: 1;
+}
+
+/* 可翻起的页角（右上三角）：静止完全透明，仅剩图标融入背景。
+   折痕即方块对角线左上(0,0)→右下(100%,100%)，transform-origin 在轴心；
+   绕该轴旋转 180° 后右上三角正好落到左下三角位置，轴取 (1,1,0) 负角
+   让纸角先朝观察者（+z）掀起再翻下，而不是穿进纸面背后。
+   不设 backface-visibility: hidden——翻过 90° 后看到纸背，整片消失即穿帮；
+   135° 渐变沿对角线对称，翻面后观感与纸背渐变一致 */
+.status-board-fold .fold-flap {
+  position: absolute;
+  inset: 0;
+  clip-path: polygon(0 0, 100% 0, 100% 100%);
+  background: linear-gradient(135deg, var(--primary) 0%, var(--primary-hover) 100%);
+  transform-origin: 50% 50%;
+  transform: rotate3d(1, 1, 0, 0deg);
+  opacity: 0;
+  transition:
+    transform 0.52s cubic-bezier(0.3, 0.72, 0.3, 1),
+    filter 0.52s ease,
+    opacity 0.16s linear 0.36s;
+  will-change: transform, opacity;
+  z-index: 2;
+}
+
+/* ↩️ 返回图标独立叠层：静止居中、以柔和的次要色融入背景；
+   翻开后滑到露出的底页三角中心，不随纸面翻转以免镜像，也不压折痕对角线 */
+.status-board-fold .fold-icon {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  line-height: 0;
+  pointer-events: none;
+  filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.16));
+  transition:
+    left 0.52s cubic-bezier(0.3, 0.72, 0.3, 1),
+    top 0.52s cubic-bezier(0.3, 0.72, 0.3, 1),
+    transform 0.52s cubic-bezier(0.3, 0.72, 0.3, 1),
+    color 0.24s ease;
+  z-index: 3;
+}
+
+.status-board-fold .fold-icon svg {
+  display: block;
+  width: 22px;
+  height: 22px;
+}
+
+/* 悬停＝翻开页角（仅限支持 hover 的指针设备）：
+   背衬与纸角快速淡入、纸角向观察者掀起并折到左下，图标滑到露出三角中心并提亮主色 */
+@media (hover: hover) and (pointer: fine) {
+  .status-board-fold:hover .fold-back {
+    opacity: 1;
+    transition: opacity 0.12s linear 0s;
+  }
+
+  .status-board-fold:hover .fold-flap {
+    opacity: 1;
+    transform: rotate3d(1, 1, 0, -180deg);
+    filter: drop-shadow(-3px 3px 4px rgba(0, 0, 0, 0.3)) brightness(0.96);
+    transition:
+      transform 0.52s cubic-bezier(0.3, 0.72, 0.3, 1),
+      filter 0.52s ease,
+      opacity 0.14s linear 0s;
+  }
+
+  .status-board-fold:hover .fold-icon {
+    left: 66.667%;
+    top: 33.333%;
+    transform: translate(-50%, -50%) scale(1.06);
+    color: var(--primary);
+  }
+}
+
+/* 键盘聚焦与触屏按下同悬停待遇：页角同样翻开，另加焦点描边 */
+.status-board-fold:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -3px;
+}
+
+.status-board-fold:focus-visible .fold-back,
+.status-board-fold:active .fold-back {
+  opacity: 1;
+  transition: opacity 0.12s linear 0s;
+}
+
+.status-board-fold:focus-visible .fold-flap,
+.status-board-fold:active .fold-flap {
+  opacity: 1;
+  transform: rotate3d(1, 1, 0, -180deg);
+  filter: drop-shadow(-3px 3px 4px rgba(0, 0, 0, 0.3)) brightness(0.96);
+  transition:
+    transform 0.52s cubic-bezier(0.3, 0.72, 0.3, 1),
+    filter 0.52s ease,
+    opacity 0.14s linear 0s;
+}
+
+.status-board-fold:focus-visible .fold-icon,
+.status-board-fold:active .fold-icon {
+  left: 66.667%;
+  top: 33.333%;
+  transform: translate(-50%, -50%) scale(1.06);
+  color: var(--primary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .status-board-fold .fold-back,
+  .status-board-fold .fold-flap,
+  .status-board-fold .fold-icon {
+    transition: none;
+  }
+}
+
+/* 📱 窄屏：折角缩至 52px（仍高于 44px 触控目标下限）；同样不占用顶部留白 */
+@media (max-width: 768px) {
+  .status-board-fold {
+    width: 52px;
+    height: 52px;
+  }
+
+  .status-board-fold .fold-icon svg {
+    width: 19px;
+    height: 19px;
+  }
+}
+
 /* 🔑 登录按钮的已登录态：绿色胶囊提示云同步已就绪 */
 .btn.webdav-logged-in {
   color: var(--chip-online-text);
@@ -1467,8 +1659,6 @@ body {
 .mark-chip.mark-kstore      { background: var(--chip-mark-kstore-bg); border-color: var(--chip-mark-kstore-border); color: var(--chip-mark-kstore-text); }
 .mark-chip.mark-kmode1      { background: var(--chip-mark-kmode1-bg); border-color: var(--chip-mark-kmode1-border); color: var(--chip-mark-kmode1-text); }
 .mark-chip.mark-kmode2      { background: var(--chip-mark-kmode2-bg); border-color: var(--chip-mark-kmode2-border); color: var(--chip-mark-kmode2-text); }
-
-
 /* ========================================================
    7. 🔮 模态弹窗与动态反馈系统（Modal, Toast）
    ======================================================== */

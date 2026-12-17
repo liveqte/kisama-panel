@@ -11,6 +11,7 @@ import type { AgentNode } from '../types'
 import { markRaw } from 'vue';
 import TerminalCmdLibrary from './TerminalCmdLibrary.vue';
 import { useToast } from '../composables/useToast';
+import { isTouch } from '../composables/useViewport';
 import { copyTextToClipboard, decodeOsc52Payload } from '../lib/clipboard';
 
 // ============ 类型定义 ============
@@ -34,6 +35,12 @@ interface TerminalTab {
   decryptFailures: number;                 // 连续解密失败次数（Noise nonce 失序不可恢复）
   autoReconnects: number;                  // 本轮连接周期内自动重连次数（成功建立后清零）
   reconnecting?: boolean;                  // 自动重连进行中（防重复触发）
+  // 🔒 连接互斥：connectEpoch 为该标签页当前有效连接的代次号，每发起一次连接 +1。
+  //    连接建立过程中（connecting）拒绝再次发起，除非上一次已断开/失败；
+  //    WebSocket 回调只认发起时的代次——被新一轮连接取代的旧连接，其任何事件一律忽略，
+  //    防止旧连接的 onclose/onerror 把新连接状态改写、或用新密钥去解旧握手帧而误触发自愈重连。
+  connectEpoch?: number;
+  connectTimer?: ReturnType<typeof setTimeout>;   // 本次连接的握手超时定时器（建立成功 / 断开 / 重连时清除）
 
   nodeId: string;
   wsUrl: string;
@@ -51,6 +58,7 @@ interface TerminalTab {
   mouseOffUntil?: number;                // 🔥 鼠标上报抑制窗口截止时间（TUI 退出收尾，见 detectMouseOff）
   mouseSeqTail?: string;                 // 🔥 上一输出帧尾部缓存（跨帧截断的 DECSET 复位序列检测用）
   mouseModeActive?: boolean;             // 🔥 TUI 是否处于鼠标跟踪模式（DECSET h/l 双向跟踪，ctrl+c 预防开窗用）
+  mouseTrackingModes?: Set<string>;      // 🔥 当前会话已启用的鼠标跟踪模式（精确增删，避免编码模式/单个模式关闭误判）
 }
 
 interface TerminalSettings {
@@ -86,6 +94,15 @@ const isFullscreen = ref(false);
 const showSettings = ref(false);
 // 📚 自定义命令库抽屉（常用命令分组管理，点击把命令送入终端输入行）
 const showCmdLib = ref(false);
+
+// 📋 手动复制兜底面板：HTTP 非安全上下文 / 剪贴板权限被拒时，网页无法自动写剪贴板，
+//    把待复制文本放进只读文本框，让用户用系统快捷键或长按菜单手动复制。
+const copyFallbackVisible = ref(false);
+const copyFallbackText = ref('');
+const copyFallbackTextarea = ref<HTMLTextAreaElement | null>(null);
+const copyFallbackHint = typeof window !== 'undefined' && !window.isSecureContext
+  ? '当前页面不是 HTTPS 安全上下文，浏览器禁止网页自动写入剪贴板。请在下方文本框中按 Ctrl+C（macOS ⌘+C）或长按选择「复制」手动保存。'
+  : '浏览器未允许自动写入剪贴板。请在下方文本框中按 Ctrl+C（macOS ⌘+C）或长按选择「复制」手动保存。';
 
 // 🔹 新增：最小化状态
 const isMinimized = ref(false);
@@ -278,6 +295,49 @@ async function initTerminalClient2(tab: TerminalTab) {
 // 💡 全模块共享编解码器（无状态可复用，原先每帧/每击键 new 一次）
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+
+/** 打开手动复制兜底面板：只读文本域自动聚焦并全选，Ctrl+C / ⌘+C 即可复制 */
+const openCopyFallback = (text: string) => {
+  if (!text) return;
+  copyFallbackText.value = text;
+  copyFallbackVisible.value = true;
+  // 触屏设备不自动聚焦只读文本域，避免部分浏览器弹出软键盘遮挡面板；
+  // 用户可点「全选」或长按文本手动选择。
+  if (isTouch.value) return;
+  nextTick(() => {
+    const ta = copyFallbackTextarea.value;
+    if (ta) {
+      ta.focus();
+      ta.select();
+    }
+  });
+};
+
+const closeCopyFallback = () => {
+  copyFallbackVisible.value = false;
+  copyFallbackText.value = '';
+  // 触屏关闭后不主动聚焦终端，避免自动弹出软键盘
+  if (!isTouch.value) nextTick(() => activeTab.value?.terminal.focus());
+};
+
+const selectCopyFallbackText = () => {
+  const ta = copyFallbackTextarea.value;
+  if (ta) {
+    ta.focus();
+    ta.select();
+  }
+};
+
+const retryCopyFallback = async () => {
+  const ok = await copyTextToClipboard(copyFallbackText.value);
+  if (ok) {
+    closeCopyFallback();
+    showToast('已复制到剪贴板', 'success');
+  } else {
+    showToast('浏览器仍拒绝自动复制，请在文本框中按 Ctrl+C / ⌘+C 手动复制', 'error');
+  }
+};
+
 const createTerminal = (): { terminal: Terminal; fitAddon: FitAddon } => {
   const fitAddon = new FitAddon();
   const webLinksAddon = new WebLinksAddon();
@@ -291,6 +351,9 @@ const createTerminal = (): { terminal: Terminal; fitAddon: FitAddon } => {
     scrollback: 10000,
     tabStopWidth: 4,
     convertEol: true,
+    // macOS 上允许 Option+拖动强制本地框选（Windows/Linux 由 xterm 内置的 Shift+拖动承担），
+    // TUI 接管鼠标后仍能选中文字，再点工具栏「复制选区」或右键复制。
+    macOptionClickForcesSelection: true,
   });
   
   terminal.loadAddon(fitAddon);
@@ -299,12 +362,13 @@ const createTerminal = (): { terminal: Terminal; fitAddon: FitAddon } => {
   // 🔥 OSC 52 剪贴板写入：TUI 程序（opencode/vim/tmux 等）的"复制"走该序列
   //    （ESC ] 52 ; c ; <base64> ST），xterm 5.3 默认静默丢弃 → TUI 自报
   //    「已复制」而真实剪贴板为空。真实 SSH 正常是因为本地终端模拟器处理了它。
-  //    成功不弹面板 toast（TUI 自带提示，避免双重）；失败弹 error 揭示真相。
+  //    成功不弹面板 toast（TUI 自带提示，避免双重）；失败时打开「手动复制」面板，
+  //    把文本交给用户手动复制（HTTP 非安全上下文下 navigator.clipboard 不可用）。
   terminal.parser.registerOscHandler(52, (data) => {
     const text = decodeOsc52Payload(data);
     if (text) {
       copyTextToClipboard(text).then(ok => {
-        if (!ok) showToast('📋 复制失败：浏览器剪贴板写入被拒，TUI 显示的「已复制」不生效', 'error');
+        if (!ok) openCopyFallback(text);
       });
     }
     return true; // 一律消费（含安全忽略的读取请求），禁止落入未知 OSC
@@ -325,12 +389,17 @@ const createTerminal = (): { terminal: Terminal; fitAddon: FitAddon } => {
 //    故跟踪鼠标模式状态（DECSET h/l 双向检测），onData 见到 ctrl+c 且鼠标模式激活时预防性开
 //    1000ms 抑制窗（ctrl+c 本身照发不误；窗口内 TUI 若未退出仅短暂无鼠标输入，无副作用）。
 //    正常键盘输入不匹配上报形态、不受影响；主屏 shell 会话无鼠标模式，窗口不会开启。
-const MOUSE_REPORT_RE = /^(?:\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[M[\x20-\x7e]{3})+$/;
-const MOUSE_OFF_SCAN_RE = /\x1b\[\?([\d;]+)l/g;
-const MOUSE_ON_SCAN_RE = /\x1b\[\?([\d;]+)h/g;
-const MOUSE_OFF_MODES = new Set(['1000', '1002', '1003', '1006', '1049']);
+const MOUSE_REPORT_RE = /^(?:\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[M[\x20-\xff]{3})+$/;
+const MOUSE_MODE_SCAN_RE = /\x1b\[\?([\d;]+)([hl])/g;
+// xterm 5.3 支持的鼠标模式：9/1000/1002/1003 为跟踪模式（会真正产生上报），
+// 1006/1016 只决定上报编码；1049 为备用屏切换（TUI 退出时通常伴随鼠标复位）。
+const MOUSE_TRACKING_MODES = new Set(['9', '1000', '1002', '1003']);
+const MOUSE_OFF_MODES = new Set([...MOUSE_TRACKING_MODES, '1006', '1016', '1049']);
 const MOUSE_SUPPRESS_MS = 300;
 const MOUSE_EXIT_SUPPRESS_MS = 1000;
+// 本地解析器复位序列：连接断开时远端 TUI 已无法下发 mouse-off，必须由面板主动写 DECRST
+// 关闭 xterm 内部的鼠标跟踪/编码模式，否则拖动选择文字会被当作鼠标上报转发给新会话。
+const MOUSE_RESET_SEQ = '\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1016l';
 
 /** 渲染源头检测：每个到达的 PTY 输出帧调用一次；跟踪鼠标模式状态并在复位时开启抑制窗口 */
 function detectMouseOff(tab: TerminalTab, chunk: string): void {
@@ -339,45 +408,78 @@ function detectMouseOff(tab: TerminalTab, chunk: string): void {
   const data = (tab.mouseSeqTail || '') + chunk;
   tab.mouseSeqTail = data.slice(-24);
   if (!data.includes('\x1b[?')) return;
+  const trackingModes = tab.mouseTrackingModes || (tab.mouseTrackingModes = new Set<string>());
   let m: RegExpExecArray | null;
-  MOUSE_OFF_SCAN_RE.lastIndex = 0;
-  while ((m = MOUSE_OFF_SCAN_RE.exec(data)) !== null) {
-    if (m[1].split(';').some(p => MOUSE_OFF_MODES.has(p))) {
-      tab.mouseModeActive = false;
-      tab.mouseOffUntil = Date.now() + MOUSE_SUPPRESS_MS;
+  MOUSE_MODE_SCAN_RE.lastIndex = 0;
+  while ((m = MOUSE_MODE_SCAN_RE.exec(data)) !== null) {
+    const enabled = m[2] === 'h';
+    const modes = m[1].split(';');
+    let trackingChanged = false;
+    for (const mode of modes) {
+      if (MOUSE_TRACKING_MODES.has(mode)) {
+        if (enabled) trackingModes.add(mode);
+        else trackingModes.delete(mode);
+        trackingChanged = true;
+      }
+      if (!enabled && MOUSE_OFF_MODES.has(mode)) {
+        tab.mouseOffUntil = Date.now() + MOUSE_SUPPRESS_MS;
+      }
     }
-  }
-  MOUSE_ON_SCAN_RE.lastIndex = 0;
-  while ((m = MOUSE_ON_SCAN_RE.exec(data)) !== null) {
-    if (m[1].split(';').some(p => MOUSE_OFF_MODES.has(p))) {
-      tab.mouseModeActive = true;
+    if (trackingChanged) {
+      tab.mouseModeActive = trackingModes.size > 0;
+      // 新会话/新 TUI 重新申请鼠标模式：立即解除上一轮退出留下的抑制窗，
+      // 避免 TUI 快速重启时鼠标输入被短暂吞掉
+      if (enabled) tab.mouseOffUntil = 0;
     }
   }
 }
 
-/** 输入侧守门：抑制窗口期内的鼠标上报形态输入不转发给 PTY */
+/**
+ * 连接断开/会话重建时复位本地 xterm 的鼠标跟踪模式。
+ * 背景：TUI 正常退出会下发 ?1000l 等复位序列，但网络中断/进程被杀时序列永远到不了，
+ * xterm 内部会一直停留在鼠标跟踪模式——用户拖动选择文字时，xterm 不进入选区而是持续
+ * 产出 SGR 鼠标上报；重连后新 shell 的 readline 吃掉 \x1b[< 前缀，参数段就以
+ * "0;19;43M..." 形式回显在提示符后。这里在连接生命周期收尾时主动关闭本地模式。
+ */
+function resetLocalMouseTracking(tab: TerminalTab): void {
+  tab.mouseModeActive = false;
+  tab.mouseTrackingModes?.clear();
+  tab.mouseSeqTail = '';
+  tab.mouseOffUntil = Date.now() + MOUSE_SUPPRESS_MS;
+  try {
+    tab.terminal.write(MOUSE_RESET_SEQ);
+  } catch { /* 终端已销毁（关闭标签页/组件卸载）：忽略 */ }
+}
+
+/** 输入侧守门：未连接、当前会话未开启鼠标跟踪或处于抑制窗口时，鼠标上报形态输入不转发给 PTY */
 function isStrayMouseReport(tab: TerminalTab, data: string): boolean {
-  return !!tab.mouseOffUntil && Date.now() < tab.mouseOffUntil && MOUSE_REPORT_RE.test(data);
+  if (!MOUSE_REPORT_RE.test(data)) return false;
+  // 断开/建连期间绝不转发鼠标上报；当前会话没重新声明鼠标模式（旧 TUI 残留）也丢弃。
+  // 新会话里的 vim/htop 等启动时会重新发 DECSET h，detectMouseOff 会置回 active。
+  if (tab.connectionStatus !== 'connected' || !tab.mouseModeActive) return true;
+  return !!tab.mouseOffUntil && Date.now() < tab.mouseOffUntil;
 }
 
-// 🔥 新增：专门处理大文本切片串行发送的工具函数
-// 🔥 修复后的：专门处理大文本切片串行发送的工具函数
-function sendLargeTextInChunks(text: string, tab: any) {
+// 🔥 专门处理大文本切片串行发送的工具函数
+//    bracketedPaste 缺省跟随远端应用的 DECSET 2004 状态（xterm 的 modes 实时同步）：
+//    pi / bash / nano 等开启括号粘贴后，整段文本必须包在 \x1b[200~ ... \x1b[201~ 内，
+//    远端才会当成「一次粘贴」而不是逐行回车——否则多行提示词在 pi 里会变成多条排队消息。
+function sendLargeTextInChunks(text: string, tab: any, options: { bracketedPaste?: boolean } = {}) {
   // 💡 ✨【兼顾方案】：统一归一化为纯 \r（回车）作为行分隔符，与真实终端模拟器粘贴行为一致
   // - nano（raw 模式）：\r 即换行并归零列，避免裸 \n 只下移不回车导致的“吞换行/行错位”
   // - shell（cooked 模式，icrnl 开启）：\r 被翻译为 \n，单行换行正常，
   //   且 "\"+回车 仍被识别为反斜杠多行续接（\），不会提前截断执行
   const normalizedText = text.replace(/\r\n/g, '\r').replace(/[\r\n]/g, '\r');
+  const bracketedPaste = options.bracketedPaste
+    ?? tab?.terminal?.modes?.bracketedPasteMode === true;
+  const pasteStart = bracketedPaste ? '\x1b[200~' : '';
+  const pasteEnd = bracketedPaste ? '\x1b[201~' : '';
 
   const chunkSize = 128; // 稍微收紧单包体积，给高压密文环境下留足回显空间
   let offset = 0;
 
-  function sendNextChunk() {
-    if (offset >= normalizedText.length) return;
-
-    const chunk = normalizedText.slice(offset, offset + chunkSize);
-    offset += chunkSize;
-
+  function writeChunk(chunk: string) {
+    if (!chunk) return;
     if (tab.ws && tab.ws.readyState === WebSocket.OPEN) {
       const encoded = textEncoder.encode(chunk);
       // 对齐您原有的 Noise 握手和加密状态判定逻辑
@@ -387,9 +489,24 @@ function sendLargeTextInChunks(text: string, tab: any) {
         tab.ws.send(encoded);
       }
     }
-    // 每包严格保持 15ms 间隔，让远程 Linux 缓冲区稳步吞噬数据
-    setTimeout(sendNextChunk, 15);
   }
+
+  function sendNextChunk() {
+    // 文本为空时也要补结束标记；正常路径把结束标记拼在最后一包内容尾部，
+    // 保证它不会被切片截断成半截转义序列
+    if (offset >= normalizedText.length) {
+      writeChunk(pasteEnd);
+      return;
+    }
+
+    const chunk = normalizedText.slice(offset, offset + chunkSize);
+    offset += chunkSize;
+
+    writeChunk(offset >= normalizedText.length ? chunk + pasteEnd : chunk);
+    // 每包严格保持 15ms 间隔，让远程 Linux 缓冲区稳步吞噬数据
+    if (offset < normalizedText.length) setTimeout(sendNextChunk, 15);
+  }
+  writeChunk(pasteStart);
   sendNextChunk();
 }
 
@@ -418,6 +535,8 @@ const addTab = () => {
     decryptFailures: 0,
     autoReconnects: 0,
     reconnecting: false,
+    mouseModeActive: false,
+    mouseTrackingModes: markRaw(new Set<string>()),
   });
   
   tabs.value.forEach(tab => {
@@ -467,6 +586,9 @@ const addTab = () => {
             newTab.ws.send(textEncoder.encode(data));
           }
         } else if (data === '\r') {
+          // 🔒 连接建立过程中按回车不重复发起（connectWebSocket 内部按状态拦截）：
+          //    仅在上一轮连接已断开 / 出错时才手动重连
+          if ((newTab as unknown as TerminalTab).connectionStatus === 'connecting') return;
           terminal.writeln('\r\n\x1b[1;36m🔄 正在尝试重新连接...\x1b[0m');
           connectWebSocket(newTab as unknown as TerminalTab);
         }
@@ -506,6 +628,14 @@ const closeTab = (tabId: string, event?: Event) => {
   
   const tab = tabs.value[index];
   
+  // 🔒 关闭标签页：先让连接代次失效并停掉握手超时，随后 WS 的 onclose 会被代次守卫忽略
+  //    （否则会向已销毁的终端打印「连接已断开」）
+  stopHeartbeat(tab as unknown as TerminalTab);
+  if (tab.connectTimer) { clearTimeout(tab.connectTimer); tab.connectTimer = undefined; }
+  if (tab.welcomeTimer) { clearTimeout(tab.welcomeTimer); tab.welcomeTimer = undefined; }
+  if (tab.legacyInjectTimer) { clearTimeout(tab.legacyInjectTimer); tab.legacyInjectTimer = undefined; }
+  tab.connectEpoch = (tab.connectEpoch ?? 0) + 1;
+
   // 关闭 WebSocket 连接
   if (tab.ws) {
     tab.ws.close();
@@ -612,6 +742,9 @@ const HEARTBEAT_INTERVAL_MS = 10000;   // 心跳发送间隔
 const HEARTBEAT_MAX_MISSED = 3;        // 连续 3 次心跳无回包（≈30s）判定连接假死
 const DECRYPT_MAX_FAILURES = 3;        // 连续 3 帧解密失败判定 Noise nonce 失序
 const MAX_AUTO_RECONNECTS = 3;         // 单轮连接周期内自动重连上限（防离线节点无限循环）
+// 🔒 握手超时：连接互斥生效后「连接中」不能再靠重复回车重试，节点不应答导致 WS 长期停在
+//    CONNECTING 时必须主动判负，把状态交还为可重连（error），否则标签页会永久卡在「连接中」。
+const WS_HANDSHAKE_TIMEOUT_MS = 15000;
 
 // 心跳同时兼任存活探测：连接假死（网络波动半开连接）时 WS 不会触发
 // onerror/onclose，必须靠心跳超时主动判定并重建。
@@ -662,11 +795,19 @@ const reconnectTab = (tab: TerminalTab, reason: string) => {
     tab.reconnecting = false;
     try { tab.ws?.close(); } catch {}
     tab.connectionStatus = 'disconnected';
+    resetLocalMouseTracking(tab);
     tab.terminal.writeln(`\r\n\x1b[1;31m✗ ${reason}，自动重连 ${MAX_AUTO_RECONNECTS} 次均未恢复，请检查节点网络后按 <Enter> 键手动重连。\x1b[0m`);
     return;
   }
   tab.terminal.writeln(`\r\n\x1b[1;33m⚠️ ${reason}，正在自动重连（第 ${tab.autoReconnects}/${MAX_AUTO_RECONNECTS} 次）...\x1b[0m`);
+  // 🔒 先让当前连接代次失效再关闭：其随后的 onclose 会被代次守卫忽略，
+  //    不会在下方延迟重连之前把状态改写或打印「连接已断开」
+  stopHeartbeat(tab);
+  if (tab.connectTimer) { clearTimeout(tab.connectTimer); tab.connectTimer = undefined; }
+  tab.connectEpoch = (tab.connectEpoch ?? 0) + 1;
   try { tab.ws?.close(); } catch {}
+  tab.connectionStatus = 'disconnected';
+  resetLocalMouseTracking(tab);
   setTimeout(() => {
     tab.reconnecting = false;
     if (!tabs.value.includes(tab)) return; // 标签页已被用户关闭
@@ -677,9 +818,22 @@ const reconnectTab = (tab: TerminalTab, reason: string) => {
 // ============ WebSocket 连接 (方案 B 动态监听完美擦除版) ============
 // ============ WebSocket 连接 (方案 B 动态监听完美擦除 + 作用域修复版) ============
 const connectWebSocket = async (tab: TerminalTab) => {
+  // 🔒 连接互斥：上一轮连接仍在建立中（拉配置 / 协商加密 / WS 握手）时拒绝再次发起，
+  //    除非该轮已断开或失败。否则旧 WS 会被覆盖成关不掉的孤儿连接，其回调还会污染新连接状态。
+  //    新标签页首次连接放行（connectEpoch 尚未分配）；自动重连（reconnectTab）已先主动关闭
+  //    旧连接并置 reconnecting，属于"已断开后重连"，放行。
+  if (tab.connectionStatus === 'connecting' && !tab.reconnecting && (tab.connectEpoch ?? 0) > 0) return;
+  const epoch = (tab.connectEpoch ?? 0) + 1;
+  tab.connectEpoch = epoch;
+  // 发起新连接前先复位本地鼠标模式：无论上一轮是正常断开还是异常断开（onclose 可能因代次
+  // 守卫被跳过），都保证新 shell 会话不会继承旧 TUI 残留的鼠标跟踪状态。
+  resetLocalMouseTracking(tab);
+
   if (!props.wsUrl) {
     // 💡 原为调试残留（写死 INCUDAL/主机名提示符伪装已连接），改为真实错误说明
     tab.terminal.writeln(`\x1b[1;31m✗ 节点「${props.nodeName}」未提供终端连接地址（wsUrl 为空），无法建立会话\x1b[0m`);
+    // 置为可重连状态：互斥生效后停留在初始 connecting 会导致按回车也无法重试
+    tab.connectionStatus = 'error';
     return;
   }
 
@@ -744,8 +898,35 @@ const connectWebSocket = async (tab: TerminalTab) => {
       }
     }
 
+    // 🔒 发起新连接前关闭遗留的旧连接（error/disconnected 态下它可能仍停留在 CONNECTING/OPEN）：
+    //    其后续事件由代次守卫忽略，这里只负责阻止孤儿连接堆积
+    if (tab.ws && tab.ws.readyState !== WebSocket.CLOSED && tab.ws.readyState !== WebSocket.CLOSING) {
+      try { tab.ws.close(); } catch {}
+    }
     tab.ws = markRaw(new WebSocket(wsUrl));
     tab.ws.binaryType = 'arraybuffer';
+    // 🔒 本次连接的握手超时：到期仍未"真正建立"则判负（仅当前代次生效）。
+    //    判定以 connectionStatus 为准而非 readyState——加密模式下 WS 已连通（OPEN）但
+    //    加密协商未完成时同样视为建立中；节点不应答就必须主动判负，否则标签页会
+    //    永久卡在「连接中」（互斥生效后不能再靠重复回车重试）
+    if (tab.connectTimer) { clearTimeout(tab.connectTimer); tab.connectTimer = undefined; }
+    tab.connectTimer = setTimeout(() => {
+      tab.connectTimer = undefined;
+      // 已被更新的连接取代：本定时器作废
+      if (tab.connectEpoch !== epoch) return;
+      if (tab.connectionStatus === 'connected') return;
+      // 🔒 让本代次失效后再关闭：随后 close 触发的 onclose 由代次守卫忽略，
+      //    状态定格为 error，不会被「连接已断开」提示覆盖
+      tab.connectEpoch = (tab.connectEpoch ?? 0) + 1;
+      const ws = tab.ws;
+      if (ws && ws.readyState !== WebSocket.CLOSED && ws.readyState !== WebSocket.CLOSING) {
+        try { ws.close(); } catch {}
+      }
+      stopHeartbeat(tab);
+      tab.connectionStatus = 'error';
+      resetLocalMouseTracking(tab);
+      tab.terminal.writeln(`\r\n\x1b[1;31m✗ 连接超时（${WS_HANDSHAKE_TIMEOUT_MS / 1000} 秒内节点未应答）。按 <Enter> 键重新连接...\x1b[0m`);
+    }, WS_HANDSHAKE_TIMEOUT_MS);
     // 每次连接尝试重置认证实证哨兵，供 onclose 判断 1008 是否发生在认证通过前
     tab.wsAuthVerified = false;
     // 每次连接重置看门狗计数（新连接 = 新密钥流，历史失序不作数）
@@ -772,7 +953,18 @@ const connectWebSocket = async (tab: TerminalTab) => {
       }
     }, 5000);
 
+    // 🔒 代次守卫：以下回调绑定的是"发起时"的 WebSocket。若期间标签页已被新一轮连接取代
+    //    （epoch 不再相等），说明本连接已过期，其任何事件都不得改写标签页状态。
+    const wsOfThisEpoch = tab.ws;
+    const isStale = () => tab.connectEpoch !== epoch || tab.ws !== wsOfThisEpoch;
+    const clearConnectTimer = () => {
+      if (tab.connectTimer) { clearTimeout(tab.connectTimer); tab.connectTimer = undefined; }
+    };
+
     tab.ws.onopen = async () => {
+      if (isStale()) return;
+      // 💡 注意：此处不清握手超时——加密模式下 WS 已通但加密协商尚未完成，
+      //    连接仍属「建立中」；超时统一在状态变为 connected 的两处清除。
       if (tab.useNoise) {
         if (!tab.cipher) {
           tab.terminal.writeln('\r\n\x1b[1;31m✗ 加密模块未初始化\x1b[0m');
@@ -790,6 +982,8 @@ const connectWebSocket = async (tab: TerminalTab) => {
       } else {
         tab.terminal.writeln('\x1b[1;32m✓ 终端通道已建立\x1b[0m');
         tab.connectionStatus = 'connected';
+        // 连接真正建立：撤销握手超时
+        clearConnectTimer();
         // 连接完全建立：清零自动重连计数，开启新的连接周期
         tab.autoReconnects = 0;
         startHeartbeat(tab);
@@ -799,6 +993,7 @@ const connectWebSocket = async (tab: TerminalTab) => {
     };
     
     tab.ws.onmessage = (event) => {
+      if (isStale()) return;
       let dataToWrite: string | Uint8Array | null = null;
 
       // 非加密模式下，收到任何服务端消息（含心跳）即证明 token 认证通过，
@@ -821,6 +1016,8 @@ const connectWebSocket = async (tab: TerminalTab) => {
               if (cipher.isEstablished) {
                 tab.terminal.writeln('\x1b[1;32m✓ 握手成功，加密通道已建立\x1b[0m');
                 tab.connectionStatus = 'connected';
+                // 连接真正建立：撤销握手超时
+                clearConnectTimer();
                 // 握手成功后复位一次性重试哨兵
                 tab.keyRotationRetried = false;
                 // 连接完全建立：清零自动重连计数，开启新的连接周期
@@ -949,14 +1146,29 @@ const connectWebSocket = async (tab: TerminalTab) => {
     };
     
     tab.ws.onerror = () => {
+      if (isStale()) return;
+      clearConnectTimer();
       stopHeartbeat(tab);
       tab.connectionStatus = 'error';
+      resetLocalMouseTracking(tab);
       tab.terminal.writeln('\x1b[1;31m✗ 连接错误\x1b[0m');
+      // 🔒 主动关闭这条连接：error 后连接可能仍停在 OPEN，若不关，用户按回车会被当作普通输入
+      //    发出去而非触发重连（状态显示"错误"但连接还活着）。关闭后 onclose 会把状态交还为
+      //    disconnected，回车即可重连。用自定义码 4001 以免落入 onclose 的 1000/1008 特判分支。
+      const ws = tab.ws;
+      if (ws && ws.readyState !== WebSocket.CLOSED && ws.readyState !== WebSocket.CLOSING) {
+        try { ws.close(4001, 'client-error'); } catch {}
+      }
     };
 
     tab.ws.onclose = (ev: CloseEvent) => {
+      // 🔒 过期连接的关闭事件一律忽略——否则旧连接收尾会把新连接的状态改成「已断开」，
+      //    或在握手失败分支里基于新密钥状态再次触发密钥重试，形成连锁重连。
+      if (isStale()) return;
+      clearConnectTimer();
       stopHeartbeat(tab);
       tab.connectionStatus = 'disconnected';
+      resetLocalMouseTracking(tab);
       // 连接已断：取消未触发的 welcome 超时推测与旧版无痕注入（重连时会重新开启）
       if (tab.welcomeTimer) { clearTimeout(tab.welcomeTimer); tab.welcomeTimer = undefined; }
       if (tab.legacyInjectTimer) { clearTimeout(tab.legacyInjectTimer); tab.legacyInjectTimer = undefined; }
@@ -986,15 +1198,37 @@ const connectWebSocket = async (tab: TerminalTab) => {
       tab.terminal.writeln('\r\n\x1b[1;31m✗ 连接已断开。按 <Enter> 键重新连接...\x1b[0m');
     };
   } catch (error) {
+    // 🔒 拉配置 / 初始化加密阶段就失败了：同样只允许当前代次改写状态
+    if (tab.connectEpoch !== epoch) return;
+    if (tab.connectTimer) { clearTimeout(tab.connectTimer); tab.connectTimer = undefined; }
     // ✨ ✨ ✨ 完美修复：由于声明提升，现在 catch 块里能顺利调用并执行它了！
     stopHeartbeat(tab);
     tab.connectionStatus = 'error';
+    resetLocalMouseTracking(tab);
     tab.terminal.writeln(`\r\n\x1b[1;31m✗ 连接失败: ${error}\x1b[0m`);
     tab.terminal.writeln('\x1b[1;33m按 <Enter> 键尝试重新连接...\x1b[0m');
   }
 };
 
 // ============ 工具栏功能 ============
+// 📋 复制当前终端选区：TUI 接管鼠标时先按住 Shift（macOS Option）拖动框选；
+//    自动写剪贴板失败（HTTP 非安全上下文/权限拒绝）则打开手动复制面板。
+const copyTerminalSelection = async () => {
+  const tab = activeTab.value;
+  if (!tab) return;
+  const text = tab.terminal.getSelection();
+  if (!text) {
+    showToast('请先选择文字：TUI 鼠标模式下按住 Shift 拖动（macOS 按住 Option）', 'info', 5000);
+    return;
+  }
+  const ok = await copyTextToClipboard(text);
+  if (ok) {
+    showToast('已复制选区', 'success');
+  } else {
+    openCopyFallback(text);
+  }
+};
+
 const clearTerminal = () => {
   // 🔥 必须判断 .value，因为 activeTab 作为 ref 对象本身永远为 true
   if (activeTab.value) {
@@ -1062,6 +1296,9 @@ const toggleFullscreen = () => {
 };
 
 const handleClose = () => {
+  // 关闭手动复制面板，避免下次打开终端残留旧内容
+  copyFallbackVisible.value = false;
+  copyFallbackText.value = '';
   // 关闭所有标签
   tabs.value.forEach(tab => {
     if (tab.ws) {
@@ -1116,6 +1353,12 @@ onMounted(() => {
 onUnmounted(() => {
   // 清理所有 WebSocket 连接
   tabs.value.forEach(tab => {
+    // 🔒 组件卸载：让代次失效并清掉各定时器，避免 WS 收尾回调触达已销毁的终端
+    tab.connectEpoch = (tab.connectEpoch ?? 0) + 1;
+    stopHeartbeat(tab as unknown as TerminalTab);
+    if (tab.connectTimer) { clearTimeout(tab.connectTimer); tab.connectTimer = undefined; }
+    if (tab.welcomeTimer) { clearTimeout(tab.welcomeTimer); tab.welcomeTimer = undefined; }
+    if (tab.legacyInjectTimer) { clearTimeout(tab.legacyInjectTimer); tab.legacyInjectTimer = undefined; }
     if (tab.ws) {
       tab.ws.close();
     }
@@ -1292,6 +1535,15 @@ const scheduleViewportFit = () => {
                 </svg>
               </button>
 
+              <!-- 复制选区（TUI 鼠标模式下 Shift/Option+拖动框选；自动复制失败时开手动复制面板） -->
+              <button class="tool-btn" data-ai-id="ai-terminal2-copy" @click="copyTerminalSelection" title="复制选区（TUI 鼠标模式下按住 Shift 拖动选择；macOS 按住 Option）">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                  <rect x="4" y="3" width="8" height="11" rx="1.5" stroke="currentColor" stroke-width="1.4"/>
+                  <path d="M6 3V2.5C6 2.22386 6.22386 2 6.5 2H9.5C9.77614 2 10 2.22386 10 2.5V3" stroke="currentColor" stroke-width="1.4"/>
+                  <path d="M6 6.5H10M6 9H10M6 11.5H8.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
+                </svg>
+              </button>
+
               <!-- 清空日志 -->
               <button class="tool-btn" @click="clearTerminal" title="清空日志">
                 <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
@@ -1394,6 +1646,16 @@ const scheduleViewportFit = () => {
               ></div>
             </div>
 
+            <!-- 🖱 TUI 接管鼠标时的框选提示（xterm 内置 Shift 强制选择；macOS 已开启 Option） -->
+            <div
+              v-if="activeTab?.mouseModeActive"
+              class="mouse-capture-hint"
+              data-ai-id="ai-terminal2-mouse-hint"
+              title="应用已接管鼠标，按住 Shift（macOS Option）拖动即可框选文字"
+            >
+              🖱 Shift/⌥ + 拖动选择文字
+            </div>
+
             <!-- 📚 自定义命令库（右侧抽屉，移动端为底部抽屉） -->
             <TerminalCmdLibrary
               :visible="showCmdLib"
@@ -1401,6 +1663,37 @@ const scheduleViewportFit = () => {
               @close="showCmdLib = false"
               @insert="insertCommandToTerminal"
             />
+          </div>
+
+          <!-- 📋 手动复制兜底面板：只读文本框供 HTTP 非安全上下文手动复制 -->
+          <div
+            v-if="copyFallbackVisible"
+            class="terminal-copy-overlay"
+            data-ai-id="ai-terminal2-copy-fallback"
+            @click.self="closeCopyFallback"
+            @keydown.esc.stop="closeCopyFallback"
+          >
+            <div class="terminal-copy-panel" role="dialog" aria-modal="true" aria-labelledby="terminal-copy-title">
+              <div class="terminal-copy-header">
+                <h3 id="terminal-copy-title">📋 手动复制</h3>
+                <button class="terminal-copy-close" data-ai-id="ai-terminal2-copy-fallback-close" @click="closeCopyFallback" title="关闭">✕</button>
+              </div>
+              <p class="terminal-copy-hint">{{ copyFallbackHint }}</p>
+              <textarea
+                ref="copyFallbackTextarea"
+                class="terminal-copy-textarea"
+                data-ai-id="ai-terminal2-copy-fallback-text"
+                readonly
+                spellcheck="false"
+                :value="copyFallbackText"
+              ></textarea>
+              <div class="terminal-copy-actions">
+                <span class="terminal-copy-size">{{ copyFallbackText.length }} 字符</span>
+                <button class="copy-action-btn" data-ai-id="ai-terminal2-copy-fallback-select" @click="selectCopyFallbackText">全选</button>
+                <button class="copy-action-btn primary" data-ai-id="ai-terminal2-copy-fallback-retry" @click="retryCopyFallback">重试自动复制</button>
+                <button class="copy-action-btn" data-ai-id="ai-terminal2-copy-fallback-done" @click="closeCopyFallback">关闭</button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -1835,6 +2128,220 @@ const scheduleViewportFit = () => {
   height: 100%;
 }
 
+/* ============ TUI 鼠标接管提示 ============ */
+.mouse-capture-hint {
+  position: absolute;
+  right: 16px;
+  bottom: 12px;
+  z-index: 2;
+  padding: 4px 8px;
+  background: rgba(22, 27, 34, 0.88);
+  border: 1px solid #30363d;
+  border-radius: 6px;
+  color: #8b949e;
+  font-size: 11px;
+  line-height: 1.4;
+  pointer-events: none;
+  user-select: none;
+}
+
+.theme-light .mouse-capture-hint {
+  background: rgba(255, 255, 255, 0.92);
+  border-color: #d0d7de;
+  color: #656d76;
+}
+
+/* ============ 手动复制兜底面板 ============ */
+.terminal-copy-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(1, 4, 9, 0.72);
+  backdrop-filter: blur(2px);
+}
+
+.terminal-copy-panel {
+  display: flex;
+  flex-direction: column;
+  width: min(760px, 100%);
+  height: min(560px, 100%);
+  background: #161b22;
+  border: 1px solid #30363d;
+  border-radius: 10px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+}
+
+.terminal-copy-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid #30363d;
+}
+
+.terminal-copy-header h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: #c9d1d9;
+}
+
+.terminal-copy-close {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 5px;
+  color: #8b949e;
+  font-size: 14px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.terminal-copy-close:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #f85149;
+}
+
+.terminal-copy-hint {
+  margin: 0;
+  padding: 10px 16px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #d29922;
+  background: rgba(210, 153, 34, 0.08);
+  border-bottom: 1px solid rgba(210, 153, 34, 0.2);
+}
+
+.terminal-copy-textarea {
+  flex: 1;
+  min-height: 0;
+  margin: 12px 16px 0;
+  padding: 10px 12px;
+  background: #0d1117;
+  border: 1px solid #30363d;
+  border-radius: 6px;
+  color: #c9d1d9;
+  font-family: "JetBrains Mono", "Fira Code", Consolas, Menlo, Monaco, "Courier New", monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre;
+  resize: vertical;
+  outline: none;
+}
+
+.terminal-copy-textarea:focus {
+  border-color: #58a6ff;
+  box-shadow: 0 0 0 2px rgba(88, 166, 255, 0.2);
+}
+
+.terminal-copy-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px;
+}
+
+.terminal-copy-size {
+  margin-right: auto;
+  font-size: 12px;
+  color: #8b949e;
+}
+
+.copy-action-btn {
+  padding: 6px 12px;
+  background: #21262d;
+  border: 1px solid #30363d;
+  border-radius: 6px;
+  color: #c9d1d9;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.copy-action-btn:hover {
+  background: #30363d;
+  border-color: #8b949e;
+}
+
+.copy-action-btn.primary {
+  background: #238636;
+  border-color: #2ea043;
+  color: #ffffff;
+}
+
+.copy-action-btn.primary:hover {
+  background: #2ea043;
+}
+
+.theme-light .terminal-copy-overlay {
+  background: rgba(27, 31, 36, 0.35);
+}
+
+.theme-light .terminal-copy-panel {
+  background: #ffffff;
+  border-color: #d0d7de;
+}
+
+.theme-light .terminal-copy-header {
+  border-bottom-color: #d0d7de;
+}
+
+.theme-light .terminal-copy-header h3 {
+  color: #24292f;
+}
+
+.theme-light .terminal-copy-close {
+  color: #656d76;
+}
+
+.theme-light .terminal-copy-close:hover {
+  background: #f6f8fa;
+  color: #cf222e;
+}
+
+.theme-light .terminal-copy-hint {
+  color: #9a6700;
+  background: #fff8c5;
+  border-bottom-color: rgba(212, 167, 44, 0.4);
+}
+
+.theme-light .terminal-copy-textarea {
+  background: #f6f8fa;
+  border-color: #d0d7de;
+  color: #24292f;
+}
+
+.theme-light .terminal-copy-size {
+  color: #656d76;
+}
+
+.theme-light .copy-action-btn {
+  background: #f6f8fa;
+  border-color: #d0d7de;
+  color: #24292f;
+}
+
+.theme-light .copy-action-btn:hover {
+  background: #eaeef2;
+}
+
+.theme-light .copy-action-btn.primary {
+  background: #1f883d;
+  border-color: #1a7f37;
+  color: #ffffff;
+}
+
 /* ============ 悬浮组件样式 ============ */
 .terminal-float-widget {
   position: fixed;
@@ -2166,7 +2673,46 @@ const scheduleViewportFit = () => {
     justify-content: flex-end;
     margin-top: 8px;
   }
-  
+
+  /* 移动端没有 Shift/Option 修饰键，隐藏桌面框选提示 */
+  .mouse-capture-hint {
+    display: none;
+  }
+
+  .terminal-copy-overlay {
+    padding: 12px;
+  }
+
+  .terminal-copy-header {
+    padding: 10px 12px;
+  }
+
+  .terminal-copy-hint {
+    padding: 8px 12px;
+    font-size: 11px;
+  }
+
+  .terminal-copy-textarea {
+    margin: 10px 12px 0;
+    padding: 8px 10px;
+    font-size: 12px;
+  }
+
+  .terminal-copy-actions {
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 10px 12px;
+  }
+
+  .terminal-copy-size {
+    width: 100%;
+    margin-right: 0;
+  }
+
+  .copy-action-btn {
+    flex: 1;
+    min-width: 84px;
+  }
 }
 </style>
 

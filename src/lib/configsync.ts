@@ -185,7 +185,7 @@ export const buildFullBackupBundle = (options: { forCloudSync?: boolean } = {}) 
  *           手动 📥 导入不传此参，显式导入仍按「导入即恢复」处理。
  */
 export const applyFullBackupBundle = (json: any, options: { fromCloudSync?: boolean } = {}) => {
-  const { importConfig } = useNodes();
+  const { importConfig, reloadStatusBoardUrl } = useNodes();
   const { mergeRecycleBin, recycledNodes } = useRecycleBin();
 
   // ☁️ 墓碑索引先于名单合并构建：本机冻结条目与包内冻结条目按 id 收拢，
@@ -246,6 +246,10 @@ export const applyFullBackupBundle = (json: any, options: { fromCloudSync?: bool
       document.documentElement.setAttribute('data-theme', resolveThemeDark(theme) ? 'dark' : 'light');
     }
   }
+
+  // 📊 监测面板关联地址与接收端 URL（留空时的默认回退来源）同为有运行时热态的键
+  //    （顶栏「📊 监测面板」入口随生效地址显隐）：以落盘结果为准重读，入口无需刷新页面即跟随备份包 / 云端配置
+  reloadStatusBoardUrl();
 };
 
 // ==================== 内容比对基建 ====================

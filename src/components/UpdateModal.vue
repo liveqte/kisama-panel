@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, shallowRef, watch, computed, onMounted } from 'vue';
+import { ref, shallowRef, watch, computed, onMounted, onUnmounted } from 'vue';
 import DialogModal from './DialogModal.vue';
 import { AgentClient, createClientForNode, BASEINFO_TRUST_TTL_MS } from '../lib/agent-client';
 import { getVersionSuffix, isVersionGreater } from '../lib/version';
@@ -252,6 +252,11 @@ const invalidKstoreKeyRow = computed(() =>
 const refreshPersistEntries = async () => {
   const file = selectedPrimaryFile.value;
   if (!props.visible || !headerInjectTrack.value || !file) return;
+  // 每轮探测独立持有一个 AbortController：主文件切换/弹窗关闭时取消旧流，
+  // 避免「升级覆盖写入」与「原文件下载」并行（Agent 端按旧 size 声明 Content-Length）
+  persistProbeAbort?.abort();
+  const abort = new AbortController();
+  persistProbeAbort = abort;
   persistLoading.value = true;
   persistError.value = '';
   try {
@@ -260,24 +265,32 @@ const refreshPersistEntries = async () => {
       envClient.value = createClientForNode(props.node, props.globalConfig);
       await envClient.value.getBaseInfo({ maxAgeMs: BASEINFO_TRUST_TTL_MS });
     }
-    const entries = await readRemotePersistEntries(envClient.value, file);
-    if (selectedPrimaryFile.value !== file) return; // 读取期间主文件已被切换：结果作废，交给最新一轮
+    const entries = await readRemotePersistEntries(envClient.value, file, abort.signal);
+    if (abort.signal.aborted || selectedPrimaryFile.value !== file) return; // 已取消/主文件已切换：结果作废
     persistRows.value = entries.map(e => ({ ...e }));
     persistTouched.value = false;
   } catch (err: any) {
+    if (abort.signal.aborted) return; // 主动取消：静默收尾，不写错误态
     if (selectedPrimaryFile.value !== file) return;
     persistError.value = err?.message || String(err);
     persistRows.value = [];
     persistTouched.value = false;
   } finally {
-    if (selectedPrimaryFile.value === file) persistLoading.value = false;
+    if (persistProbeAbort === abort) {
+      persistProbeAbort = null;
+      if (selectedPrimaryFile.value === file) persistLoading.value = false;
+    }
   }
 };
 
 // 主文件/轨道变化后自动重新解析（600ms 防抖：手动输入文件名的逐字符敲击只触发最后一次）
 let persistProbeTimer: ReturnType<typeof setTimeout> | null = null;
+let persistProbeAbort: AbortController | null = null;
 watch([detectedType, selectedPrimaryFile], () => {
   if (persistProbeTimer) { clearTimeout(persistProbeTimer); persistProbeTimer = null; }
+  // 输入变化后旧结果已无意义：立即取消在飞探测流，不能让它与后续升级写入交叉
+  persistProbeAbort?.abort();
+  persistProbeAbort = null;
   persistRows.value = [];
   persistError.value = '';
   persistTouched.value = false;
@@ -352,9 +365,24 @@ onMounted(() => {
   resolveTargetVersion();
 });
 
+onUnmounted(() => {
+  // 弹窗关闭（确认/暂缓/点 X 均导致卸载）即取消在飞的探测下载：
+  // 旧实现组件销毁不取消 fetch，探测流会横跨确认后的 /api/fileraw 覆盖写入，
+  // 读到被截断的主文件 → h11 "Too little data for declared Content-Length"
+  if (persistProbeTimer) { clearTimeout(persistProbeTimer); persistProbeTimer = null; }
+  persistProbeAbort?.abort();
+  persistProbeAbort = null;
+});
+
 const handleConfirm = () => {
   if (sameVersion.value) {
     showToast('⛔ 节点已与云端目标版本对齐，同版本禁止重复升级！', 'info');
+    return;
+  }
+  // 探测未落地时 persistRows 还是空集，确认会把 KMODE/KSTORE 静默丢成「无注入」，
+  // 且下载流仍在飞行；此处兜底拒绝（按钮同时置灰）
+  if (persistLoading.value) {
+    showToast('⏳ 正在读取节点现有环境变量配置，请稍候再启动升级', 'info');
     return;
   }
   if (detectedType.value === 'unknown') {
@@ -400,7 +428,7 @@ const handleCancel = () => {
     <!-- 🔒 自定义底栏：同版本时确认钮禁用并改写文案（AI 助手按 ai-dialog-confirm 锚点定位） -->
     <template #actions>
       <button class="btn secondary" data-ai-id="ai-dialog-cancel" @click="handleCancel">暂缓操作</button>
-      <button class="btn primary" data-ai-id="ai-dialog-confirm" :disabled="sameVersion" @click="handleConfirm">
+      <button class="btn primary" data-ai-id="ai-dialog-confirm" :disabled="sameVersion || persistLoading" @click="handleConfirm">
         {{ sameVersion ? '✅ 已对齐，无需升级' : '锁定目标并启动升级' }}
       </button>
     </template>
@@ -434,8 +462,8 @@ const handleCancel = () => {
           <label>1. 目标运行环境轨道体系：</label>
           <select v-model="detectedType" class="custom-select" :disabled="sameVersion">
             <option value="unknown" disabled>⚠️ 未能识别，请手动选择...</option>
-            <option value="nodejs">Node.js 导轨 (在线热织入公钥特征)</option>
-            <option value="python">Python 导轨 (Unicode转译混淆封装)</option>
+            <option value="nodejs">Node.js 导轨 (文件头注入公钥)</option>
+            <option value="python">Python 导轨 (文件头注入公钥 / Unicode 混淆产物)</option>
             <option value="go">Go 静态编译导轨 (2MB分块流式灌录)</option>
             <option value="java">Java 字节码导轨 (全量混淆类重写架构)</option>
           </select>
@@ -493,7 +521,7 @@ const handleCancel = () => {
       <div v-if="headerInjectTrack && !isLoading" class="persist-zone" data-ai-id="ai-update-persist" :class="{ locked: sameVersion }">
         <h4>🔑 节点现有环境变量（KMODE / KSTORE）</h4>
         <p class="persist-hint">
-          已自动解析原主文件头注入的部署配置：可直接修改值、删除或新增变量，启动升级时按下方内容写入新版本文件头（清空值或删除该行 = 升级后不再注入该变量）。
+          公钥始终按控制端当前配置写入新版本文件头（ECDSA 为 33 字节压缩 Base64 短格式，ECIES 为压缩 Base64）；下方为已自动解析的原主文件头 KMODE/KSTORE 部署配置，可直接修改值、删除或新增变量，启动升级时按下方内容写回（清空值或删除该行 = 升级后不再注入该变量）。
         </p>
         <div v-if="persistLoading" class="loading-bar">
           <span class="spinner">⏳</span> 正在读取原主文件头并解析注入配置...
@@ -503,7 +531,7 @@ const handleCancel = () => {
             ⚠️ 原主文件头读取失败：{{ persistError }}（未手动配置时，启动升级会自动重试提取）
           </div>
           <div v-else-if="persistRows.length === 0" class="persist-empty">
-            原文件头未解析到注入配置（服务环境变量型部署或未启用 KMODE/KSTORE），默认不注入；需要可手动添加。
+            原文件头未解析到 KMODE/KSTORE 注入（服务环境变量型部署或未启用）；公钥仍会写入新版本文件头，下方可按需手动添加变量。
           </div>
           <div v-else class="persist-list" data-ai-id="ai-update-persist-list">
             <div

@@ -21,7 +21,8 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-hub-import-close",
     "ai-hub-import-confirm",
     "ai-hub-import-title",
-    "ai-hub-import-url"
+    "ai-hub-import-url",
+    "ai-status-board-fold"
   ],
   "components/AgentDownload.vue": [
     "ai-download-cdn-custom",
@@ -44,28 +45,41 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-download-generate-java",
     "ai-download-generate-nodejs",
     "ai-download-generate-python",
+    "ai-download-go-method-1-toggle",
+    "ai-download-go-method-2-toggle",
+    "ai-download-go-method-3-toggle",
+    "ai-download-java-method-1-toggle",
+    "ai-download-java-method-2-toggle",
     "ai-download-khub",
     "ai-download-khub-alias",
+    "ai-download-khub-group",
     "ai-download-khub-ports",
-    "ai-download-kmode-0",
     "ai-download-kmode-1",
     "ai-download-kmode-2",
     "ai-download-kmode-3",
+    "ai-download-kmode-enabled",
     "ai-download-kmode-quic",
+    "ai-download-kmode-quic-1",
     "ai-download-kname",
     "ai-download-kname-key",
     "ai-download-kpath",
+    "ai-download-kstore-enabled",
     "ai-download-kstore-gen",
     "ai-download-kstore-key",
-    "ai-download-kstore-off",
-    "ai-download-kstore-on",
     "ai-download-kstore-path",
+    "ai-download-nodejs-method-1-toggle",
+    "ai-download-nodejs-method-2-toggle",
+    "ai-download-nodejs-method-3-toggle",
+    "ai-download-nodejs-method-4-toggle",
+    "ai-download-python-method-1-toggle",
+    "ai-download-python-method-2-toggle",
+    "ai-download-python-method-3-toggle",
+    "ai-download-python-method-4-toggle",
     "ai-download-reload-releases",
     "ai-download-subtab-go-linux",
     "ai-download-subtab-go-win64",
     "ai-download-subtab-java11",
     "ai-download-subtab-java17",
-    "ai-download-tab-docker",
     "ai-download-tab-go",
     "ai-download-tab-java",
     "ai-download-tab-nodejs",
@@ -79,11 +93,21 @@ export const ANCHOR_MAP: Record<string, string[]> = {
   ],
   "components/AiPrompt.vue": [
     "aiprompt-back-setup",
+    "aiprompt-copy-mcp-token",
+    "aiprompt-copy-output",
     "aiprompt-generate",
+    "aiprompt-mcp-config",
     "aiprompt-regen",
+    "aiprompt-skill-prompt",
+    "aiprompt-tab-mcp",
+    "aiprompt-tab-skill",
+    "aiprompt-ttl-180d",
     "aiprompt-ttl-1d",
+    "aiprompt-ttl-30d",
+    "aiprompt-ttl-365d",
     "aiprompt-ttl-3d",
     "aiprompt-ttl-7d",
+    "aiprompt-ttl-90d",
     "aiprompt-ttl-input"
   ],
   "components/ArgoTunnel.vue": [
@@ -282,6 +306,7 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-setting-proxy-input",
     "ai-setting-save",
     "ai-setting-script-editor",
+    "ai-setting-status-board-url",
     "ai-setting-style-editor",
     "ai-setting-tab-general",
     "ai-setting-tab-keys",
@@ -330,6 +355,14 @@ export const ANCHOR_MAP: Record<string, string[]> = {
   "components/Terminal2.vue": [
     "ai-terminal2-close",
     "ai-terminal2-cmdlib-toggle",
+    "ai-terminal2-copy",
+    "ai-terminal2-copy-fallback",
+    "ai-terminal2-copy-fallback-close",
+    "ai-terminal2-copy-fallback-done",
+    "ai-terminal2-copy-fallback-retry",
+    "ai-terminal2-copy-fallback-select",
+    "ai-terminal2-copy-fallback-text",
+    "ai-terminal2-mouse-hint",
     "ai-terminal2-status"
   ],
   "components/TerminalCmdLibrary.vue": [
@@ -373,7 +406,7 @@ export const ANCHOR_MAP: Record<string, string[]> = {
   ]
 };
 
-export const ANCHOR_COUNT = 322;
+export const ANCHOR_COUNT = 355;
 
 /** 全部锚点平铺列表（提示词注入用） */
 export const ALL_ANCHORS: string[] = Object.values(ANCHOR_MAP).flat();

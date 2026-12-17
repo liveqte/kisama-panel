@@ -40,8 +40,9 @@ export interface AgentNode {
   //    与启用表同构、随节点对象走云同步/备份；undefined = 仓库为空（旧数据零迁移）。
   disabledOnetimeTasks?: string[];
   disabledCronTasks?: Record<string, string>;
-  // 🔁 本地任务改动待同步标记：主机离线时的任务增删改先落本地并置位，
-  //    TaskManager 下次握手成功后自动推送至主机并清除。
+  // 🔁 本地任务改动待同步标记：主机离线时的任务增删改先落本地并置位；
+  //    旧版 Java/Java11 <0.7.2 的启动任务生命周期闩锁拒写同样置位（节点在线，
+  //    升级代理到 0.7.2+ 后自动推送）。TaskManager/守护进程握手成功后自动推送并清除。
   //    设备本地状态：不纳入 nodeStableSignature 比对，云同步打包时剥离
   tasksPendingSync?: boolean;
   Encryption?: boolean;

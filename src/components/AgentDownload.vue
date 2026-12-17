@@ -1,8 +1,6 @@
 <script setup lang="ts">
 import { ref, onMounted, computed, watch } from 'vue';
 import { zipSync, strToU8 } from 'fflate';
-import { p256 } from '@noble/curves/nist.js';
-import { b64ToBytes, bytesToB64, bytesToHex } from '../lib/b64';
 import { useToast } from '../composables/useToast';
 import {
   AGENT_REPO,
@@ -11,21 +9,20 @@ import {
   GH_ACCELERATORS,
   SOURCE_STORAGE_KEY,
   readAgentSourceConfig,
-  PY_PLACEHOLDER_REGEX,
-  JS_PLACEHOLDER_REGEX,
-  toPythonUnicodeEscape,
-  buildJsKmodeContent,
-  buildPyKmodePrefix,
+  buildPubkeyEnvEntries,
+  buildJsEnvHeader,
+  buildPyEnvHeader,
   isValidKstoreKey,
   type AgentReleaseChannel,
   type AgentReleaseInfo
 } from '../lib/agent-source';
 import { scheduleConfigSync } from '../lib/config-sync-scheduler';
 import { isShzHubAlias, normalizeHubIdentity } from '../lib/shz-resolver';
+import { ecdsaToShortPubkeyB64 } from '../lib/generate_key';
 
 // ============ 配置区域 ============
 // 版本渠道 + GitHub 加速前缀（均可持久化，见 localStorage: kisama_agent_source_config）
-const FALLBACK_TAG = '0.5.0';
+const FALLBACK_TAG = '0.7.0';
 
 const versionChannel = ref<AgentReleaseChannel>('latest');
 const customRef = ref('');            // 渠道=custom 时的 tag 或分支名
@@ -118,22 +115,38 @@ onMounted(() => {
   loadReleases();
 });
 
-// ============ 占位符正则与 Python 转义已收编至 src/lib/agent-source.ts ============
-
 // ============ KMODE 隧道启动模式（agent 0.4.8+，Go 版不支持） ============
 const KMODE_STORAGE_KEY = 'kisama_kmode_config';
 
 const kmode = ref('0');   // '0' 关闭；'1' 隧道+域名文件+stdin；'2' 隧道+shz.al 静默上报；'3' kisama-hub 公网中继
+// 标题前复选框视图模型：取消勾选 = 关闭（kmode='0'，不注入）；重新勾选恢复上次所选模式（默认模式1）。
+// 持久化契约保持不变（仍写 kisama_kmode_config.kmode，'0' 即关闭），旧配置与云同步双向兼容。
+const lastKmode = ref<'1' | '2' | '3'>('1');
+const kmodeEnabled = computed({
+  get: () => kmode.value !== '0',
+  set: (v: boolean) => {
+    if (v) {
+      kmode.value = lastKmode.value;
+    } else if (kmode.value !== '0') {
+      lastKmode.value = kmode.value as '1' | '2' | '3';
+      kmode.value = '0';
+    }
+  }
+});
 const kpath = ref('');    // 模式1 域名文件路径，留空 = agent 默认 $HOME/domain.txt
 const kname = ref('');    // 模式2 shz.al 自定义名 / 模式3 hub 注册名（同注入键 KNAME，校验规则按模式分派）
 const knameKey = ref(''); // 模式2 管理密钥，留空 = agent 复用 KNAME
-// ⚡ 模式2 启动隧道走 QUIC 边缘传输（agent 0.6.2+，KMODE 值 2q/2quic 等价，取短形）；
-//    仅影响 agent ↔ Cloudflare edge 的传输协议，shz.al 交付语义不变，建连失败自动回退 h2
+// ⚡ 启动隧道走 QUIC 边缘传输（agent 0.6.2+，KMODE 值 1q/2q/1quic/2quic 等价，取短形）；
+//    模式1（0.7.1 起 agent 四端 1q 均可用）与模式2 均可勾选，仅影响 agent ↔ Cloudflare edge
+//    的传输协议，域名文件 / shz.al 交付语义不变，建连失败自动回退 h2
 const kmodeQuic = ref(false);
 // 🛰️ 模式3（agent 0.6.6+，py/js/java）：自建 kisama-hub 公网中继——agent 出站 WS 长连 hub，
 //    hub 借公网线路开放 /{KNAME}/api/* 中继；不依赖 trycloudflare
 const khub = ref('');      // 模式3 hub 基址（http/https）
 const khubPorts = ref(''); // 模式3 端口反代白名单（选填，逗号分隔），留空 = 禁用端口反代
+// 🗂️ 模式3 节点分组（agent 0.6.10+，KHUB_GROUP）：注册帧 group 字段的唯一权威来源，
+//    仅订阅视图组织、不是访问控制；TrimSpace+小写归一后限 ^[a-z0-9][a-z0-9-]{0,62}$，空=根组
+const khubGroup = ref('');
 
 // KNAME 规则按模式分派（agent 端不合法会静默退化/拒绝，必须前置拦截）：
 // 模式2 shz.al：≥3 字符，限字母数字及 +_-[]*$=@,;/；
@@ -157,6 +170,10 @@ const khubPortsValid = computed(() => {
   const parts = raw.split(/[,，\s]+/).filter(Boolean);
   return parts.length > 0 && parts.every(p => /^\d+$/.test(p) && Number(p) >= 1 && Number(p) <= 65535);
 });
+// 模式3 节点分组校验：对齐 agent 端 TrimSpace+小写归一后的正则（空 = 根组，合法）
+const HUB_GROUP_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const normalizedHubGroup = computed(() => khubGroup.value.trim().toLowerCase());
+const khubGroupValid = computed(() => kmode.value !== '3' || !normalizedHubGroup.value || HUB_GROUP_PATTERN.test(normalizedHubGroup.value));
 
 // shz.al 平台密码校验：生效密钥 = KNAME_KEY，缺省复用 KNAME 本身；须 ≥8 字符，
 // 否则上报被平台以 `400 Password too short` 拒绝（见 Kisama_agent docs/API.MD「九、KMODE 启动模式」）
@@ -166,7 +183,7 @@ const knameKeyValid = computed(() => kmode.value !== '2' || effectiveKnameKey.va
 const knameKeyErrorText = computed(() => knameKey.value.trim()
   ? 'KNAME_KEY 不合法：shz.al 平台要求管理密码 ≥8 字符'
   : 'KNAME 不合法：缺省复用为管理密码时，shz.al 平台要求其 ≥8 字符');
-const kmodeInvalid = computed(() => !knameValid.value || !knameKeyValid.value || !khubValid.value || !khubPortsValid.value);
+const kmodeInvalid = computed(() => !knameValid.value || !knameKeyValid.value || !khubValid.value || !khubPortsValid.value || !khubGroupValid.value);
 
 // 模式2：控制端按约定 KNAME 直接计算上报查询地址（响应体即隧道域名，未上报时 404）
 const shzUrl = computed(() => kname.value.trim() ? `https://shz.al/~${kname.value.trim()}` : '');
@@ -183,7 +200,7 @@ const khubUrl = computed(() => {
 const kmodeEnvEntries = computed(() => {
   if (kmodeInvalid.value) return [];
   if (kmode.value === '1') {
-    const entries = [{ key: 'KMODE', value: '1' }];
+    const entries = [{ key: 'KMODE', value: kmodeQuic.value ? '1q' : '1' }];
     if (kpath.value.trim()) entries.push({ key: 'KPATH', value: kpath.value.trim() });
     return entries;
   }
@@ -201,6 +218,8 @@ const kmodeEnvEntries = computed(() => {
     // KHUB_PORTS 归一为无空格逗号清单（空 = 不注入，agent 缺省禁用端口反代）
     const ports = khubPorts.value.trim().split(/[,，\s]+/).filter(Boolean).map(p => /^\d+$/.test(p) ? String(Number(p)) : p).join(',');
     if (ports) entries.push({ key: 'KHUB_PORTS', value: ports });
+    // KHUB_GROUP 归一为小写（空 = 不注入，agent 缺省根组）
+    if (normalizedHubGroup.value) entries.push({ key: 'KHUB_GROUP', value: normalizedHubGroup.value });
     return entries;
   }
   return [];
@@ -212,18 +231,20 @@ function restoreKmodeConfig() {
     if (!saved) return;
     const cfg = JSON.parse(saved);
     if (cfg.kmode === '1' || cfg.kmode === '2' || cfg.kmode === '3' || cfg.kmode === '0') kmode.value = cfg.kmode;
+    if (cfg.kmode === '1' || cfg.kmode === '2' || cfg.kmode === '3') lastKmode.value = cfg.kmode;
     if (typeof cfg.kpath === 'string') kpath.value = cfg.kpath;
     if (typeof cfg.kname === 'string') kname.value = cfg.kname;
     if (typeof cfg.knameKey === 'string') knameKey.value = cfg.knameKey;
     if (typeof cfg.kmodeQuic === 'boolean') kmodeQuic.value = cfg.kmodeQuic;
     if (typeof cfg.khub === 'string') khub.value = cfg.khub;
     if (typeof cfg.khubPorts === 'string') khubPorts.value = cfg.khubPorts;
+    if (typeof cfg.khubGroup === 'string') khubGroup.value = cfg.khubGroup;
   } catch (e) { /* 忽略损坏的本地配置 */ }
 }
-watch([kmode, kpath, kname, knameKey, kmodeQuic, khub, khubPorts], () => {
+watch([kmode, kpath, kname, knameKey, kmodeQuic, khub, khubPorts, khubGroup], () => {
   localStorage.setItem(KMODE_STORAGE_KEY, JSON.stringify({
     kmode: kmode.value, kpath: kpath.value, kname: kname.value, knameKey: knameKey.value, kmodeQuic: kmodeQuic.value,
-    khub: khub.value, khubPorts: khubPorts.value
+    khub: khub.value, khubPorts: khubPorts.value, khubGroup: khubGroup.value
   }));
   // 配置同步链路（项目约定 4）：kisama_kmode_config 随 extraStorage 漫游（不在 BUNDLE_EXCLUDED_KEYS），
   // 写入点需接入防抖调度，变更才能触发上云（与 KSTORE 写入点同待遇）
@@ -255,12 +276,6 @@ const kstoreEnvEntries = computed(() => {
   return entries;
 });
 
-// 单选开关视图模型：沿用 KMODE 区的 radio 视觉（关闭(默认) / 开启）
-const kstoreSwitch = computed({
-  get: () => (kstoreEnabled.value ? 'on' : 'off'),
-  set: (v: string) => { kstoreEnabled.value = v === 'on'; }
-});
-
 function restoreKstoreConfig() {
   try {
     const saved = localStorage.getItem(KSTORE_STORAGE_KEY);
@@ -280,13 +295,25 @@ watch([kstoreEnabled, kstoreKey, kstorePath], () => {
   scheduleConfigSync('agent-download-kstore');
 });
 
-// Node.js / Python 文件头注入器（buildJsKmodeContent / buildPyKmodePrefix）已收编至
-// src/lib/agent-source.ts，与热升级执行器（update.ts 保留原端点配置）共用同一实现
+// Node.js / Python 文件头注入器（buildJsEnvHeader / buildPyEnvHeader）已收编至
+// src/lib/agent-source.ts：公钥与 KMODE/KSTORE 统一走环境变量，与热升级执行器共用同一实现
 
 // Java / Go 定制包不再单独打包 keys/ 目录，公钥随 KMODE/KSTORE 一并写入 .env
 
 // 默认激活 Node.js 标签页
 const activeTab = ref('nodejs'); 
+
+// ============ 部署方式折叠面板（方式一默认展开，其余点击标题展开；v-show 保留全部内容） ============
+const openMethods = ref<Record<string, boolean>>({
+  'nodejs-1': true,
+  'python-1': true,
+  'go-1': true,
+  'java-1': true
+});
+const isMethodOpen = (key: string): boolean => Boolean(openMethods.value[key]);
+const toggleMethod = (key: string) => {
+  openMethods.value[key] = !openMethods.value[key];
+};
 
 // Java 子版本标签：17 / 11（仅 jar 下载地址目录不同，其余逻辑一致）
 const javaSubTab = ref('17');
@@ -325,31 +352,13 @@ function downloadBlob(filename: string, blob: Blob) {
   URL.revokeObjectURL(url);
 }
 
+// 各部署方式通用的 33 字节压缩点 Base64 短格式 ECDSA 公钥
+// （转换实现收编在 generate_key.ts：PEM / DER / 65 字节点 / 已压缩点都能归一）
+const compressedEcdsaB64 = computed(() => ecdsaToShortPubkeyB64(props.globalConfig.ecdsaPublicKey));
+
 // 🔑 公钥就绪状态（状态行与下载按钮 disabled 链共 8 处复用；未配置时禁用视觉由 .btn.primary:disabled 呈现）
-const keysReady = computed(() => Boolean(props.globalConfig.ecdsaPublicKey && props.globalConfig.eciesPublicKey));
-
-// 计算 Go 和 Java 部署通用的 33字节 压缩版 Base64 格式 ECDSA 公钥
-const compressedEcdsaB64 = computed(() => {
-  if (!props.globalConfig.ecdsaPublicKey) return '';
-  try {
-    const cleanedB64 = props.globalConfig.ecdsaPublicKey
-      .replace(/-----\s*BEGIN[^-]*-----,?/g, '')
-      .replace(/-----\s*END[^-]*-----,?/g, '')
-      .replace(/\s+/g, '');
-
-    const bytes = b64ToBytes(cleanedB64);
-
-    if (bytes.length >= 65 && bytes[bytes.length - 65] === 0x04) {
-      // 💡 点压缩统一交给 @noble/curves（原先为手工取 x + y 奇偶前缀）
-      const point = p256.ProjectivePoint.fromHex(bytesToHex(bytes.subarray(bytes.length - 65)));
-      return bytesToB64(point.toRawBytes(true));
-    }
-    return cleanedB64;
-  } catch (e) {
-    console.error('ECDSA公钥转公钥特征压缩Base64失败:', e);
-    return '';
-  }
-});
+// ECDSA 额外要求能成功归一为短格式，避免按钮可点却生成缺公钥的定制包
+const keysReady = computed(() => Boolean(compressedEcdsaB64.value && props.globalConfig.eciesPublicKey));
 
 // ============ 🚀 部署命令计算属性配置区 ============
 
@@ -496,7 +505,7 @@ const javaCopyCmd = computed(() => {
   return `curl -Lo server.jar ${activeJavaJar.value}\nexport ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000${persistExportLines.value ? `\n${persistExportLines.value}` : ''}\njava -jar server.jar`;
 });
 
-// 🐳 Docker 方式一：一键命令模板（已配置 KSTORE 时附加 -e 行；s6-overlay 全量透传容器环境变量，无需镜像适配）
+// 🐳 Docker 部署（已合并到 Go 版方式三）：一键命令模板（已配置 KSTORE 时附加 -e 行；s6-overlay 全量透传容器环境变量，无需镜像适配）
 const kstoreDockerLines = computed((): string =>
   kstoreEnvEntries.value.map(({ key, value }) => `-e ${key}="${value}"`).join(' \\\n'));
 const dockerDeployCmd = computed(() => {
@@ -537,11 +546,13 @@ const handleDownloadNodejs = async () => {
     let scriptContent = await jsRes.text();
     const pkgContent = await pkgRes.text();
 
-    scriptContent = scriptContent.replace(JS_PLACEHOLDER_REGEX.ECDSA, JSON.stringify(ecdsaPublicKey));
-    scriptContent = scriptContent.replace(JS_PLACEHOLDER_REGEX.ECIES, JSON.stringify(eciesPublicKey));
-
-    const jsKmodeContent = buildJsKmodeContent(persistEnvEntries.value, scriptContent);
-    if (jsKmodeContent) scriptContent = jsKmodeContent;
+    // 🔑 公钥与 KMODE/KSTORE 统一走文件头环境变量注入：不再匹配混淆后源码中的占位符文本，
+    //    只要 agent 配置读取链仍是「环境变量 → keys/ 文件 → 默认值」即可稳定命中
+    const jsInjected = buildJsEnvHeader([
+      ...buildPubkeyEnvEntries(compressedEcdsaB64.value, eciesPublicKey),
+      ...persistEnvEntries.value
+    ], scriptContent);
+    if (jsInjected) scriptContent = jsInjected;
 
     const zipData = {
       'index.js': strToU8(scriptContent), 
@@ -578,19 +589,12 @@ const handleDownloadPython = async () => {
     let scriptContent = await pyRes.text();
     const reqContent = await reqRes.text();
 
-    if (ecdsaPublicKey) {
-      const unicodeEscaped = toPythonUnicodeEscape(ecdsaPublicKey);
-      const replacement = `or codecs.decode('${unicodeEscaped}', 'unicode_escape')`;
-      scriptContent = scriptContent.replace(PY_PLACEHOLDER_REGEX.ECDSA, replacement);
-    }
-    if (eciesPublicKey) {
-      const unicodeEscaped = toPythonUnicodeEscape(eciesPublicKey);
-      const replacement = `or codecs.decode('${unicodeEscaped}', 'unicode_escape')`;
-      scriptContent = scriptContent.replace(PY_PLACEHOLDER_REGEX.ECIES, replacement);
-    }
-
-    const pyKmodePrefix = buildPyKmodePrefix(persistEnvEntries.value, scriptContent);
-    if (pyKmodePrefix) scriptContent = pyKmodePrefix;
+    // 🔑 同 Node.js：公钥经文件头 os.environ 注入，py 端 _get_config_value 优先读环境变量
+    const pyInjected = buildPyEnvHeader([
+      ...buildPubkeyEnvEntries(compressedEcdsaB64.value, eciesPublicKey),
+      ...persistEnvEntries.value
+    ], scriptContent);
+    if (pyInjected) scriptContent = pyInjected;
 
     const zipData = {
       'main.py': strToU8(scriptContent), 
@@ -704,6 +708,14 @@ const copyCommand = (cmd: string) => {
               <span v-if="usingFallbackTag" class="text-error">（未解析到版本，暂用兜底值）</span>
               <span v-if="activeAccelerator" class="cdn-badge">已走加速</span>
               | <a :href="`https://github.com/${AGENT_REPO}/releases`" target="_blank" class="link">查看更新</a>
+              <span class="hint-sep" aria-hidden="true">|</span>
+              <span
+                class="key-status-pill"
+                :class="keysReady ? 'is-ready' : 'is-missing'"
+                :title="keysReady ? 'ECDSA / ECIES 公钥已就绪，定制包将自动注入公钥' : '请先到「设置」中生成或填写 ECDSA / ECIES 公钥，否则无法生成定制包'"
+              >
+                ECDSA / ECIES 公钥: {{ keysReady ? '✅ 已就绪' : '❌ 未在“设置”中配置' }}
+              </span>
             </p>
           </div>
           <button class="btn icon" data-ai-id="ai-download-close" @click="emit('close')">×</button>
@@ -744,14 +756,6 @@ const copyCommand = (cmd: string) => {
           </button>
           <button 
             class="tab-btn" 
-            data-ai-id="ai-download-tab-docker"
-            :class="{ active: activeTab === 'docker' }" 
-            @click="activeTab = 'docker'"
-          >
-            🐳 Docker 版
-          </button>
-          <button 
-            class="tab-btn" 
             data-ai-id="ai-download-tab-settings"
             :class="{ active: activeTab === 'settings' }" 
             @click="activeTab = 'settings'"
@@ -762,16 +766,24 @@ const copyCommand = (cmd: string) => {
 
         <div v-if="['nodejs', 'python', 'java'].includes(activeTab)" class="kmode-section">
           <div class="section-header">
-            <h4>🛣️ KMODE 隧道启动模式 <span class="kmode-badge">0.4.8+</span></h4>
-            <p class="desc">目标机器无公网端口/域名（NAT 后、翼龙容器等）时，可让 agent 经 trycloudflare 临时隧道上线（模式1/2），或注册到自建 kisama-hub 公网中继（模式3）。配置将随方式一定制包自动写入。</p>
+            <h4 title="目标机器无公网端口/域名（NAT 后、翼龙容器等）时，可让 agent 经 trycloudflare 临时隧道上线（模式1/2），或注册到自建 kisama-hub 公网中继（模式3）。配置将随方式一定制包自动写入。">
+              <label class="kmode-toggle">
+                <input type="checkbox" data-ai-id="ai-download-kmode-enabled" v-model="kmodeEnabled" />
+                <span>🛣️ KMODE 隧道启动模式 <span class="kmode-badge">0.4.8+</span></span>
+              </label>
+            </h4>
           </div>
-          <div class="kmode-options">
-            <label class="kmode-option"><input type="radio" data-ai-id="ai-download-kmode-0" value="0" v-model="kmode" /> 关闭 (默认)</label>
+          <div v-if="kmodeEnabled" class="kmode-options">
             <label class="kmode-option"><input type="radio" data-ai-id="ai-download-kmode-1" value="1" v-model="kmode" /> 模式1：域名文件 + stdin 指令</label>
             <label class="kmode-option"><input type="radio" data-ai-id="ai-download-kmode-2" value="2" v-model="kmode" /> 模式2：shz.al 静默上报</label>
             <label class="kmode-option"><input type="radio" data-ai-id="ai-download-kmode-3" value="3" v-model="kmode" /> 模式3：kisama-hub 中继 <span class="kmode-badge">0.6.6+</span></label>
           </div>
           <div v-if="kmode === '1'" class="kmode-fields">
+            <label class="kmode-option">
+              <input type="checkbox" data-ai-id="ai-download-kmode-quic-1" v-model="kmodeQuic" />
+              ⚡ 启动隧道走 QUIC 边缘传输（KMODE=1q）<span class="kmode-badge">0.7.1+</span>
+            </label>
+            <p class="kmode-url-hint">云边长连接改走 QUIC over UDP/7844（缺省 h2 over TCP/7844）；目标机 UDP 出方向被拦截时 agent 自动回退 h2。域名文件 + stdin 交付行为不变。</p>
             <label class="kmode-field">
               <span>KPATH 域名文件路径（选填，缺省 $HOME/domain.txt）:</span>
               <input type="text" data-ai-id="ai-download-kpath" v-model="kpath" placeholder="$HOME/domain.txt" spellcheck="false" />
@@ -812,6 +824,10 @@ const copyCommand = (cmd: string) => {
               <input type="text" data-ai-id="ai-download-kname" v-model="kname" placeholder="env01host" spellcheck="false" />
             </label>
             <label class="kmode-field">
+              <span>KHUB_GROUP 节点分组（选填，agent 0.6.10+，1~63 位字母/数字/连字符，留空 = 根组）:</span>
+              <input type="text" data-ai-id="ai-download-khub-group" v-model="khubGroup" placeholder="如 edge1；小写注入，仅用于 hub /sub 订阅视图组织" spellcheck="false" />
+            </label>
+            <label class="kmode-field">
               <span>KHUB_PORTS HUB 组端口白名单（选填，多个端口逗号分隔）:</span>
               <input type="text" data-ai-id="ai-download-khub-ports" v-model="khubPorts" placeholder="如 8000,9000（留空 = 禁用 hub 端口反代）" spellcheck="false" />
             </label>
@@ -830,17 +846,18 @@ const copyCommand = (cmd: string) => {
             <p v-if="!khubValid" class="kmode-error">❌ KHUB 不合法：必须以 http:// 或 https:// 开头</p>
             <p v-else-if="!knameValid" class="kmode-error">❌ KNAME 不合法：限 2~63 位小写字母/数字/连字符，以字母或数字开头，且不得为 hub 保留名（api/agents/health/tunnel/static/sub/favicon.ico）</p>
             <p v-else-if="!khubPortsValid" class="kmode-error">❌ KHUB_PORTS 不合法：需为 1~65535 的整数，逗号分隔</p>
+            <p v-else-if="!khubGroupValid" class="kmode-error">❌ KHUB_GROUP 不合法：限 1~63 位字母/数字/连字符，以字母或数字开头（留空 = 根组）</p>
           </div>
         </div>
 
         <div v-if="activeTab !== 'settings'" class="kmode-section">
           <div class="section-header">
-            <h4>💾 任务持久化 KSTORE <span class="kmode-badge">0.5.7+</span></h4>
-            <p class="desc">agent 0.5.7 起支持任务定义（启动任务 + 定时任务）AES-256-GCM 加密落盘、重启自动恢复——启动任务离线自治执行、定时任务本地恢复调度。未配置密钥时持久化自动关闭（绝不降级明文落盘）。</p>
-          </div>
-          <div class="kmode-options">
-            <label class="kmode-option"><input type="radio" data-ai-id="ai-download-kstore-off" value="off" v-model="kstoreSwitch" /> 关闭 (默认)</label>
-            <label class="kmode-option"><input type="radio" data-ai-id="ai-download-kstore-on" value="on" v-model="kstoreSwitch" /> 开启（注入 KSTORE_KEY）</label>
+            <h4 title="agent 0.5.7 起支持任务定义（启动任务 + 定时任务）AES-256-GCM 加密落盘、重启自动恢复——启动任务离线自治执行、定时任务本地恢复调度。未配置密钥时持久化自动关闭（绝不降级明文落盘）。⚠️ 密钥是唯一解密凭据（仅经环境变量注入、不落盘）：更换密钥后旧存储无法解密（任务被隔离清空、需重新下发），密钥丢失即存储作废，请自行妥善备份；仅存储文件外泄无法还原任务内容。Docker 部署如需跨容器重建保留任务，请自行追加 -v 卷挂载持久化 $HOME/.tmp 目录。">
+              <label class="kmode-toggle">
+                <input type="checkbox" data-ai-id="ai-download-kstore-enabled" v-model="kstoreEnabled" />
+                <span>💾 任务持久化 KSTORE <span class="kmode-badge">0.5.7+</span></span>
+              </label>
+            </h4>
           </div>
           <div v-if="kstoreEnabled" class="kmode-fields">
             <label class="kmode-field">
@@ -855,218 +872,260 @@ const copyCommand = (cmd: string) => {
               <input type="text" data-ai-id="ai-download-kstore-path" v-model="kstorePath" placeholder="$HOME/.tmp/store.enc" spellcheck="false" />
             </label>
             <p v-if="kstoreInvalid" class="kmode-error">❌ KSTORE_KEY 不合法：需为 64 位 hex，或标准 base64 且解码后恰为 32 字节</p>
-            <p class="kmode-url-hint">⚠️ 密钥是唯一解密凭据（仅经环境变量注入、不落盘）：更换密钥后旧存储无法解密（任务被隔离清空、需重新下发），密钥丢失即存储作废，请自行妥善备份；仅存储文件外泄无法还原任务内容。Docker 部署如需跨容器重建保留任务，请自行追加 -v 卷挂载持久化 $HOME/.tmp 目录。</p>
           </div>
         </div>
 
         <div class="modal-body">
           
           <div v-if="activeTab === 'nodejs'" class="tab-pane">
-            <div class="download-section">
-              <div class="section-header">
-                <h4>📄 运行说明</h4>
-                <p class="desc">根据下方选择的部署方式，在终端或者项目工程中完成配置和执行。</p>
-              </div>
-            </div>
-
-            <hr class="divider" />
-
-            <div class="download-section">
-              <div class="section-header">
-                <h4>📦 方式一：下载定制版压缩包 (推荐)</h4>
-                <p class="desc">自动注入全局公钥，并将 index.js 与 package.json 打包，开箱即用。</p>
-              </div>
-              <div class="key-status">
-                <div class="status-item">
-                  <span>ECDSA / ECIES 公钥:</span>
-                  <span :class="keysReady ? 'text-success' : 'text-error'">
-                    {{ keysReady ? '✅ 已就绪' : '❌ 未在“设置”中配置' }}
-                  </span>
+            <section class="method-card" :class="{ open: isMethodOpen('nodejs-1') }">
+              <button
+                type="button"
+                class="method-header"
+                data-ai-id="ai-download-nodejs-method-1-toggle"
+                :aria-expanded="isMethodOpen('nodejs-1')"
+                title="自动注入全局公钥，并将 index.js 与 package.json 打包，开箱即用。"
+                @click="toggleMethod('nodejs-1')"
+              >
+                <span class="method-chevron" aria-hidden="true">▸</span>
+                <span class="method-title">📦 方式一：下载定制版压缩包 (推荐)</span>
+              </button>
+              <div v-show="isMethodOpen('nodejs-1')" class="method-body">
+                <div class="method-download-row">
+                  <button
+                    class="btn primary method-download-btn"
+                    data-ai-id="ai-download-generate-nodejs"
+                    @click="handleDownloadNodejs"
+                    :disabled="!keysReady || kmodeInvalid || kstoreInvalid || sourceInvalid"
+                  >
+                    📥 生成并下载 Node.js 定制包 (.zip)
+                  </button>
+                  <span class="method-download-meta">自动注入公钥 · 打包 index.js + package.json</span>
                 </div>
               </div>
-              <button 
-                class="btn primary full-width" 
-                data-ai-id="ai-download-generate-nodejs"
-                @click="handleDownloadNodejs"
-                :disabled="!keysReady || kmodeInvalid || kstoreInvalid || sourceInvalid"
+            </section>
+
+            <section class="method-card" :class="{ open: isMethodOpen('nodejs-2') }">
+              <button
+                type="button"
+                class="method-header"
+                data-ai-id="ai-download-nodejs-method-2-toggle"
+                :aria-expanded="isMethodOpen('nodejs-2')"
+                title="利用 npm 全局免安装缓存特征，通过环境变量动态转义注入参数并拉起最新探针；已配置 KMODE/KSTORE 时自动附加导出对应环境变量。"
+                @click="toggleMethod('nodejs-2')"
               >
-                📥 生成并下载 Node.js 定制包 (.zip)
+                <span class="method-chevron" aria-hidden="true">▸</span>
+                <span class="method-title">⚡ 方式二：使用 npx 极其轻量部署 (无需下载脚本)</span>
               </button>
-            </div>
-
-            <hr class="divider" />
-
-            <div class="download-section">
-              <div class="section-header">
-                <h4>⚡ 方式二：使用 npx 极其轻量部署 (无需下载脚本)</h4>
-                <p class="desc">利用 npm 全局免安装缓存特征，通过环境变量动态转义注入参数并拉起最新探针；已配置 KMODE/KSTORE 时自动附加导出对应环境变量。</p>
+              <div v-show="isMethodOpen('nodejs-2')" class="method-body">
+                <div class="code-block">
+                  <code class="command-text">{{ nodeNpxCmd }}</code>
+                  <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-npx" @click="copyCommand(nodeNpxCopyCmd)">复制全部</button>
+                </div>
               </div>
-              <div class="code-block">
-                <code class="command-text">{{ nodeNpxCmd }}</code>
-                <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-npx" @click="copyCommand(nodeNpxCopyCmd)">复制全部</button>
-              </div>
-            </div>
+            </section>
 
-            <hr class="divider" />
+            <section class="method-card" :class="{ open: isMethodOpen('nodejs-3') }">
+              <button
+                type="button"
+                class="method-header"
+                data-ai-id="ai-download-nodejs-method-3-toggle"
+                :aria-expanded="isMethodOpen('nodejs-3')"
+                title="⚠️ 提示：请先确保在您既有项目的 package.json 依赖中手动添加并执行 &quot;kisama-agent&quot;: &quot;latest&quot; 安装；已配置 KMODE 时，对应参数会合并进 Options 对象；已配置任务持久化时，KSTORE 密钥经 process.env 注入。"
+                @click="toggleMethod('nodejs-3')"
+              >
+                <span class="method-chevron" aria-hidden="true">▸</span>
+                <span class="method-title">🔌 方式三：作为依赖嵌入现有微服务项目</span>
+              </button>
+              <div v-show="isMethodOpen('nodejs-3')" class="method-body">
+                <div class="code-block">
+                  <code class="command-text">{{ nodeEmbedCode }}</code>
+                  <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-embed" @click="copyCommand(nodeEmbedCode)">复制脚本</button>
+                </div>
+              </div>
+            </section>
 
-            <div class="download-section">
-              <div class="section-header">
-                <h4>🔌 方式三：作为依赖嵌入现有微服务项目</h4>
-                <p class="desc">
-                  ⚠️ 提示：请先确保在您既有项目的 <code>package.json</code> 依赖中手动添加并执行 <code>"kisama-agent": "latest"</code> 安装；已配置 KMODE 时，对应参数会合并进 Options 对象；已配置任务持久化时，KSTORE 密钥经 process.env 注入。
-                </p>
+            <section class="method-card" :class="{ open: isMethodOpen('nodejs-4') }">
+              <button
+                type="button"
+                class="method-header"
+                data-ai-id="ai-download-nodejs-method-4-toggle"
+                :aria-expanded="isMethodOpen('nodejs-4')"
+                title="一键下载原始核心脚本，并通过 Linux 环境变量无感注入公钥特征与服务端口；已配置 KMODE/KSTORE 时自动附加导出对应环境变量。"
+                @click="toggleMethod('nodejs-4')"
+              >
+                <span class="method-chevron" aria-hidden="true">▸</span>
+                <span class="method-title">🐧 方式四：一键命令与环境变量离线部署 (源码模式)</span>
+              </button>
+              <div v-show="isMethodOpen('nodejs-4')" class="method-body">
+                <div class="code-block">
+                  <code class="command-text">{{ nodeDeployCmd }}</code>
+                  <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-node-deploy" @click="copyCommand(nodeCopyCmd)">复制全部</button>
+                </div>
               </div>
-              <div class="code-block">
-                <code class="command-text">{{ nodeEmbedCode }}</code>
-                <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-embed" @click="copyCommand(nodeEmbedCode)">复制脚本</button>
-              </div>
-            </div>
-
-            <hr class="divider" />
-
-            <div class="download-section">
-              <div class="section-header">
-                <h4>🐧 方式四：一键命令与环境变量离线部署 (源码模式)</h4>
-                <p class="desc">一键下载原始核心脚本，并通过 Linux 环境变量无感注入公钥特征与服务端口；已配置 KMODE/KSTORE 时自动附加导出对应环境变量。</p>
-              </div>
-              <div class="code-block">
-                <code class="command-text">{{ nodeDeployCmd }}</code>
-                <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-node-deploy" @click="copyCommand(nodeCopyCmd)">复制全部</button>
-              </div>
-            </div>
+            </section>
           </div>
 
           <div v-if="activeTab === 'python'" class="tab-pane">
-            <div class="download-section">
-              <div class="section-header">
-                <h4>📄 运行说明</h4>
-                <p class="desc">根据下方选择的部署方式，在终端或者项目工程中完成配置和执行。</p>
-              </div>
-            </div>
-
-            <hr class="divider" />
-
-            <div class="download-section">
-              <div class="section-header">
-                <h4>📦 方式一：下载定制版压缩包 (推荐)</h4>
-                <p class="desc">自动注入全局公钥，并将 main.py 与 requirements.txt 打包，开箱即用。</p>
-              </div>
-              
-              <div class="key-status">
-                <div class="status-item">
-                  <span>ECDSA / ECIES 公钥:</span>
-                  <span :class="keysReady ? 'text-success' : 'text-error'">
-                    {{ keysReady ? '✅ 已就绪' : '❌ 未在“设置”中配置' }}
-                  </span>
+            <section class="method-card" :class="{ open: isMethodOpen('python-1') }">
+              <button
+                type="button"
+                class="method-header"
+                data-ai-id="ai-download-python-method-1-toggle"
+                :aria-expanded="isMethodOpen('python-1')"
+                title="自动注入全局公钥，并将 main.py 与 requirements.txt 打包，开箱即用。"
+                @click="toggleMethod('python-1')"
+              >
+                <span class="method-chevron" aria-hidden="true">▸</span>
+                <span class="method-title">📦 方式一：下载定制版压缩包 (推荐)</span>
+              </button>
+              <div v-show="isMethodOpen('python-1')" class="method-body">
+                <div class="method-download-row">
+                  <button
+                    class="btn primary method-download-btn"
+                    data-ai-id="ai-download-generate-python"
+                    @click="handleDownloadPython"
+                    :disabled="!keysReady || kmodeInvalid || kstoreInvalid || sourceInvalid"
+                  >
+                    📥 生成并下载 Python 定制包 (.zip)
+                  </button>
+                  <span class="method-download-meta">自动注入公钥 · 打包 main.py + requirements.txt</span>
                 </div>
               </div>
+            </section>
 
-              <button 
-                class="btn primary full-width" 
-                data-ai-id="ai-download-generate-python"
-                @click="handleDownloadPython"
-                :disabled="!keysReady || kmodeInvalid || kstoreInvalid || sourceInvalid"
+            <section class="method-card" :class="{ open: isMethodOpen('python-2') }">
+              <button
+                type="button"
+                class="method-header"
+                data-ai-id="ai-download-python-method-2-toggle"
+                :aria-expanded="isMethodOpen('python-2')"
+                title="基于官方 PyPI 托管分发，通过标准全局指令与系统环境变量无感映射注册；已配置 KMODE/KSTORE 时自动附加导出对应环境变量。"
+                @click="toggleMethod('python-2')"
               >
-                📥 生成并下载 Python 定制包 (.zip)
+                <span class="method-chevron" aria-hidden="true">▸</span>
+                <span class="method-title">🚀 方式二：使用 pip 安装并一键启动</span>
               </button>
-            </div>
-
-            <hr class="divider" />
-
-            <div class="download-section">
-              <div class="section-header">
-                <h4>🚀 方式二：使用 pip 安装并一键启动</h4>
-                <p class="desc">基于官方 PyPI 托管分发，通过标准全局指令与系统环境变量无感映射注册；已配置 KMODE/KSTORE 时自动附加导出对应环境变量。</p>
+              <div v-show="isMethodOpen('python-2')" class="method-body">
+                <div class="code-block">
+                  <code class="command-text">{{ pyPipCmd }}</code>
+                  <button class="btn secondary btn-sm copy-btn" @click="copyCommand(pyPipCopyCmd)">复制全部</button>
+                </div>
               </div>
-              <div class="code-block">
-                <code class="command-text">{{ pyPipCmd }}</code>
-                <button class="btn secondary btn-sm copy-btn" @click="copyCommand(pyPipCopyCmd)">复制全部</button>
-              </div>
-            </div>
+            </section>
 
-            <hr class="divider" />
+            <section class="method-card" :class="{ open: isMethodOpen('python-3') }">
+              <button
+                type="button"
+                class="method-header"
+                data-ai-id="ai-download-python-method-3-toggle"
+                :aria-expanded="isMethodOpen('python-3')"
+                title="在既有 Python 项目中通过模块方式引用，利用内部作用域注入上下文并调用入口主函数。⚠️ 提示：请先在既有项目的 requirements.txt 中增加 kisama-agent 依赖，并执行 pip install -r requirements.txt 安装；已配置 KMODE/KSTORE 时自动追加对应 os.environ 赋值。"
+                @click="toggleMethod('python-3')"
+              >
+                <span class="method-chevron" aria-hidden="true">▸</span>
+                <span class="method-title">🔌 方式三：作为依赖模块嵌入现有 Python 项目</span>
+              </button>
+              <div v-show="isMethodOpen('python-3')" class="method-body">
+                <div class="code-block">
+                  <code class="command-text">{{ pyEmbedCode }}</code>
+                  <button class="btn secondary btn-sm copy-btn" @click="copyCommand(pyEmbedCode)">复制脚本</button>
+                </div>
+              </div>
+            </section>
 
-            <div class="download-section">
-              <div class="section-header">
-                <h4>🔌 方式三：作为依赖模块嵌入现有 Python 项目</h4>
-                <p class="desc">
-                  在既有 Python 项目中通过模块方式引用，利用内部作用域注入上下文并调用入口主函数。
-                  <br />⚠️ 提示：请先在既有项目的 <code>requirements.txt</code> 中增加 <code>kisama-agent</code> 依赖，并执行 <code>pip install -r requirements.txt</code> 安装；已配置 KMODE/KSTORE 时自动追加对应 <code>os.environ</code> 赋值。
-                </p>
+            <section class="method-card" :class="{ open: isMethodOpen('python-4') }">
+              <button
+                type="button"
+                class="method-header"
+                data-ai-id="ai-download-python-method-4-toggle"
+                :aria-expanded="isMethodOpen('python-4')"
+                title="从仓库拉取环境和原始主脚本，直接通过标准 Linux 环境变量在运行时动态转义注入公钥与端口；已配置 KMODE/KSTORE 时自动附加导出对应环境变量。"
+                @click="toggleMethod('python-4')"
+              >
+                <span class="method-chevron" aria-hidden="true">▸</span>
+                <span class="method-title">🐧 方式四：一键命令与环境变量离线部署 (源码模式)</span>
+              </button>
+              <div v-show="isMethodOpen('python-4')" class="method-body">
+                <div class="code-block">
+                  <code class="command-text">{{ pyDeployCmd }}</code>
+                  <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-py-deploy" @click="copyCommand(pyCopyCmd)">复制全部</button>
+                </div>
               </div>
-              <div class="code-block">
-                <code class="command-text">{{ pyEmbedCode }}</code>
-                <button class="btn secondary btn-sm copy-btn" @click="copyCommand(pyEmbedCode)">复制脚本</button>
-              </div>
-            </div>
-
-            <hr class="divider" />
-
-            <div class="download-section">
-              <div class="section-header">
-                <h4>🐧 方式四：一键命令与环境变量离线部署 (源码模式)</h4>
-                <p class="desc">从仓库拉取环境和原始主脚本，直接通过标准 Linux 环境变量在运行时动态转义注入公钥与端口；已配置 KMODE/KSTORE 时自动附加导出对应环境变量。</p>
-              </div>
-              <div class="code-block">
-                <code class="command-text">{{ pyDeployCmd }}</code>
-                <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-py-deploy" @click="copyCommand(pyCopyCmd)">复制全部</button>
-              </div>
-            </div>
+            </section>
           </div>
 
           <div v-if="activeTab === 'go'" class="tab-pane">
-            <div class="download-section">
-              <div class="section-header">
-                <h4>📄 运行说明</h4>
-                <p class="desc">下载解压后与 agent 同目录放置 .env，给二进制赋予可执行权限，直接运行启动服务即可。</p>
-                <p class="desc">ℹ️ Go 版暂不支持 KMODE 隧道启动模式，该设置不产生任何效果；「💾 任务持久化」随方式一写入 .env 配置包（agent 端 .env 直读与服务脚本白名单随后续版本放行，当前已可用方式二环境变量或前台 export 生效）。</p>
-              </div>
+            <div class="subtabs-nav">
+              <button class="subtab-btn" data-ai-id="ai-download-subtab-go-linux" :class="{ active: goSubTab === 'linux' }" @click="goSubTab = 'linux'">Linux x64</button>
+              <button class="subtab-btn" data-ai-id="ai-download-subtab-go-win64" :class="{ active: goSubTab === 'win64' }" @click="goSubTab = 'win64'">Windows x64</button>
             </div>
-
-            <hr class="divider" />
-
-            <div class="download-section">
-              <div class="section-header">
-                <h4>📦 方式一：下载定制版压缩包 (推荐)</h4>
-                <p class="desc">自动打包远程编译核心（支持 Linux x64 与 Windows x64），公钥（ECDSA 为 33 字节压缩 Base64）与任务持久化一并写入 <code>.env</code> 配置文件，需与 agent 同目录启动。</p>
-              </div>
-
-              <div class="subtabs-nav">
-                <button class="subtab-btn" data-ai-id="ai-download-subtab-go-linux" :class="{ active: goSubTab === 'linux' }" @click="goSubTab = 'linux'">Linux x64</button>
-                <button class="subtab-btn" data-ai-id="ai-download-subtab-go-win64" :class="{ active: goSubTab === 'win64' }" @click="goSubTab = 'win64'">Windows x64</button>
-              </div>
-
-              <div class="key-status">
-                <div class="status-item">
-                  <span>ECDSA / ECIES 公钥:</span>
-                  <span :class="keysReady ? 'text-success' : 'text-error'">
-                    {{ keysReady ? '✅ 已就绪' : '❌ 未在“设置”中配置' }}
-                  </span>
+            <section class="method-card" :class="{ open: isMethodOpen('go-1') }">
+              <button
+                type="button"
+                class="method-header"
+                data-ai-id="ai-download-go-method-1-toggle"
+                :aria-expanded="isMethodOpen('go-1')"
+                title="直接通过环境变量注入公钥（🚀 Go 版本已全面同步变更为标准 33字节 压缩 Base64 格式）；agent 核心的下载与启动全部交由仓库内置服务脚本（与 agent 本体同 ref、同加速）：Linux 为 kisama_service.sh（bash -s start），Windows x64 子页签为 kisama_service.ps1（PowerShell 落盘后以 start 执行）。已配置任务持久化时自动附加导出 KSTORE 环境变量（服务脚本白名单随后续版本放行透传）。"
+                @click="toggleMethod('go-1')"
+              >
+                <span class="method-chevron" aria-hidden="true">▸</span>
+                <span class="method-title">🐧 方式一：一键命令与环境变量部署 (推荐)</span>
+              </button>
+              <div v-show="isMethodOpen('go-1')" class="method-body">
+                <div class="code-block">
+                  <code class="command-text">{{ goSubTab === 'win64' ? goDeployCmdPs : goDeployCmd }}</code>
+                  <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-go-deploy" @click="copyCommand(goSubTab === 'win64' ? goCopyCmdPs : goCopyCmd)">复制全部</button>
                 </div>
               </div>
+            </section>
 
-              <button 
-                class="btn primary full-width" 
-                data-ai-id="ai-download-generate-go"
-                @click="handleDownloadGo"
-                :disabled="!keysReady || kstoreInvalid || sourceInvalid"
+            <section class="method-card" :class="{ open: isMethodOpen('go-2') }">
+              <button
+                type="button"
+                class="method-header"
+                data-ai-id="ai-download-go-method-2-toggle"
+                :aria-expanded="isMethodOpen('go-2')"
+                title="自动打包远程编译核心（支持 Linux x64 与 Windows x64），公钥（ECDSA 为 33 字节压缩 Base64）与任务持久化一并写入 .env 配置文件，需与 agent 同目录启动。"
+                @click="toggleMethod('go-2')"
               >
-                📥 生成并下载 Go 定制包 (.zip)
+                <span class="method-chevron" aria-hidden="true">▸</span>
+                <span class="method-title">📦 方式二：下载定制版压缩包</span>
               </button>
-            </div>
-
-            <hr class="divider" />
-
-            <div class="download-section">
-              <div class="section-header">
-                <h4>🐧 方式二：一键命令与环境变量部署</h4>
-                <p class="desc">直接通过环境变量注入公钥（🚀 Go 版本已全面同步变更为标准 33字节 压缩 Base64 格式）；agent 核心的下载与启动全部交由仓库内置服务脚本（与 agent 本体同 ref、同加速）：Linux 为 <code>kisama_service.sh</code>（<code>bash -s start</code>），Windows x64 子页签为 <code>kisama_service.ps1</code>（PowerShell 落盘后以 <code>start</code> 执行）。已配置任务持久化时自动附加导出 KSTORE 环境变量（服务脚本白名单随后续版本放行透传）。</p>
+              <div v-show="isMethodOpen('go-2')" class="method-body">
+                <div class="method-download-row">
+                  <button
+                    class="btn primary method-download-btn"
+                    data-ai-id="ai-download-generate-go"
+                    @click="handleDownloadGo"
+                    :disabled="!keysReady || kstoreInvalid || sourceInvalid"
+                  >
+                    📥 生成并下载 Go 定制包 (.zip)
+                  </button>
+                  <span class="method-download-meta">自动打包远程编译核心（{{ goSubTab === 'win64' ? 'Windows x64' : 'Linux x64' }}）· 公钥与任务持久化写入 .env</span>
+                </div>
               </div>
-              <div class="code-block">
-                <code class="command-text">{{ goSubTab === 'win64' ? goDeployCmdPs : goDeployCmd }}</code>
-                <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-go-deploy" @click="copyCommand(goSubTab === 'win64' ? goCopyCmdPs : goCopyCmd)">复制全部</button>
+            </section>
+
+            <section class="method-card" :class="{ open: isMethodOpen('go-3') }">
+              <button
+                type="button"
+                class="method-header"
+                data-ai-id="ai-download-go-method-3-toggle"
+                :aria-expanded="isMethodOpen('go-3')"
+                title="基于官方 GitHub Container Registry (GHCR) 镜像，通过环境变量在运行时动态转义注入公钥与探针端口；已配置任务持久化时自动附加 -e KSTORE_KEY/KSTORE（s6-overlay 全量透传容器环境变量，无需镜像适配）。"
+                @click="toggleMethod('go-3')"
+              >
+                <span class="method-chevron" aria-hidden="true">▸</span>
+                <span class="method-title">🐳 方式三：一键命令与容器化部署 (Docker)</span>
+              </button>
+              <div v-show="isMethodOpen('go-3')" class="method-body">
+                <div class="code-block">
+                  <code class="command-text">{{ dockerDeployCmd }}</code>
+                  <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-docker" @click="copyCommand(dockerCopyCmd)">复制全部</button>
+                </div>
               </div>
-            </div>
+            </section>
           </div>
 
           <div v-if="activeTab === 'java'" class="tab-pane">
@@ -1074,87 +1133,59 @@ const copyCommand = (cmd: string) => {
               <button class="subtab-btn" data-ai-id="ai-download-subtab-java17" :class="{ active: javaSubTab === '17' }" @click="javaSubTab = '17'">Java 17</button>
               <button class="subtab-btn" data-ai-id="ai-download-subtab-java11" :class="{ active: javaSubTab === '11' }" @click="javaSubTab = '11'">Java 11</button>
             </div>
-            <div class="download-section">
-              <div class="section-header">
-                <h4>📄 运行说明</h4>
-                <p class="desc">确保系统已安装 Java {{ javaSubTab === '11' ? '11' : '17' }} 或更高版本，使用 Jar 命令启动服务。</p>
-              </div>
-              <div class="flex-actions">
-                <div class="code-inline" style="text-align: center;">
-                  <code>java -jar server.jar</code>
-                </div>
-              </div>
-            </div>
-
-            <hr class="divider" />
-
-            <div class="download-section">
-              <div class="section-header">
-                <h4>📦 方式一：下载部署压缩包 (推荐)</h4>
-                <p class="desc">自动打包混淆版 <code>server.jar</code>，公钥（ECDSA 为 33 字节压缩 Base64）与 KMODE/任务持久化一并写入 <code>.env</code>，需与 server.jar 同目录启动。</p>
-              </div>
-              
-              <div class="key-status">
-                <div class="status-item">
-                  <span>ECDSA / ECIES 公钥:</span>
-                  <span :class="keysReady ? 'text-success' : 'text-error'">
-                    {{ keysReady ? '✅ 已就绪' : '❌ 未在“设置”中配置' }}
-                  </span>
-                </div>
-              </div>
-
-              <button 
-                class="btn primary full-width" 
-                data-ai-id="ai-download-generate-java"
-                @click="handleDownloadJava"
-                :disabled="!keysReady || kmodeInvalid || kstoreInvalid || sourceInvalid"
+            <section class="method-card" :class="{ open: isMethodOpen('java-1') }">
+              <button
+                type="button"
+                class="method-header"
+                data-ai-id="ai-download-java-method-1-toggle"
+                :aria-expanded="isMethodOpen('java-1')"
+                title="自动打包混淆版 server.jar，公钥（ECDSA 为 33 字节压缩 Base64）与 KMODE/任务持久化一并写入 .env，需与 server.jar 同目录启动。"
+                @click="toggleMethod('java-1')"
               >
-                📥 生成并下载 Java 定制包 (.zip)
+                <span class="method-chevron" aria-hidden="true">▸</span>
+                <span class="method-title">📦 方式一：下载部署压缩包 (推荐)</span>
               </button>
-            </div>
-
-            <hr class="divider" />
-
-            <div class="download-section">
-              <div class="section-header">
-                <h4>🐧 方式二：一键命令与环境变量部署</h4>
-                <p class="desc">直接拉取原始核心包，并在 Linux 环境中通过一键组合命令和环境变量注入公钥；已配置 KMODE/KSTORE 时自动附加导出（与方式一 .env 同格式）。</p>
+              <div v-show="isMethodOpen('java-1')" class="method-body">
+                <div class="method-download-row">
+                  <button
+                    class="btn primary method-download-btn"
+                    data-ai-id="ai-download-generate-java"
+                    @click="handleDownloadJava"
+                    :disabled="!keysReady || kmodeInvalid || kstoreInvalid || sourceInvalid"
+                  >
+                    📥 生成并下载 Java 定制包 (.zip)
+                  </button>
+                  <span class="method-download-meta">自动打包混淆版 server.jar · 公钥与 KMODE/KSTORE 写入 .env · 启动命令 java -jar server.jar</span>
+                </div>
               </div>
-              
-              <div class="code-block">
-                <code class="command-text">{{ javaDeployCmd }}</code>
-                <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-java-deploy" @click="copyCommand(javaCopyCmd)">复制全部</button>
-              </div>
-            </div>
-          </div>
+            </section>
 
-          <div v-if="activeTab === 'docker'" class="tab-pane">
-            <div class="download-section">
-              <div class="section-header">
-                <h4>📄 运行说明</h4>
-                <p class="desc">确保系统已成功安装并启动 Docker 引擎，执行下方一键启动命令即可。</p>
+            <section class="method-card" :class="{ open: isMethodOpen('java-2') }">
+              <button
+                type="button"
+                class="method-header"
+                data-ai-id="ai-download-java-method-2-toggle"
+                :aria-expanded="isMethodOpen('java-2')"
+                title="直接拉取原始核心包，并在 Linux 环境中通过一键组合命令和环境变量注入公钥；已配置 KMODE/KSTORE 时自动附加导出（与方式一 .env 同格式）。"
+                @click="toggleMethod('java-2')"
+              >
+                <span class="method-chevron" aria-hidden="true">▸</span>
+                <span class="method-title">🐧 方式二：一键命令与环境变量部署</span>
+              </button>
+              <div v-show="isMethodOpen('java-2')" class="method-body">
+                <div class="code-block">
+                  <code class="command-text">{{ javaDeployCmd }}</code>
+                  <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-java-deploy" @click="copyCommand(javaCopyCmd)">复制全部</button>
+                </div>
               </div>
-            </div>
-
-            <hr class="divider" />
-
-            <div class="download-section">
-              <div class="section-header">
-                <h4>🐋 一键命令与容器化部署</h4>
-                <p class="desc">基于官方 GitHub Container Registry (GHCR) 镜像，通过环境变量在运行时动态转义注入公钥与探针端口；已配置任务持久化时自动附加 <code>-e KSTORE_KEY/KSTORE</code>（s6-overlay 全量透传容器环境变量，无需镜像适配）。</p>
-              </div>
-              <div class="code-block">
-                <code class="command-text">{{ dockerDeployCmd }}</code>
-                <button class="btn secondary btn-sm copy-btn" data-ai-id="ai-download-copy-docker" @click="copyCommand(dockerCopyCmd)">复制全部</button>
-              </div>
-            </div>
+            </section>
           </div>
 
           <div v-if="activeTab === 'settings'" class="tab-pane">
             <div class="download-section">
               <div class="section-header">
                 <h4>🌐 版本来源与下载加速</h4>
-                <p class="desc">决定各语言轨道「方式一 定制包」与「方式四 一键命令」拉取的 GitHub 源文件；配置会自动记住。Docker 镜像与 npx / pip 渠道不受影响。</p>
+                <p class="desc">决定各语言轨道定制包与一键命令拉取的 GitHub 源文件；配置会自动记住。Docker 镜像与 npx / pip 渠道不受影响。</p>
               </div>
 
               <div class="source-list">
@@ -1205,25 +1236,104 @@ const copyCommand = (cmd: string) => {
 </template>
 
 <style scoped>
+/* 全局 #app { text-align: center } 会让弹窗标题居中错位：页头与主体统一左对齐 */
+.modal-header { text-align: left; }
+.modal-body { text-align: left; }
 .download-section { margin-bottom: 24px; }
 .section-header h4 { margin: 0 0 4px 0; color: var(--text); }
+/* 说明文字已收进标题 title：用 help 光标提示可悬停查看 */
+.section-header h4[title] { cursor: help; }
 .desc { font-size: 0.85rem; color: var(--muted); margin-bottom: 12px; }
-.key-status {
-  background: var(--chip-online-bg);
-  padding: 10px 14px;
-  border-radius: 6px;
-  margin-bottom: 12px;
-  border: 1px solid var(--chip-online-border);
+/* 部署方式折叠卡片（方式一默认展开，其余点击标题展开；v-show 保留全部内容） */
+.method-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin-bottom: 10px;
+  overflow: hidden;
+  background: var(--card);
 }
-.status-item {
+.method-card:last-child { margin-bottom: 0; }
+.method-header {
   display: flex;
-  justify-content: space-between;
-  font-size: 0.9rem;
-  margin-bottom: 4px;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 0;
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.92rem;
+  font-weight: 600;
+  line-height: 1.45;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s ease;
 }
-.text-success { color: #16a34a; font-weight: 600; }
+.method-header:hover { background: var(--surface-3); }
+.method-header:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.method-chevron {
+  flex-shrink: 0;
+  display: inline-block;
+  width: 1em;
+  color: var(--muted);
+  transition: transform 0.18s ease;
+}
+.method-card.open .method-chevron { transform: rotate(90deg); }
+.method-title { flex: 1; min-width: 0; }
+.method-body {
+  padding: 12px;
+  border-top: 1px solid var(--border);
+}
+.method-download-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.method-download-btn {
+  flex: 0 0 auto;
+  min-width: 260px;
+  max-width: 100%;
+  padding: 10px 18px;
+  border-radius: 8px;
+  font-weight: 600;
+  white-space: normal;
+  line-height: 1.35;
+  text-align: center;
+}
+.method-download-meta {
+  flex: 1 1 220px;
+  min-width: 0;
+  font-size: 0.78rem;
+  color: var(--muted);
+  line-height: 1.5;
+}
+/* 公钥就绪状态（原四处「方式一」区块内重复展示，收拢到页头「查看更新」后） */
+.hint-sep { color: var(--muted); margin: 0 2px; }
+.key-status-pill {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 1px 8px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.5;
+  vertical-align: baseline;
+  word-break: break-word;
+}
+.key-status-pill.is-ready {
+  color: #16a34a;
+  background: rgba(22, 163, 74, 0.12);
+  border-color: rgba(22, 163, 74, 0.45);
+}
+.key-status-pill.is-missing {
+  color: #dc2626;
+  background: rgba(220, 38, 38, 0.12);
+  border-color: rgba(220, 38, 38, 0.45);
+}
 .text-error { color: #dc2626; font-weight: 600; }
-.full-width { width: 100%; justify-content: center; padding: 12px; font-weight: 600; }
 /* 🔒 生成按钮禁用态（ECDSA/ECIES 公钥未配置、KMODE/源不合法）：原生 disabled 拦截点击，
    此处补上可辨识视觉——否则主色按钮保持饱和底色 + hover 缩放，形似可点（与 UpdateModal 同款约定） */
 .btn.primary:disabled,
@@ -1242,7 +1352,6 @@ const copyCommand = (cmd: string) => {
 .code-block code { user-select: text; }
 .code-block code.command-text { color: var(--text-strong); } /* 🚀 核心修复：移除 user-select: all，支持正常拖拽选取，不再一触全选 */
 .btn-sm { padding: 4px 10px; font-size: 0.8rem; }
-.divider { border: 0; border-top: 1px dashed var(--border); margin: 20px 0; }
 .command-text {
   flex: 1;
   word-break: break-all;
@@ -1256,6 +1365,12 @@ const copyCommand = (cmd: string) => {
   font-size: 0.8rem;
   white-space: nowrap; 
   margin-top: 2px;
+}
+@media (max-width: 768px) {
+  .method-header { padding: 10px; font-size: 0.88rem; }
+  .method-body { padding: 10px; }
+  .method-download-btn { flex: 1 1 100%; min-width: 0; width: 100%; }
+  .method-download-meta { flex-basis: 100%; }
 }
 @media (max-width: 480px) {
   .code-block {
@@ -1345,14 +1460,29 @@ const copyCommand = (cmd: string) => {
 
 /* 💡 原 991-1063 行为整块复制残留（"其他原有样式"与上方 864-922 逐条重复，
    仅 .tabs-nav/.tab-btn 移动端规则独有，已合并进上方 480px 媒体查询） */
-.flex-actions { display: flex; align-items: center; gap: 12px; margin-top: 8px; }
 /* --- KMODE 隧道配置区 --- */
 .kmode-section {
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 12px 14px;
-  margin: 12px 16px 0;
+  margin: 12px 0 0;
+  text-align: left;
+}
+/* 标题前启用复选框：勾选才展开子项（KMODE 模式/字段、KSTORE 密钥/路径） */
+.kmode-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.kmode-toggle input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  cursor: pointer;
+  accent-color: var(--primary);
+  flex-shrink: 0;
 }
 .kmode-badge {
   font-size: 0.7rem;
@@ -1432,19 +1562,8 @@ const copyCommand = (cmd: string) => {
   vertical-align: middle;
 }
 @media (max-width: 480px) {
-  .kmode-section { margin: 12px 8px 0; }
+  .kmode-section { margin: 12px 0 0; }
   .kmode-options { flex-direction: column; gap: 6px; }
   .kstore-key-row { flex-direction: column; align-items: stretch; }
-}
- .code-inline {
-  background: var(--surface-3);
-  color: var(--text-soft);
-  padding: 8px 12px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  flex: 1;
-  font-family: monospace;
-  font-size: 0.85rem;
-  text-align: left !important;
 }
 </style>

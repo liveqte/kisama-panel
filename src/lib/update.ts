@@ -12,12 +12,10 @@ import {
   readAgentSourceConfig,
   resolveAccelerator,
   resolveSourceRef,
-  PY_PLACEHOLDER_REGEX,
-  JS_PLACEHOLDER_REGEX,
-  toPythonUnicodeEscape,
+  buildPubkeyEnvEntries,
   extractPersistEnvEntries,
-  buildJsKmodeContent,
-  buildPyKmodePrefix,
+  buildJsEnvHeader,
+  buildPyEnvHeader,
   type PersistEnvEntry
 } from './agent-source';
 
@@ -34,12 +32,22 @@ const HEAD_EXTRACT_BYTES = 16 * 1024;
 /**
  * 读取远端原主文件头部并提取历史部署注入的 KMODE/KSTORE 环境变量条目。
  * 供热升级弹窗预览/编辑（展示解析结果）与执行器自动兜底共用；失败直接抛错，由调用方决定提示与兜底。
- * 走 dlEnc:false 裸流：x-dl-enc 不在任何已部署 agent 的 CORS 白名单里（0.5.7→最新），带它预检必挂；
- * 裸流下载 0.5.7 起契约一致（POST {path} → octet-stream），全版本兼容。
+ * 双通道：① downloadFile 裸流（dlEnc:false——x-dl-enc 不在 0.5.7→最新 agent 的 CORS 白名单，带它预检必挂）；
+ * ② 失败回退 catFile JSON 通道——0.7.0-python 存在 h11 短流 bug（热升级覆盖写入原地截断文件，
+ * FileResponse 声明的 Content-Length 交付不足 → IncompleteRead；经中转呈 Cloudflare 520、浏览器呈
+ * Failed to fetch，0.7.1 已修），大文件/截断场景 cat 更稳；cat 上限 1MiB ≥ 16KB 提取窗口，足够。
  */
-export async function readRemotePersistEntries(client: AgentClient, primaryFile: string): Promise<PersistEnvEntry[]> {
-  const { blob } = await client.downloadFile(primaryFile, { dlEnc: false });
-  const head = await blob.slice(0, HEAD_EXTRACT_BYTES).text();
+export async function readRemotePersistEntries(client: AgentClient, primaryFile: string, signal?: AbortSignal): Promise<PersistEnvEntry[]> {
+  let head: string;
+  try {
+    const { blob } = await client.downloadFile(primaryFile, { dlEnc: false, signal });
+    head = await blob.slice(0, HEAD_EXTRACT_BYTES).text();
+  } catch (dlErr) {
+    // 回退限制：主文件大于 1MiB 时 cat 会 413/报错——此时下载通道若失败则如实上抛原始错误
+    const cat = await client.catFile(primaryFile).catch(() => { throw dlErr; });
+    if (cat.status !== 'ok' || !cat.content) throw dlErr;
+    head = cat.content.slice(0, HEAD_EXTRACT_BYTES);
+  }
   return extractPersistEnvEntries(head);
 }
 
@@ -106,6 +114,18 @@ export async function executeAgentUpdate(
   // 🔁 原端点配置保留（仅 Node/Python 文件头注入轨道）：优先用热升级面板编辑后的变量集
   //    （面板未传——旧调用方或弹窗读取失败——时回退自动提取远端原文件头）
   const headerInjectTrack = agentType === 'nodejs' || agentType === 'python';
+  // 🔑 ECDSA 注入值统一归一为 33 字节压缩点 Base64 短格式（与方式二/三/四、Go/Java .env 一致），
+  //    无法归一（如误把私钥当公钥）时中止——不能升级出一个缺公钥、起不来的 agent。
+  //    ⚠️ 动态加载 generate_key：@noble/curves 不应打进首屏，仅热升级时按需拉取
+  let pubkeyEntries: PersistEnvEntry[] = [];
+  if (headerInjectTrack) {
+    const { ecdsaToShortPubkeyB64 } = await import('./generate_key');
+    const ecdsaShort = ecdsaToShortPubkeyB64(ecdsaPublicKey);
+    if (!ecdsaShort) {
+      throw new Error('更新中止：ECDSA 公钥无法解析为 33 字节压缩 Base64 短格式，请先在设置中重新生成或填写公钥');
+    }
+    pubkeyEntries = buildPubkeyEnvEntries(ecdsaShort, eciesPublicKey);
+  }
   const persistEntries = !headerInjectTrack
     ? []
     : options.persistEntries !== undefined
@@ -113,8 +133,8 @@ export async function executeAgentUpdate(
       : await readPrevPersistEntries(client, options.primaryFile, onStatusChange);
   if (headerInjectTrack && options.persistEntries !== undefined) {
     onStatusChange?.(persistEntries.length
-      ? `按升级面板配置写入 ${persistEntries.length} 项环境变量（${persistEntries.map(e => e.key).join(' / ')}）`
-      : '升级面板未保留任何注入变量，跳过文件头注入');
+      ? `公钥与 ${persistEntries.length} 项环境变量将写入文件头（${persistEntries.map(e => e.key).join(' / ')}）`
+      : '公钥将写入文件头；升级面板未保留 KMODE/KSTORE 变量');
   }
   switch (agentType) {
     case 'nodejs': {
@@ -126,11 +146,12 @@ export async function executeAgentUpdate(
       let jsContent = await jsRes.text();
       const pkgContent = await pkgRes.text();
 
-      jsContent = jsContent.replace(JS_PLACEHOLDER_REGEX.ECDSA, JSON.stringify(ecdsaPublicKey));
-      jsContent = jsContent.replace(JS_PLACEHOLDER_REGEX.ECIES, JSON.stringify(eciesPublicKey));
-
-      // 🔁 原端点配置保留：把 KMODE/KSTORE 环境变量写回新版本文件头（升级面板编辑值或自动提取）
-      const jsInjected = buildJsKmodeContent(persistEntries, jsContent);
+      // 🔑 公钥与 KMODE/KSTORE 统一走文件头环境变量注入（与下载定制包同一实现）：
+      //    混淆只改标识符/字符串形态，文件头位置恒定，无需匹配源码占位符
+      const jsInjected = buildJsEnvHeader([
+        ...pubkeyEntries,
+        ...persistEntries
+      ], jsContent);
       if (jsInjected) jsContent = jsInjected;
 
       const jsBlob = new Blob([jsContent], { type: 'text/javascript' });
@@ -157,14 +178,11 @@ export async function executeAgentUpdate(
       let pyContent = await pyRes.text();
       const reqContent = await reqRes.text();
 
-      const unicodeEcdsa = toPythonUnicodeEscape(ecdsaPublicKey);
-      const unicodeEcies = toPythonUnicodeEscape(eciesPublicKey);
-      
-      pyContent = pyContent.replace(PY_PLACEHOLDER_REGEX.ECDSA, `or codecs.decode('${unicodeEcdsa}', 'unicode_escape')`);
-      pyContent = pyContent.replace(PY_PLACEHOLDER_REGEX.ECIES, `or codecs.decode('${unicodeEcies}', 'unicode_escape')`);
-
-      // 🔁 原端点配置保留：把 KMODE/KSTORE 环境变量写回新版本文件头（升级面板编辑值或自动提取）
-      const pyInjected = buildPyKmodePrefix(persistEntries, pyContent);
+      // 🔑 同 Node.js：公钥与 KMODE/KSTORE 经文件头 os.environ 注入（下载定制包同一实现）
+      const pyInjected = buildPyEnvHeader([
+        ...pubkeyEntries,
+        ...persistEntries
+      ], pyContent);
       if (pyInjected) pyContent = pyInjected;
 
       const pyBlob = new Blob([pyContent], { type: 'text/x-python' });

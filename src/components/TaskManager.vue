@@ -12,7 +12,9 @@ import {
   removeCronTask as removeCronEntry,
   removeOnetimeTask,
   restampEditedTask,
+  isOnetimeLifecycleLockError,
   mergeNodeTasks,
+  onetimeLifecycleLockNotice,
   stripTaskMetaLine,
   TASK_MERGE_AGENT_VERSION,
   updateOnetimeTask,
@@ -57,7 +59,8 @@ const isOffline = ref(false)
 const loadError = ref<string | null>(null)
 
 // 🔁 本地任务改动待同步标记（持久化在节点对象上，刷新页面不丢）：
-// 离线期间收下的增删改在此期间持续显示提示，推送成功后由 loadAllData 消除
+// 离线期间收下的增删改、以及旧版 Java 生命周期闩锁拒绝的热更新在此期间持续显示提示，
+// 推送成功后由 loadAllData 消除
 const hasPendingTasks = computed(() => !!props.node.tasksPendingSync)
 
 // ------ 💡 新增：日志展开/收起状态管理 ------
@@ -243,23 +246,35 @@ async function loadAllData() {
     //    本地待同步改动优先于远端——即使远端已有任务清单，也不能让它把本地
     //    尚未上送的新增/删除冲掉；推送失败则保留标记，下次打开/刷新再试。
     if (props.node.tasksPendingSync) {
+      // 🚧 启动/定时分表回灌：旧版 Java（<0.7.2）会用 400 生命周期闩锁拒绝启动任务表，
+      //    节点仍在线——不能让它连累定时任务回灌或把整页判成离线。
+      let onetimePushed = true
+      let onetimeEcho: string[] | null = null
       try {
-        const [resOt, resCt] = await Promise.all([
-          client.value.setOneTimeTasks(onetimeTasks.value),
-          client.value.setCronTasks(cronTasks.value)
-        ])
-        onetimeTasks.value = resOt.tasks || onetimeTasks.value
-        cronTasks.value = resCt.tasks || cronTasks.value
-        updateNode(props.node.id, {
-          onetimeTasks: onetimeTasks.value,
-          cronTasks: cronTasks.value,
-          tasksPendingSync: false
-        })
-        showToast('离线期间的任务修改已同步至主机', 'success')
+        const resOt = await client.value.setOneTimeTasks(onetimeTasks.value)
+        onetimeEcho = resOt.tasks || onetimeTasks.value
       } catch (pushErr: any) {
-        console.error('待同步任务推送失败:', pushErr)
-        showToast(`离线期间的任务修改推送失败，已保留待同步标记: ${pushErr?.message || pushErr}`, 'error')
+        if (!isOnetimeLifecycleLockError(pushErr)) {
+          console.error('待同步任务推送失败:', pushErr)
+          showToast(`离线期间的任务修改推送失败，已保留待同步标记: ${pushErr?.message || pushErr}`, 'error')
+          throw pushErr
+        }
+        onetimePushed = false
+        console.warn('待同步启动任务被旧版 Java 生命周期闩锁拒绝（节点在线，保留待同步标记）:', pushErr)
+        showToast(onetimeLifecycleLockNotice('待同步任务暂未下发：'), 'info', 6000)
       }
+      const resCt = await client.value.setCronTasks(cronTasks.value)
+      cronTasks.value = resCt.tasks || cronTasks.value
+      if (onetimePushed) onetimeTasks.value = onetimeEcho || onetimeTasks.value
+      updateNode(props.node.id, onetimePushed ? {
+        onetimeTasks: onetimeTasks.value,
+        cronTasks: cronTasks.value,
+        tasksPendingSync: false
+      } : {
+        cronTasks: cronTasks.value,
+        tasksPendingSync: true
+      })
+      if (onetimePushed) showToast('离线期间的任务修改已同步至主机', 'success')
     } else if (isVersionAtLeast(props.node.baseinfo?.version, TASK_MERGE_AGENT_VERSION)) {
       // 🔀 agent 0.6.2 任务元数据行契约：ID 感知双向合并（远端独有条目采纳回镜像、本地独有下发、
       //    同任务按修改时间戳裁决、停用仓库拦截并从节点剔除；远端为空+本地非空自然并入=回灌）。
@@ -274,12 +289,18 @@ async function loadAllData() {
       })
       let otPushOk = true
       let ctPushOk = true
+      let otLocked = false
       if (m.nodeOnetimeChanged) {
         try {
           await client.value.setOneTimeTasks(m.onetime)
         } catch (pushErr: any) {
           otPushOk = false
-          console.warn('启动任务合并结果推送失败:', pushErr)
+          if (isOnetimeLifecycleLockError(pushErr)) {
+            otLocked = true
+            console.warn('启动任务合并结果被旧版 Java 生命周期闩锁拒绝（节点在线，保留本地待同步）:', pushErr)
+          } else {
+            console.warn('启动任务合并结果推送失败:', pushErr)
+          }
         }
       }
       if (m.nodeCronChanged) {
@@ -293,6 +314,12 @@ async function loadAllData() {
       const patch: Partial<AgentNode> = {}
       if (m.mirrorOnetimeChanged && (!m.nodeOnetimeChanged || otPushOk)) patch.onetimeTasks = m.onetime
       if (m.mirrorCronChanged && (!m.nodeCronChanged || ctPushOk)) patch.cronTasks = m.cron
+      // 🚧 闩锁拒绝时节点表未更新，但本地合并结果就是用户的最新意图：落镜像并置待同步，
+      //    代理升级/节点重启后由后台维护整表推送，绝不因 400 丢掉本地修改。
+      if (otLocked) {
+        patch.onetimeTasks = m.onetime
+        patch.tasksPendingSync = true
+      }
       if (Object.keys(patch).length > 0) updateNode(props.node.id, patch)
       onetimeTasks.value = m.onetime
       cronTasks.value = m.cron
@@ -304,6 +331,7 @@ async function loadAllData() {
         if (m.stats.conflicts) parts.push(`冲突按修改时间裁决 ${m.stats.conflicts} 条`)
         showToast(`任务对账：${parts.join('，')}`, 'info')
       }
+      if (otLocked) showToast(onetimeLifecycleLockNotice(), 'info', 6000)
     } else if (!isRemoteEmpty) {
       // 🚪 防复活：与停用仓库命中（启动=脚本原文全等；定时=expr+脚本全等）的远端条目
       //    不写回启用表，并把剔除后的启用清单整表推回节点（本页刷新 = 面板为准对账），
@@ -318,17 +346,36 @@ async function loadAllData() {
         for (const [e, script] of Object.entries(remoteCron)) {
           if (!suppressedCtKeys.includes(e)) cleanCt[e] = script
         }
+        let cleanLocked = false
+        let cleanErr: any = null
         try {
-          await Promise.all([client.value.setOneTimeTasks(cleanOt), client.value.setCronTasks(cleanCt)])
-          showToast(`已剔除 ${suppressedOt.length + suppressedCtKeys.length} 个「已停用任务」在节点上的重现（保持停用）`, 'info')
+          await client.value.setOneTimeTasks(cleanOt)
         } catch (pushErr: any) {
-          showToast(`停用任务剔除推送失败: ${pushErr?.message || pushErr}`, 'error')
+          if (isOnetimeLifecycleLockError(pushErr)) {
+            cleanLocked = true
+            console.warn('停用任务剔除被旧版 Java 生命周期闩锁拒绝（节点在线，保留待同步）:', pushErr)
+          } else {
+            cleanErr = pushErr
+          }
+        }
+        try {
+          await client.value.setCronTasks(cleanCt)
+        } catch (pushErr: any) {
+          cleanErr = pushErr
+        }
+        if (cleanErr) {
+          showToast(`停用任务剔除推送失败: ${cleanErr?.message || cleanErr}`, 'error')
+        } else if (cleanLocked) {
+          showToast(onetimeLifecycleLockNotice('停用任务剔除暂未下发：'), 'info', 6000)
+        } else {
+          showToast(`已剔除 ${suppressedOt.length + suppressedCtKeys.length} 个「已停用任务」在节点上的重现（保持停用）`, 'info')
         }
         onetimeTasks.value = cleanOt
         cronTasks.value = cleanCt
         updateNode(props.node.id, {
           onetimeTasks: cleanOt,
-          cronTasks: cleanCt
+          cronTasks: cleanCt,
+          ...(cleanLocked ? { tasksPendingSync: true } : {})
         })
       } else {
         onetimeTasks.value = remoteOnetime
@@ -371,7 +418,8 @@ async function loadAllData() {
  * 统一写盘：与全局任务中心同一套语义。
  *  - 主机在线：推送成功 → 回写镜像并清待同步标记
  *  - 主机离线/推送失败：本地收下 + 标记待同步，上线后由 loadAllData 自动推送
- * 注意返回值：离线时也返回 true（改动已被收下），仅用于让调用方决定提示文案。
+ *  - 旧版 Java（<0.7.2）生命周期闩锁：节点在线但拒绝热更新，同样本地收下 + 待同步，
+ *    提示升级代理而不是误报「主机离线」
  */
 async function applyOnetimeTasks(tasks: string[], successMsg: string) {
   onetimeTasks.value = tasks
@@ -384,6 +432,14 @@ async function applyOnetimeTasks(tasks: string[], successMsg: string) {
       await loadAllData()
       return
     } catch (err: any) {
+      if (isOnetimeLifecycleLockError(err)) {
+        // 🚧 旧版 Java（<0.7.2）生命周期闩锁：节点在线，任务表无法热更新（不是离线）。
+        //    本地收下并保留待同步标记，代理升级后由后台维护自动推送。
+        console.warn('启动任务被旧版 Java 生命周期闩锁拒绝（节点在线，保留本地并标记待同步）:', err)
+        updateNode(props.node.id, { onetimeTasks: tasks, tasksPendingSync: true })
+        showToast(onetimeLifecycleLockNotice(), 'info', 6000)
+        return
+      }
       console.warn('启动任务推送主机失败，已收下并标记待同步:', err)
     }
   }
@@ -634,7 +690,7 @@ async function refresh() {
               <span>{{ node.name }} - 任务管理</span>
             </div>
             <div class="tm-status" data-ai-id="ai-taskmanager-status">
-              <span v-if="hasPendingTasks" class="badge pending" title="离线期间的任务修改已保存在本地，主机上线后自动推送">⏳ 待同步修改</span>
+              <span v-if="hasPendingTasks" class="badge pending" title="任务修改尚未下发节点（主机离线或节点代理不支持热更新），已保存在本地并会自动重试">⏳ 待同步修改</span>
               <span v-if="isOffline" class="badge inactive">📴 离线 · 本地缓存</span>
               <span v-else-if="taskStatus?.cron?.active" class="badge active">⚡ 定时器运行中</span>
               <span v-else-if="taskStatus" class="badge inactive">⏸️ 定时器已停止</span>

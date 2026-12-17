@@ -438,3 +438,36 @@ export function mergeNodeTasks(input: {
     },
   }
 }
+
+// ==================== 🚧 旧版 Java 启动任务生命周期闩锁 ====================
+// Java / Java11 < 0.7.2 在生命周期首跑（启动恢复执行或首次非空 POST）后会拒绝对
+// POST /api/task/onetime 的任何后续写入：
+//   400 {"status":"error","message":"Onetime tasks have already been executed in this lifecycle."}
+// （并发兜底文案为 "Onetime tasks can only be executed once per lifecycle."）
+// 连接本身是通的（GET 等接口全部正常），只是任务表不会落到节点；本生命周期内重试永远不会成功，
+// 0.7.2 起五端已统一移除该闩锁（docs/API.MD 7.1.5）。
+// 调用方必须把它与「节点离线/网络失败」区分：保留本地镜像与待同步标记、提示升级代理即可，
+// 不要套用离线文案，也不要因此丢弃会话缓存重连。
+export const ONETIME_LIFECYCLE_LOCK_AGENT_VERSION = '0.7.2'
+
+const ONETIME_LIFECYCLE_LOCK_RE =
+  /onetime tasks (?:have )?already been executed|onetime tasks can only be executed once per lifecycle/i
+
+/** 是否为旧版 Java 代理的 onetime 生命周期闩锁拒绝（HTTP 400 + 固定文案）——不是离线 */
+export function isOnetimeLifecycleLockError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const e = err as { statusCode?: unknown; message?: unknown; data?: unknown }
+  if (typeof e.statusCode === 'number' && e.statusCode !== 400) return false
+  const texts: unknown[] = [e.message]
+  if (typeof e.data === 'string') texts.push(e.data)
+  else if (e.data && typeof e.data === 'object') {
+    const record = e.data as Record<string, unknown>
+    texts.push(record.message, record.error)
+  }
+  return texts.some(text => typeof text === 'string' && ONETIME_LIFECYCLE_LOCK_RE.test(text))
+}
+
+/** 统一的闩锁提示文案（节点在线，仅旧版 Java 代理暂不接受任务表热更新） */
+export function onetimeLifecycleLockNotice(prefix = ''): string {
+  return `${prefix}节点在线，但 Java/Java11 代理 < 0.7.2 已在本生命周期执行过启动任务，任务表暂不支持热更新；修改已保留在本地，升级代理到 0.7.2+ 后自动下发`
+}

@@ -17,7 +17,7 @@ import {
   setCustomAssetReadGate, clearCustomAssetReadGate,
 } from '../lib/ai/executor';
 import {
-  chat, chatStream, probeToolsSupport, extractPlan,
+  chat, chatStream, probeToolsSupport, readCachedToolsSupport, extractPlan,
   type AiChatMessage as LlmMessage, type AiToolCall,
 } from '../lib/ai/llm';
 import { AI_TOOLS, describeTool, MUTATION_TOOLS, CONTENT_READ_TOOLS, observCap, ASSET_PROBE_TOOL, toolTimeoutMs } from '../lib/ai/tools';
@@ -466,6 +466,7 @@ async function send() {
   try {
     // 协议探测也属于本次任务，所有协议和提前返回统一在 finally 清理读取闸门。
     const cfg = loadAiConfig()!;
+    protocolMode.value = 'checking';
     const toolsMode = await probeToolsSupport({ baseURL: cfg.baseURL, model: cfg.model, apiKey: cfg.apiKey, requestMode: cfg.requestMode }, taskAbortCtrl.signal);
     protocolMode.value = toolsMode ? 'tools' : 'compat';
     if (!toolsMode) {
@@ -720,12 +721,20 @@ async function judgeAndMaybeFix(text: string, runs: ToolRunRecord[], messages: L
 // ---- 配置弹窗 ----
 const showConfig = ref(false);
 const draft = reactive<AiConfig>({ baseURL: '', apiKey: '', model: '', requestMode: 'auto' });
-/** 当前协议模式：tools=原生函数调用 / compat=JSON 计划（探测后更新） */
-const protocolMode = ref<'tools' | 'compat' | 'checking'>('checking');
+/** 当前协议模式：tools=原生函数调用 / compat=JSON 计划 / checking=正在探测 / unknown=尚未探测 */
+const protocolMode = ref<'tools' | 'compat' | 'checking' | 'unknown'>('unknown');
+
+/** 用当前配置的探测缓存刷新展示状态；无缓存时显示"未检测"，避免把未探测误报成检测中 */
+function refreshProtocolMode(cfg: AiConfig | null) {
+  if (!cfg) { protocolMode.value = 'unknown'; return; }
+  const cached = readCachedToolsSupport(cfg.baseURL, cfg.model);
+  protocolMode.value = cached === null ? 'unknown' : cached ? 'tools' : 'compat';
+}
 
 function openConfig() {
   const cfg = loadAiConfig();
   if (cfg) Object.assign(draft, cfg);
+  refreshProtocolMode(cfg);
   showConfig.value = true;
 }
 
@@ -740,6 +749,7 @@ function saveConfig() {
     model: draft.model.trim(),
     requestMode: draft.requestMode,
   });
+  refreshProtocolMode(loadAiConfig());
   showConfig.value = false;
   showToast('AI 助手配置已保存', 'success');
   if (!expanded.value) expand();
@@ -868,7 +878,7 @@ function saveConfig() {
           </select>
         </div>
         <p class="ai-cfg-hint">
-          协议模式：<strong>{{ protocolMode === 'tools' ? '原生函数调用' : protocolMode === 'compat' ? '兼容模式（JSON 计划）' : '检测中…' }}</strong>——支持工具调用的模型可执行更复杂任务，不支持时自动降级。
+          协议模式：<strong>{{ protocolMode === 'tools' ? '原生函数调用' : protocolMode === 'compat' ? '兼容模式（JSON 计划）' : protocolMode === 'checking' ? '检测中…' : '未检测（发送消息时自动探测）' }}</strong>——支持工具调用的模型可执行更复杂任务，不支持时自动降级。
           DeepSeek / Kimi / GLM / OpenAI 官方接口浏览器可直连；若你的端点不允许跨域，在「设置 → 通用设置」配置中转站点池后选择自动/强制中转即可。
           Key 明文保存在本机浏览器（与面板私钥同级存储），建议使用限额 Key。
         </p>

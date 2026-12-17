@@ -1,6 +1,6 @@
 // src/lib/agent-source.ts
 // 📦 Agent 源码分发统一模块：仓库常量、最新 release tag 拉取、
-//    密钥占位符正则与 Python Unicode 转义，全项目唯一实现
+//    公钥/环境变量文件头注入，全项目唯一实现
 //    （原先在 AgentDownload.vue / update.ts / AiPrompt.vue 三处各有一份）
 
 /** Agent 仓库（GitHub） */
@@ -83,36 +83,46 @@ export function applyAccelerator(rawUrl: string, acc: Pick<GhAccelerator, 'kind'
   return `${base}/${rawUrl}`;
 }
 
-// ============ 占位符正则定义（像素级对齐 Agent 源码的占位符特征） ============
+// ============ 公钥注入（文件头环境变量，不依赖混淆后的源码文本） ============
+//
+// 为什么不再匹配占位符：js 经 javascript-obfuscator（标识符改名 + 字符串数组 base64）、
+// py 经 tools/obfuscator.py（所有字符串转 codecs.decode('\uXXXX', 'unicode_escape')），
+// 源码表面形态会随混淆器版本/配置变化；而 js/py 的配置读取链均为
+// 「环境变量 → keys/ 文件 → 默认值」，在文件头写入环境变量即可命中最高优先级，
+// 位置恒定（shebang 之后 / 文件顶部），与混淆结果完全解耦。
 
-// Python 端的 Unicode 替换正则
-export const PY_PLACEHOLDER_REGEX = {
-  ECDSA: /or codecs\.decode\('\\\\u0045\\\\u0043\\\\u0044\\\\u0053\\\\u0041\\\\u516c\\\\u94a5\\\\u5185\\\\u5bb9', 'unicode_escape'\)/g,
-  ECIES: /or codecs\.decode\('\\\\u0045\\\\u0043\\\\u0049\\\\u0045\\\\u0053\\\\u516c\\\\u94a5\\\\u5185\\\\u5bb9', 'unicode_escape'\)/g,
+/** 注入条目（公钥、KMODE、KSTORE 共用） */
+export type PersistEnvEntry = { key: string; value: string };
+
+/** 公钥环境变量键：五端统一读取名 */
+export const PUBKEY_ENV_KEYS = {
+  ECDSA: 'ECDSA_PUBKEY',
+  ECIES: 'ECIES_PUBKEY'
 } as const;
 
-// Node.js 端的纯文本替换正则
-export const JS_PLACEHOLDER_REGEX = {
-  ECDSA: /["']ECDSA公钥内容["']/g,
-  ECIES: /["']ECIES公钥内容["']/g,
-} as const;
-
-/** Python 公钥注入用 Unicode 编码函数 */
-export function toPythonUnicodeEscape(str: string): string {
-  return str.split('').map(char => {
-    const code = char.charCodeAt(0);
-    return '\\\\u' + code.toString(16).padStart(4, '0');
-  }).join('');
+/**
+ * 构造公钥注入条目（与 KMODE/KSTORE 条目合并后交给文件头注入器）。
+ * 调用方须传入已归一化的 ECDSA 33 字节压缩点 Base64 短格式（见 generate_key.ts 的
+ * ecdsaToShortPubkeyB64；与方式二/三/四、Go/Java .env 完全一致），这里不再写 PEM。
+ * 空值省略对应条目，避免写入空环境变量反而压掉 agent 的 keys/ 文件回退链。
+ */
+export function buildPubkeyEnvEntries(ecdsaShortB64: string, eciesPublicKey: string): PersistEnvEntry[] {
+  const ecdsa = (ecdsaShortB64 || '').trim();
+  const ecies = (eciesPublicKey || '').trim();
+  const entries: PersistEnvEntry[] = [];
+  if (ecdsa) entries.push({ key: PUBKEY_ENV_KEYS.ECDSA, value: ecdsa });
+  if (ecies) entries.push({ key: PUBKEY_ENV_KEYS.ECIES, value: ecies });
+  return entries;
 }
 
 // ============ KMODE+KSTORE 环境变量注入/提取（部署定制包与热升级共用） ============
 
-/** KMODE+KSTORE 注入条目（部署时由 kmodeEnvEntries + kstoreEnvEntries 合并而来） */
-export type PersistEnvEntry = { key: string; value: string };
-
 /** 注入集涉及的键白名单：提取原文件头时按此过滤，agent 体内对同名键的读写不会命中完整行格式
- *  （KMODE 家族含 0.6.6 新增的 KMODE=3 hub 三键：KHUB/KNAME/KHUB_PORTS——KNAME 与模式2 shz.al 共用） */
-export const PERSIST_ENV_KEYS: readonly string[] = ['KMODE', 'KPATH', 'KNAME', 'KNAME_KEY', 'KHUB', 'KHUB_PORTS', 'KSTORE_KEY', 'KSTORE'];
+ *  （KMODE 家族含 KMODE=3 hub 键：KHUB/KNAME/KHUB_PORTS/KHUB_GROUP——KNAME 与模式2 shz.al 共用，
+ *   KHUB_GROUP 为 agent 0.6.10 起的 hub 注册节点分组）。
+ *  公钥键（ECDSA_PUBKEY/ECIES_PUBKEY）刻意不在白名单：热升级始终用控制端当前公钥重新注入，
+ *  避免旧公钥被原样保留导致换钥后节点失联。 */
+export const PERSIST_ENV_KEYS: readonly string[] = ['KMODE', 'KPATH', 'KNAME', 'KNAME_KEY', 'KHUB', 'KHUB_PORTS', 'KHUB_GROUP', 'KSTORE_KEY', 'KSTORE'];
 
 /** KSTORE_KEY 校验：64 位 hex 或解码后恰 32 字节的 std base64（口径对齐 agent 端，fail-closed） */
 export function isValidKstoreKey(v: string): boolean {
@@ -156,8 +166,8 @@ export function extractPersistEnvEntries(headerText: string): PersistEnvEntry[] 
 
 // Node.js 文件头前置（shebang 必须在第 1 行，环境变量需在混淆代码执行前写入）。
 // 注意返回的是完整替换内容，不是前缀；entries 为空返回 ''，调用方据此跳过注入。
-// 注入条目为 KMODE+KSTORE 合并集，js 端 KSTORE 与 KMODE 均读 process.env
-export function buildJsKmodeContent(entries: PersistEnvEntry[], scriptContent: string): string {
+// 注入条目为 公钥 + KMODE + KSTORE 合并集：三者均经 process.env 读取，位置与混淆结果无关
+export function buildJsEnvHeader(entries: PersistEnvEntry[], scriptContent: string): string {
   if (!entries.length) return '';
   const shebang = '#!/usr/bin/env node';
   let body = scriptContent.replace(new RegExp('^' + shebang + '[^\\S\\n]*\\n?'), '');
@@ -168,8 +178,8 @@ export function buildJsKmodeContent(entries: PersistEnvEntry[], scriptContent: s
   return shebang + '\n' + block + body;
 }
 
-// Python 文件头前置；若源码以 shebang 开头则插到第一行之后（条目口径同上：KMODE+KSTORE 合并集）
-export function buildPyKmodePrefix(entries: PersistEnvEntry[], scriptContent: string): string {
+// Python 文件头前置；若源码以 shebang 开头则插到第一行之后（条目口径同上：公钥 + KMODE + KSTORE）
+export function buildPyEnvHeader(entries: PersistEnvEntry[], scriptContent: string): string {
   if (!entries.length) return '';
   const block = [
     'import os as _os',

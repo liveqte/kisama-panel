@@ -11,12 +11,14 @@ import { AgentClient, statusPageNodeSummary } from '../lib/agent-client'; //
 import { readProxyConfig, probeDomains } from '../lib/proxy-health'; //
 import { useConfirm } from '../composables/useConfirm';
 // ☁️ 状态页推送节点名单统一取自 useNodes（单一数据源）
-import { useNodes } from '../composables/useNodes';
+// 📊 监测面板关联地址同源：useNodes 持唯一状态（顶栏入口直接消费），本页只持表单草稿与校验提示
+import { useNodes, normalizeStatusBoardUrl, deriveStatusBoardUrl } from '../composables/useNodes';
 import { useToast } from '../composables/useToast';
 // ⚙️ 后台轮询可调参数（三循环开关+周期的开机读取与保存应用）
 import { taskDaemon, type PollPrefs } from '../lib/task-daemon';
 const { showToast } = useToast();
 const { confirmDialog } = useConfirm();
+const { statusBoardUrl, saveStatusBoardUrl } = useNodes();
 
 const props = defineProps<{
   visible: boolean;
@@ -67,6 +69,23 @@ const statusPageEnabled = ref(false); //
 const statusPageUrl = ref(''); //
 const statusPageToken = ref(''); //
 const statusPageSyncStatus = ref<'idle' | 'syncing' | 'success' | 'error'>('idle'); //
+
+// ---- 📊 监测面板（Kisama Infrastructure Status Board）关联地址草稿 ----
+const statusBoardInput = ref(''); //
+const statusBoardError = ref(''); //
+// 留空时的默认地址：跟随表单里的接收端 PHP URL 实时推导（同目录 index.html），仅用于占位/提示预览
+const statusBoardDefaultPreview = computed(() => deriveStatusBoardUrl(statusPageUrl.value));
+// 输入框悬停说明：自定义/默认回退/无有效接收端三种状态的说明全部收进 title，输入框下方不再常驻提示文字
+const statusBoardInputTitle = computed(() => {
+  const base = '顶栏右上角「📊 监测面板」入口的访问地址（新页签打开）；仅支持 http / https 地址，省略协议按 https 补全。';
+  if (statusBoardInput.value.trim()) {
+    return `当前使用自定义地址；留空保存将回退为接收端 PHP URL 同目录的 index.html。\n${base}`;
+  }
+  if (statusBoardDefaultPreview.value) {
+    return `留空默认使用接收端 PHP URL 同目录的 index.html：${statusBoardDefaultPreview.value}\n${base}`;
+  }
+  return `留空且无有效接收端 PHP URL 时不显示顶栏入口；填写有效的接收端 URL 后默认打开其同目录的 index.html。\n${base}`;
+});
 
 // ---- ⚙️ 节点在线探测轮询（开关+周期；任务维护在任务中心页脚、云同步在 WebDAV 登录弹窗配调） ----
 // 初始值从 daemon 单例读取（其 start() 前已与 localStorage 对账）；开门时保存一次即生效
@@ -186,6 +205,9 @@ watch(() => props.visible, (val) => { //
     statusPageSyncStatus.value = 'idle'; //
     // ⚙️ 读取后台轮询可调参数（daemon 单例已在启动时与 localStorage 对账）
     hydratePollPrefs();
+    // 📊 监测面板关联地址草稿：回显当前已生效值
+    statusBoardInput.value = statusBoardUrl.value;
+    statusBoardError.value = '';
   } //
 }); //
 
@@ -260,6 +282,15 @@ const handleSaveSettings = () => { //
     return; // 刚性熔断，直接返回
   }
 
+  // 🔗 监测面板地址门禁：填了但归一化不出合法 http(s) 地址时拦下保存并回显，
+  // 避免静默丢弃用户输入（留空 = 默认回退接收端 PHP URL 同目录 index.html；省略协议的合法地址保存时按 https 补全）
+  if (statusBoardInput.value.trim() && !normalizeStatusBoardUrl(statusBoardInput.value)) {
+    statusBoardError.value = '地址无效：需为 http:// 或 https:// 的完整地址（省略协议将按 https 补全）';
+    activeTab.value = 'general';
+    showToast('🚫 监测面板地址无效：仅支持 http:// 或 https:// 地址', 'error');
+    return;
+  }
+
   // 走到这里，说明全部站点的状态都尘埃落定了（要么 available，要么 unavailable）
   const activeHealthyDomains = proxyDomains.value.filter(
     domain => domainStatuses.value[domain] === 'available'
@@ -280,6 +311,9 @@ const handleSaveSettings = () => { //
     url: statusPageUrl.value.trim(), //
     token: statusPageToken.value.trim() //
   })); //
+
+  // 2.6 🔗 监测面板关联地址落盘（归一化；空值＝回退接收端 PHP URL 同目录 index.html，两者皆空才移除入口）
+  saveStatusBoardUrl(statusBoardInput.value, statusPageUrl.value.trim());
 
   // 2.5 ⚙️ 应用「节点在线探测轮询」开关与周期：task-daemon 负责钳制/落盘/重启
   // 受影响循环并即时生效；键为设备本地运行态（不随备份漫游），不触发云同步。
@@ -493,7 +527,7 @@ watch(() => globalForm.value.eciesPrivateKey, (newVal) => {
 
             <hr class="divider" />
             <div class="form-section">
-              <h4>📊 全局状态监控页面发布设置</h4>
+              <h4 title="配置节点资产状态监控发布，以及顶栏右上角「📊 监测面板」返回入口（监测面板地址留空时默认使用接收端 PHP URL 同目录的 index.html）">📊 全局状态监控页面发布设置</h4>
               <div class="form-group checkbox-group" style="background:var(--card); padding:12px 14px; border-radius:12px; border:1px solid var(--border)">
                 <label class="checkbox-label" style="display:flex; align-items:center; gap:10px; cursor:pointer;" title="启用后，可将当前控制端管理的节点资产名录（仅提取 ID、名称和域名）安全推送到外部的 PHP 接收端，用于在公共或私有状态面板上进行无感展示。">
                   <input type="checkbox" v-model="statusPageEnabled" style="width:18px; height:18px; accent-color:var(--primary)" />
@@ -518,6 +552,25 @@ watch(() => globalForm.value.eciesPrivateKey, (newVal) => {
                   </span>
                   <button type="button" class="btn secondary btn-sm" style="border-radius:8px;" :disabled="statusPageSyncStatus === 'syncing' || !statusPageUrl" @click="handleManualStatusUpload">🚀 立即同步</button>
                 </div>
+              </div>
+
+              <div class="form-group" style="margin-top:16px; margin-bottom:0; background:var(--card); padding:12px 14px; border-radius:12px; border:1px solid var(--border)">
+                <label for="setting-status-board-url" style="display:block; font-weight:600; font-size:0.85rem; color:var(--text-soft); margin-bottom:6px;">监测面板地址（可选）</label>
+                <input
+                  id="setting-status-board-url"
+                  v-model="statusBoardInput"
+                  type="text"
+                  inputmode="url"
+                  spellcheck="false"
+                  autocapitalize="off"
+                  data-ai-id="ai-setting-status-board-url"
+                  :class="{ 'input-error': statusBoardError }"
+                  :placeholder="statusBoardDefaultPreview || 'https://status.yourdomain.com/index.html'"
+                  :title="statusBoardInputTitle"
+                  style="width:100%; padding:8px 12px; border:1px solid var(--border); border-radius:8px; background:var(--btn-bg); color:var(--text);"
+                  @input="statusBoardError = ''"
+                />
+                <p v-if="statusBoardError" class="error-message">{{ statusBoardError }}</p>
               </div>
             </div>
 
@@ -625,7 +678,20 @@ watch(() => globalForm.value.eciesPrivateKey, (newVal) => {
 .css-code-editor::-webkit-scrollbar-corner, .script-code-editor::-webkit-scrollbar-corner { background: transparent; }
 .animate-fade { animation: fadeIn 0.25s ease-in-out; }
 @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
-.modal-body { min-height: 320px; }
+/* 📌 非编辑器 tab：弹窗改为纵向 flex，正文区独立滚动，底部「取消 / 保存生效」固定在弹窗下沿不受滚动影响 */
+.modal-content:not(.editor-mode) {
+  display: flex;
+  flex-direction: column;
+  min-height: min(460px, 90vh);
+  max-height: 90vh;
+  overflow: hidden;
+}
+.modal-content:not(.editor-mode) .modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 /* 🔑 密钥页紧凑化：默认（公钥收起）时整页高度收敛，常规窗口高度下不出现滚动条 */
 .keys-pane .grid-form { gap: 12px; }
 .keys-pane .quick-actions { margin-bottom: 10px; }
@@ -634,7 +700,7 @@ watch(() => globalForm.value.eciesPrivateKey, (newVal) => {
 .keys-pane .form-group textarea { min-height: 0; padding: 10px 12px; }
 .keys-pane textarea.key-input { min-height: 84px; }
 .keys-pane textarea.key-input-short { min-height: 54px; }
-.modal-footer { margin-top: 14px; padding-top: 10px; }
+.modal-footer { margin-top: 14px; padding-top: 10px; flex: none; }
 /* 编辑器模式（样式美化/脚本注入 tab）：容器不滚动，编辑器填满剩余高度，滚动全部收敛到 textarea 内部（含横向），杜绝双滚动条 */
 .modal-content.editor-mode { display: flex; flex-direction: column; height: min(82vh, 760px); overflow: hidden; }
 .modal-content.editor-mode .modal-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }

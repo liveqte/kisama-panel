@@ -125,6 +125,48 @@ export async function deriveEcdsaPublicKey(privateKeyPem: string): Promise<strin
 }
 
 /**
+ * 💡 ECDSA P-256 公钥 → 33 字节压缩点 Base64 短格式（agent 0.5.8+ / 方式二/三/四与 Go/Java .env 同款）。
+ * 输入兼容：SPKI PEM / 裸 DER Base64 / 65 字节非压缩点 / 33 字节压缩点 Base64。
+ * 解析失败（非 P-256 公钥、乱码等）返回 ''，由调用方决定跳过注入或报错。
+ * ⚠️ 本模块依赖 @noble/curves：热升级等非 UI 调用方请用动态 import，避免把密码学库打进首屏。
+ */
+export const ecdsaToShortPubkeyB64 = (raw: string | null | undefined): string => {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const b64 = (
+    trimmed.includes('-----BEGIN')
+      ? trimmed.replace(/-----\s*(BEGIN|END)[^-]*-----/g, '')
+      : trimmed
+  ).replace(/\s/g, '');
+  if (!b64 || !/^[A-Za-z0-9+/=]+$/.test(b64)) return '';
+  let bytes: Uint8Array;
+  try {
+    bytes = b64ToBytes(b64);
+  } catch {
+    return '';
+  }
+  const isCompressedPrefix = (b: number | undefined) => b === 0x02 || b === 0x03;
+  try {
+    // 已是短格式：直接规范化 base64 输出
+    if (bytes.length === 33 && isCompressedPrefix(bytes[0])) return bytesToB64(bytes);
+    // SPKI DER / 裸 SEC1：非压缩点（0x04 + X + Y），压缩统一交给 @noble/curves
+    if (bytes.length >= 65 && bytes[bytes.length - 65] === 0x04) {
+      const point = p256.ProjectivePoint.fromHex(bytesToHex(bytes.subarray(bytes.length - 65)));
+      return bytesToB64(point.toRawBytes(true));
+    }
+    // SPKI DER / 裸 SEC1：压缩点（0x02/0x03 + X）
+    if (bytes.length >= 33 && isCompressedPrefix(bytes[bytes.length - 33])) {
+      const point = p256.ProjectivePoint.fromHex(bytesToHex(bytes.subarray(bytes.length - 33)));
+      return bytesToB64(point.toRawBytes(true));
+    }
+  } catch {
+    // 非 P-256 曲线或非法点，交调用方兜底
+  }
+  return '';
+};
+
+/**
  * 💡 从填入的 32 字节 ECIES (secp256k1) Hex 字符串中，安全换算出压缩格式的公钥 Base64
  */
 export async function deriveEciesPublicKey(privateKeyHex: string): Promise<string> {

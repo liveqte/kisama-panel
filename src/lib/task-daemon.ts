@@ -9,7 +9,7 @@ import { withRetry, mapWithConcurrency } from './retry';
 import { runConfigSync } from './configsync';
 import { registerConfigSyncAutoGate } from './config-sync-scheduler';
 import { getNodeBackoff, setNodeBackoff, clearNodeBackoff } from './node-backoff';
-import { mergeCronTables, mergeOnetimeTables, TASK_MERGE_AGENT_VERSION } from './task-tasks';
+import { isOnetimeLifecycleLockError, mergeCronTables, mergeOnetimeTables, TASK_MERGE_AGENT_VERSION } from './task-tasks';
 import { isVersionAtLeast } from './version';
 import type { AgentNode } from '../types';
 
@@ -121,6 +121,8 @@ class TaskDaemon {
   private readonly BACKOFF_MAX_MS = 12 * 60 * 60 * 1000; // 最长退却12小时
   private readonly CLIENT_TTL_MS = 9 * 60 * 1000; // 会话缓存约覆盖两轮维护周期
   private readonly MAX_CONCURRENCY = 4; // 节点并发上限，避免打满浏览器并发连接
+  // 🚧 旧版 Java（<0.7.2）生命周期闩锁告警去重：key = nodeId@version，避免每轮维护刷屏
+  private readonly lifecycleLockWarned = new Set<string>();
 
   // 📐 可调周期的毫秒换算速查（欠账查账门槛 / 逐节点新鲜度门禁 / interval 节拍共源）
   private get taskIntervalMs(): number { return this.prefs.taskIntervalMin * 60_000; }
@@ -548,6 +550,8 @@ class TaskDaemon {
    * 失败视为会话可能过期，丢弃缓存重新握手后立刻重试一轮）。
    *  ① tasksPendingSync（全版本）：面板离线改动绝对优先——整表硬推本地两表，
    *     成功后采纳回显并清标记；失败保留标记下轮重试。这是「离线编辑自动下发」的主路径。
+   *     🚧 旧版 Java <0.7.2 会用 400 生命周期闩锁拒绝启动任务表（节点在线，不是离线）：
+   *     该表保留待同步并只告警一次，定时任务照常下发，不触发丢弃会话/重握手。
    *  ② agent ≥0.6.2（任务元数据行契约）：fetch 双表 → 任务 ID 感知双向合并
    *     （同任务按修改时间戳裁决、不同任务并集、停用仓库拦截）→ 有节点侧内容差异才 POST
    *     对应表、有镜像侧差异才 updateNode（推给节点失败的表不回写镜像，下轮重试）。
@@ -562,17 +566,30 @@ class TaskDaemon {
       const localCt = node.cronTasks || {};
 
       // ① 待同步硬推：离线期间的增删改是最新意图，整表下发（全版本生效）
+      //    🚧 启动/定时分表下发：旧版 Java（<0.7.2）会用 400 生命周期闩锁拒绝启动任务表，
+      //    节点其实在线——不能让它把整轮维护打成「请求失败」而丢弃会话缓存重握手。
       if (node.tasksPendingSync) {
-        const [resOt, resCt] = await Promise.all([
-          client.setOneTimeTasks(localOt),
-          client.setCronTasks(localCt)
-        ]);
-        updateNode(node.id, {
-          onetimeTasks: resOt.tasks || localOt,
-          cronTasks: resCt.tasks || localCt,
-          tasksPendingSync: false
-        });
-        console.log(`✅ [TaskDaemon] 节点 [${node.name}] 待同步任务已整表推送（离线改动上送）`);
+        let onetimeEcho: string[] | null = null;
+        try {
+          const resOt = await client.setOneTimeTasks(localOt);
+          onetimeEcho = resOt.tasks || localOt;
+        } catch (e: any) {
+          if (!isOnetimeLifecycleLockError(e)) throw e;
+          this.warnOnetimeLifecycleLock(node, '待同步启动任务');
+        }
+        const resCt = await client.setCronTasks(localCt);
+        const patch: Partial<AgentNode> = { cronTasks: resCt.tasks || localCt };
+        if (onetimeEcho) {
+          patch.onetimeTasks = onetimeEcho;
+          patch.tasksPendingSync = false;
+          this.clearLifecycleLockWarn(node.id);
+          console.log(`✅ [TaskDaemon] 节点 [${node.name}] 待同步任务已整表推送（离线改动上送）`);
+        } else {
+          // 启动任务仍待同步（代理升级后本分支自动重试）；定时任务已下发成功
+          patch.onetimeTasks = localOt;
+          patch.tasksPendingSync = true;
+        }
+        updateNode(node.id, patch);
         return;
       }
 
@@ -595,12 +612,18 @@ class TaskDaemon {
       let patch: Partial<AgentNode> = {};
       let otPushOk = true;
       let ctPushOk = true;
+      let otLocked = false;
       if (ot?.nodeChanged) {
         try {
           await client.setOneTimeTasks(ot.onetime);
         } catch (e: any) {
           otPushOk = false;
-          console.error(`❌ [TaskDaemon] 节点 [${node.name}] 启动任务合并结果推送失败:`, e?.message || e);
+          if (isOnetimeLifecycleLockError(e)) {
+            otLocked = true;
+            this.warnOnetimeLifecycleLock(node, '合并结果');
+          } else {
+            console.error(`❌ [TaskDaemon] 节点 [${node.name}] 启动任务合并结果推送失败:`, e?.message || e);
+          }
         }
       }
       if (ct?.nodeChanged) {
@@ -614,6 +637,12 @@ class TaskDaemon {
       // 推送成功的表才允许回写镜像（失败的留下轮重试，避免镜像先漂走）
       if (ot?.mirrorChanged && (!ot.nodeChanged || otPushOk)) patch.onetimeTasks = ot.onetime;
       if (ct?.mirrorChanged && (!ct.nodeChanged || ctPushOk)) patch.cronTasks = ct.cron;
+      // 🚧 闩锁拒绝：节点表未更新，但本地合并结果就是最新意图 → 落镜像 + 待同步，
+      //    下一轮走 ① 整表重试；代理升级到 0.7.2+ 后自动推送成功。
+      if (otLocked) {
+        patch.onetimeTasks = ot!.onetime;
+        patch.tasksPendingSync = true;
+      }
       if (Object.keys(patch).length > 0) updateNode(node.id, patch);
 
       const stats = {
@@ -634,15 +663,44 @@ class TaskDaemon {
       const client = await this.getClient(node, globalConfig);
       await reconcile(client);
     } catch (err: any) {
+      // 🚧 旧版 Java 闩锁是「已知业务围栏」，不是连接故障：保留会话，绝不重握手
+      if (isOnetimeLifecycleLockError(err)) {
+        this.warnOnetimeLifecycleLock(node, '任务维护');
+        return;
+      }
       console.warn(`[TaskDaemon] 节点 [${node.name}] 本轮维护失败 (${err?.message || err})，丢弃会话缓存重试...`);
       this.clientCache.delete(node.id);
       try {
         const freshClient = await this.getClient(node, globalConfig);
         await reconcile(freshClient);
       } catch (retryErr: any) {
+        if (isOnetimeLifecycleLockError(retryErr)) {
+          this.warnOnetimeLifecycleLock(node, '任务维护');
+          return;
+        }
         this.clientCache.delete(node.id);
         console.error(`[TaskDaemon] 节点 [${node.name}] 维护请求失败:`, retryErr?.message || retryErr);
       }
+    }
+  }
+
+  /**
+   * 🚧 旧版 Java（<0.7.2）生命周期闩锁：节点在线，但拒绝 POST /api/task/onetime 热更新。
+   * 同一节点+版本只告警一次，避免每轮维护刷屏；升级代理后由 clearLifecycleLockWarn 清账。
+   */
+  private warnOnetimeLifecycleLock(node: AgentNode, scene: string) {
+    const key = `${node.id}@${node.baseinfo?.version || '?'}`;
+    if (this.lifecycleLockWarned.has(key)) return;
+    this.lifecycleLockWarned.add(key);
+    console.warn(
+      `🚧 [TaskDaemon] 节点 [${node.name}] ${scene}未下发：Java/Java11 代理 < 0.7.2 已在本生命周期执行过启动任务，` +
+      '任务表暂不支持热更新（节点在线，非离线）；本地镜像与待同步标记保留，升级代理到 0.7.2+ 后自动推送'
+    );
+  }
+
+  private clearLifecycleLockWarn(nodeId: string) {
+    for (const key of [...this.lifecycleLockWarned]) {
+      if (key.startsWith(`${nodeId}@`)) this.lifecycleLockWarned.delete(key);
     }
   }
 
@@ -655,7 +713,11 @@ class TaskDaemon {
         await client.setOneTimeTasks(localTasks);
         console.log(`✅ [TaskDaemon] 节点 [${node.name}] 启动任务恢复成功！`);
       } catch (e: any) {
-        console.error(`❌ [TaskDaemon] 节点 [${node.name}] 启动任务恢复失败:`, e.message);
+        if (isOnetimeLifecycleLockError(e)) {
+          this.warnOnetimeLifecycleLock(node, '丢失恢复');
+        } else {
+          console.error(`❌ [TaskDaemon] 节点 [${node.name}] 启动任务恢复失败:`, e.message);
+        }
       }
     }
   }

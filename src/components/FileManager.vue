@@ -1169,6 +1169,7 @@ function handleContextAction(action: 'enter' | 'preview' | 'download' | 'rename'
             </div>
           </div>
 
+          <div class="fm-content-wrap">
           <div class="fm-content">
             <table class="file-table">
               <thead>
@@ -1180,9 +1181,9 @@ function handleContextAction(action: 'enter' | 'preview' | 'download' | 'rename'
                       @change="toggleSelectAll"
                     >
                   </th>
-                  <th @click="sortKey = 'name'; sortAsc = !sortAsc" style="width: 60%">名称 {{ sortKey === 'name' ? (sortAsc ? '↑' : '↓') : '' }}</th>
-                  <th @click="sortKey = 'size'; sortAsc = !sortAsc" style="width: 90px">大小</th>
-                  <th @click="sortKey = 'mode'; sortAsc = !sortAsc" style="width: 90px">权限</th>
+                  <th @click="sortKey = 'name'; sortAsc = !sortAsc">名称 {{ sortKey === 'name' ? (sortAsc ? '↑' : '↓') : '' }}</th>
+                  <th @click="sortKey = 'size'; sortAsc = !sortAsc" style="width: 128px">大小</th>
+                  <th @click="sortKey = 'mode'; sortAsc = !sortAsc" style="width: 136px">权限</th>
                   <th>操作</th>
                 </tr>
               </thead>
@@ -1219,9 +1220,16 @@ function handleContextAction(action: 'enter' | 'preview' | 'download' | 'rename'
                 </tr>
               </tbody>
             </table>
-            <div v-if="loading" class="loading-indicator">加载中...</div>
-            <div v-if="archiveBusyText" class="archive-busy-overlay"><span>⏳ {{ archiveBusyText }}</span></div>
-            <div v-if="downloadBusyText" class="archive-busy-overlay"><span>⬇️ {{ downloadBusyText }}</span></div>
+          </div>
+          <!-- 忙碌遮罩（加载/压缩/下载）挂在不滚动的外层定位容器上：铺满列表可视区域并居中，
+               不随列表内容滚走——放在滚动容器内时，列表滚动后遮罩会被卷出可视区而不可见 -->
+          <!-- 🔄 目录加载遮罩：首次加载与后续刷新同样醒目，不受列表行数/滚动位置影响
+               （原先的提示排在表格之后且无样式，列表非空时被推到视口外不可见） -->
+          <div v-if="loading" class="archive-busy-overlay fm-loading-overlay" role="status" aria-live="polite">
+            <span><i class="fm-loading-spinner" aria-hidden="true"></i>加载中...</span>
+          </div>
+          <div v-if="archiveBusyText" class="archive-busy-overlay"><span>⏳ {{ archiveBusyText }}</span></div>
+          <div v-if="downloadBusyText" class="archive-busy-overlay"><span>⬇️ {{ downloadBusyText }}</span></div>
           </div>
           <div v-if="isUploading" class="upload-progress-wrapper">
             <div class="upload-progress-bar" :style="{ width: uploadProgress + '%' }"></div>
@@ -1478,10 +1486,18 @@ function handleContextAction(action: 'enter' | 'preview' | 'download' | 'rename'
 /* ✏️ 直达入口图标：常态弱化不抢焦点，悬停点亮 */
 .breadcrumb .crumb-edit { padding: 2px 6px; border-radius: 6px; cursor: pointer; font-size: 0.8rem; opacity: 0.5; transition: all 0.2s; }
 .breadcrumb .crumb-edit:hover { opacity: 1; background: var(--chip-syncing-bg); }
-.fm-content { flex: 1; overflow-y: auto; position: relative; }
+/* 列表区：外层 .fm-content-wrap 负责定位并承载忙碌遮罩（不滚动），内层 .fm-content 负责滚动 */
+.fm-content-wrap { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; }
+.fm-content { flex: 1; min-height: 0; overflow-y: auto; }
 .file-table { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; }
 .file-table th { position: sticky; top: 0; z-index: 10; text-align: left; padding: 14px 16px; background: var(--surface-2); font-weight: 600; color: var(--muted); font-size: 0.85rem; border-bottom: 1px solid var(--border); text-transform: uppercase; letter-spacing: 0.05em; }
 .file-table td { padding: 12px 16px; border-bottom: 1px solid var(--border); color: var(--text-soft); font-size: 0.95rem; }
+/* 大小/权限/操作列：内容为不可断行的整体（"-rw-r--r--"、"1023.83 KB"、行内按钮组），列宽按内容实宽给定
+   （含左右内边距），名称列吃剩余空间；nowrap 兜底——字体差异导致略超宽时溢入内边距，不折行顶高行高。
+   操作列 6 个按钮实测约 179px；≤768px 窄屏空间不足，由下方媒体查询放开定宽与不折行 */
+.file-table th:nth-child(3), .file-table th:nth-child(4), .file-table th:nth-child(5),
+.file-table td:nth-child(3), .file-table td:nth-child(4), .file-table td:nth-child(5) { white-space: nowrap; }
+.file-table th:nth-child(5) { width: 224px; }
 .file-table tr:hover { background: var(--hover-bg); }
 .file-table tr.selected { background: var(--chip-syncing-bg); }
 .action-btn { padding: 6px; border-radius: 6px; transition: background 0.2s; border: none; background: transparent; cursor: pointer; color: var(--muted); }
@@ -1574,6 +1590,10 @@ function handleContextAction(action: 'enter' | 'preview' | 'download' | 'rename'
    行内容禁用系统文本选择，防止长按呼出菜单时弹出 iOS 选择放大镜 */
 @media (max-width: 768px) {
   .file-table th:nth-child(4), .file-table td:nth-child(4) { display: none; }
+  /* 📱 窄屏（非触屏）空间不足以让操作列保持单行：放开操作列定宽与不折行，让其按按钮组实宽自适应并可折行，
+     名称列只吃剩余空间——既不被定宽操作列挤到不可读，也不会因百分比抢占把操作列压成竖排 */
+  .file-table th:nth-child(5) { width: auto; }
+  .file-table th:nth-child(5), .file-table td:nth-child(5) { white-space: normal; }
 }
 @media (max-width: 480px) {
   .file-table th:nth-child(3), .file-table td:nth-child(3) { display: none; }
@@ -1600,6 +1620,12 @@ function handleContextAction(action: 'enter' | 'preview' | 'download' | 'rename'
 .compress-hint { font-size: 0.9rem; color: var(--muted); margin: 0 4px; }
 .archive-busy-overlay { position: absolute; inset: 0; z-index: 20; background: rgba(15, 23, 42, 0.35); backdrop-filter: blur(2px); display: flex; align-items: center; justify-content: center; }
 .archive-busy-overlay span { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 24px; font-size: 1rem; font-weight: 700; color: var(--text); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2); }
+/* 🔄 目录加载遮罩：沿用忙碌遮罩视觉；列表有内容时压暗蒙层让提示更醒目，旋转图标取主题主色 */
+.fm-loading-overlay { z-index: 30; background: rgba(15, 23, 42, 0.45); }
+.fm-loading-overlay span { display: inline-flex; align-items: center; gap: 10px; }
+.fm-loading-spinner { width: 18px; height: 18px; flex: none; border-radius: 50%; border: 3px solid var(--primary); border-top-color: transparent; animation: fm-spin 0.8s linear infinite; }
+@keyframes fm-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .fm-loading-spinner { animation-duration: 1.6s; } }
 .context-menu { position: fixed; z-index: var(--z-dialog); min-width: 200px; background: var(--card); border: 1px solid var(--border-strong); border-radius: 10px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25); padding: 6px; display: flex; flex-direction: column; }
 .ctx-item { display: flex; align-items: center; gap: 8px; width: 100%; border: none; background: transparent; color: var(--text-soft); padding: 8px 12px; border-radius: 6px; font-size: 0.9rem; cursor: pointer; text-align: left; transition: background 0.15s; white-space: nowrap; }
 .ctx-item:hover { background: var(--surface-3); color: var(--text); }
