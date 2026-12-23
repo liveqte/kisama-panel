@@ -15,6 +15,8 @@ import { useNotificationCenter } from '../../composables/useNotificationCenter';
 import { injectCustomStyle, injectCustomScript } from '../runtime-inject';
 import { readProxyConfig, probeDomains } from '../proxy-health';
 import { scheduleConfigSync } from '../config-sync-scheduler';
+import { isNodeToolName } from './tools';
+import { executeNodeToolCall } from './node-tools';
 
 const MAX_PLAN_STEPS = 12;
 const STEP_DELAY_MS = 280;
@@ -278,6 +280,7 @@ async function resolveTarget(selector: string): Promise<Element> {
 }
 
 function isSensitiveElement(el: Element): boolean {
+  if (el.hasAttribute('data-ai-sensitive') && el.getAttribute('data-ai-sensitive') !== 'false') return true;
   if (el instanceof HTMLInputElement && el.type === 'password') return true;
   const sig = [
     el.getAttribute('data-ai-id') || '',
@@ -1215,6 +1218,10 @@ const UI_TOOL_BUILDERS: Record<string, (args: Record<string, any>) => AiAction> 
  */
 export async function executeToolCall(name: string, args: Record<string, any>): Promise<AiActionResult> {
   if (aborted) throw new Error('已被用户停止');
+  // 方案 B：节点远程工具（AgentClient 静态工具）——参数/节点/只读校验与结果摘要见 node-tools.ts
+  if (isNodeToolName(name)) {
+    return executeNodeToolCall(name, args || {});
+  }
   const builder = UI_TOOL_BUILDERS[name];
   if (builder) return runAction(builder(args || {}));
   if ((KNOWN_API_NAMES as readonly string[]).includes(name)) {

@@ -9,7 +9,7 @@ const lastPathByDomain = new Map<string, string>()
 import { ref, shallowRef, computed, watch, nextTick, type Ref } from 'vue'
 import { AgentClient, createClientForNode, effectiveNodeDomain, summarizeFileMutationResponse, summarizeFileDeleteResponse, summarizeFileAuthorityResponse, type FileAuthQueryResponse, type FileOperationSummary } from '../lib/agent-client'
 import { assertUploadResponse, getUploadChunkSize, uploadFileInChunks } from '../lib/upload-chunk'
-import { useDirPicker, getParentPath } from '../composables/useDirPicker'
+import { useDirPicker, getParentPath, normalizePanelPath, getBaseName, isAbsoluteRootPath } from '../composables/useDirPicker'
 import { isVersionAtLeast } from '../lib/version'
 import { formatBytes } from '../lib/format'
 import type { AgentNode } from '../types'
@@ -56,7 +56,7 @@ const editableContent = ref('')
 
 const isPreviewEditable = computed(() => {
   if (!fileContentPath.value) return false
-  const name = fileContentPath.value.split('/').pop() || ''
+  const name = getBaseName(fileContentPath.value)
   const ext = name.split('.').pop()?.toLowerCase() || ''
   
   // 🎯 1. 新增：特殊系统配置文件名全量绝对匹配（不区分大小写，完美支持 .bashrc 等隐藏文件）
@@ -76,7 +76,7 @@ const isPreviewEditable = computed(() => {
 })
 
 const previewTitle = computed(() => {
-  const name = fileContentPath.value.split('/').pop() || ''
+  const name = getBaseName(fileContentPath.value)
   return name ? `${name} 文件内容预览` : '文件内容预览'
 })
 
@@ -263,7 +263,7 @@ async function initClient() {
 
 async function loadFiles(path?: string) {
   if (!client.value) return
-  const targetPath = path ?? currentPath.value
+  const targetPath = normalizePanelPath(path ?? currentPath.value)
   loading.value = true
   loadError.value = ''
   try {
@@ -284,20 +284,51 @@ async function loadFiles(path?: string) {
   }
 }
 
+// 面包屑历史：根内沿用 './a/b'；根外保留 '../' 分段（'./' → '..' → '../..'）；
+// 绝对路径按 '/' / 'C:/' 分段。数组项即点击后传给 loadFiles 的路径。
 function updatePathHistory(fullPath: string) {
-  if (fullPath === './' || fullPath === '.') {
+  const normalized = normalizePanelPath(fullPath)
+  if (normalized === './') {
     pathHistory.value = ['./']
     return
   }
-  const displayPath = fullPath.startsWith('./') ? fullPath.substring(2) : fullPath
-  const parts = displayPath.split('/').filter(p => p)
-  const paths: string[] = ['./']
-  let accum = './'
-  for (const part of parts) {
-    accum += (accum === './' ? '' : '/') + part
-    paths.push(accum)
+  const paths: string[] = []
+  const driveMatch = normalized.match(/^([A-Za-z]:)\//)
+  if (driveMatch) {
+    const prefix = `${driveMatch[1]}/`
+    const segs = normalized.slice(prefix.length).split('/').filter(Boolean)
+    let acc = prefix
+    paths.push(prefix)
+    for (const seg of segs) {
+      acc = acc.endsWith('/') ? acc + seg : `${acc}/${seg}`
+      paths.push(acc)
+    }
+  } else if (normalized.startsWith('/')) {
+    const segs = normalized.slice(1).split('/').filter(Boolean)
+    let acc = ''
+    paths.push('/')
+    for (const seg of segs) {
+      acc += `/${seg}`
+      paths.push(acc)
+    }
+  } else {
+    const segs = normalized.startsWith('./') ? normalized.slice(2).split('/') : normalized.split('/')
+    let rel = ''
+    paths.push('./')
+    for (const seg of segs) {
+      if (!seg) continue
+      rel = rel ? `${rel}/${seg}` : seg
+      paths.push(rel === '..' || rel.startsWith('../') ? rel : `./${rel}`)
+    }
   }
   pathHistory.value = paths
+}
+
+function pathCrumbLabel(part: string): string {
+  if (part === './' || part === '.') return '.'
+  if (part === '/') return '根目录'
+  if (/^[A-Za-z]:\/$/.test(part)) return part.slice(0, 2)
+  return part.split('/').filter(Boolean).pop() || part
 }
 
 // 🧭 路径直达跳转：点击面包屑 ✏️ 图标或空白处，原位变输入框，回车直达
@@ -318,25 +349,13 @@ function cancelPathInput() {
   showPathInput.value = false
 }
 
-// 兼容多种输入习惯：/var/www、var/www、./var/www、/var/www/html/.. 等统一归一化为
-// 组件通用的 ./ 前缀相对路径；. 段忽略、.. 段逐级回退，越界部分自然丢弃
-function normalizeJumpPath(raw: string): string {
-  const trimmed = raw.trim()
-  if (!trimmed || trimmed === '.' || trimmed === '/' || trimmed === './') return './'
-  const body = trimmed.replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/+$/, '')
-  const parts: string[] = []
-  for (const seg of body.split('/')) {
-    if (!seg || seg === '.') continue
-    if (seg === '..') parts.pop()
-    else parts.push(seg)
-  }
-  return parts.length ? './' + parts.join('/') : './'
-}
-
+// 兼容多种输入习惯：/var/www、var/www、./var/www、../outside、/var/www/html/..。
+// FILE_ROOT 仅作相对路径基准：根内归一化为 './' 前缀相对路径，根外保留 '../' 前导段，
+// 绝对路径保留 '/' / 'C:/' 系统语义（'..' 不越过绝对根）；空输入与 '.' 回到根 './'。
 function confirmPathJump() {
-  const target = normalizeJumpPath(pathInput.value)
+  const target = normalizePanelPath(pathInput.value)
   showPathInput.value = false
-  if (target === currentPath.value) return
+  if (target === normalizePanelPath(currentPath.value)) return
   // loadFiles 仅在列目录成功后才更新 currentPath/面包屑，失败自动 toast 且原地不动
   loadFiles(target)
 }
@@ -372,16 +391,10 @@ function enterDirectory(dirPath: string) {
 }
 
 function goBack() {
-  const path = currentPath.value
-  if (path === './' || path === '.') return
-  const normalizedPath = path.replace(/\/+$/, '')
-  const lastSlashIndex = normalizedPath.lastIndexOf('/')
-  if (lastSlashIndex === -1 || normalizedPath === './' + normalizedPath.split('/').pop()) {
-    loadFiles('./')
-  } else {
-    const parent = normalizedPath.substring(0, lastSlashIndex)
-    loadFiles(parent || './')
-  }
+  // 上级目录按统一路径口径解析：根 './' 的上级是 '..'（可越出 FILE_ROOT），绝对根原地不动
+  const parent = getParentPath(currentPath.value)
+  if (parent === normalizePanelPath(currentPath.value)) return
+  loadFiles(parent)
 }
 
 function refresh() {
@@ -459,8 +472,13 @@ function assertFileResponseOk(response: { status?: string; message?: string; err
   }
 }
 
-function normalizeAuthorityPath(path: string): string {
-  return path.replace(/\\/g, '/').replace(/\/+$/, '') || '/'
+// 权限查询按统一路径口径匹配；绝对路径与根外路径在 agent 侧可能以相对显示路径返回
+// （如请求 '/tmp/x' 返回 '../tmp/x'），单路径查询按响应顺序兜底取第一条。
+function pickAuthorityEntry(response: FileAuthQueryResponse | null | undefined, requestedPath: string): any | undefined {
+  if (!response || response.status !== 'ok' || !Array.isArray(response.files)) return undefined
+  const target = normalizePanelPath(requestedPath)
+  const matched = response.files.find(item => item && typeof item.path === 'string' && normalizePanelPath(item.path) === target)
+  return matched || response.files[0]
 }
 
 async function assertWritableTarget(targetPath: string): Promise<void> {
@@ -471,9 +489,7 @@ async function assertWritableTarget(targetPath: string): Promise<void> {
   } catch {
     return
   }
-  if (response?.status !== 'ok' || !Array.isArray(response.files)) return
-  const target = normalizeAuthorityPath(targetPath)
-  const info = response.files.find(item => item && typeof item.path === 'string' && normalizeAuthorityPath(item.path) === target)
+  const info = pickAuthorityEntry(response, targetPath)
   if (info?.mount_readonly === true) {
     throw new Error(`只读挂载，禁止写入：${targetPath}`)
   }
@@ -638,7 +654,7 @@ async function handleUpload(e: Event) {
     //    引擎内部 parsePathAndFilename 会拆分出 X-File-Path / X-File-Name。
     //    直接传目录会导致 filename 拆成空串或目录名，agent 端 400 拒绝（史上回归点）
     const dir = currentPath.value === '.' ? './' : currentPath.value
-    const targetFullPath = dir === './' ? `${dir}${file.name}` : `${dir.replace(/\/$/, '')}/${file.name}`
+    const targetFullPath = joinPath(dir, file.name)
 
     await assertWritableTarget(dir)
     await uploadFileInChunks(client.value!, targetFullPath, file, (p) => {
@@ -689,7 +705,7 @@ async function saveAndClosePreview() {
     showFileContentDialog.value = false
     return
   }
-  const filename = fileContentPath.value.split('/').pop() || 'untitled'
+  const filename = getBaseName(fileContentPath.value) || 'untitled'
   const targetDir = getParentPath(fileContentPath.value)   
   try {
     await assertWritableTarget(fileContentPath.value)
@@ -723,8 +739,7 @@ async function openPermissionDialog(file: any) {
     if (!client.value) return
     const res = await client.value.queryFileAuthority([file.path])
     if (res.status === 'ok' && res.files && res.files.length > 0) {
-      const target = normalizeAuthorityPath(file.path)
-      const info = res.files.find(item => normalizeAuthorityPath(item.path) === target)
+      const info = pickAuthorityEntry(res, file.path)
       if (info) {
         if (info.mode_octal) {
           permissionMode.value = info.mode_octal.replace(/^0o/, '')
@@ -1136,7 +1151,7 @@ function handleContextAction(action: 'enter' | 'preview' | 'download' | 'rename'
           </div>
 
           <div class="fm-toolbar">
-            <button data-ai-id="ai-fm-back" @click="goBack" :disabled="currentPath === './' || currentPath === '.'" title="返回上级">⬅️</button>
+            <button data-ai-id="ai-fm-back" @click="goBack" :disabled="isAbsoluteRootPath(currentPath)" title="返回上级">⬅️</button>
             <button data-ai-id="ai-fm-refresh" @click="refresh" title="刷新">🔄</button>
             <button data-ai-id="ai-fm-newdir" @click="showNewFolderDialog = true" title="新建文件夹">📂+</button>
             <button data-ai-id="ai-fm-newfile" @click="openNewFileEditor" title="新建文件">📄+</button>
@@ -1153,7 +1168,7 @@ function handleContextAction(action: 'enter' | 'preview' | 'download' | 'rename'
               v-model="pathInput"
               class="path-jump-input"
               data-ai-id="ai-fm-path-jump"
-              placeholder="输入路径回车直达，支持 / 与 .."
+              placeholder="输入路径回车直达，支持 /、../ 与绝对路径"
               @keydown.enter.prevent="confirmPathJump"
               @keydown.esc="cancelPathInput"
               @blur="cancelPathInput"
@@ -1161,7 +1176,7 @@ function handleContextAction(action: 'enter' | 'preview' | 'download' | 'rename'
             <div v-else class="breadcrumb" title="点击段落跳转；点 ✏️ 或空白处可输入路径直达" @click="openPathInput">
               <template v-for="(part, idx) in pathHistory" :key="idx">
                 <span @click.stop="loadFiles(part)" class="crumb">
-                  {{ part === './' || part === '.' ? '.' : (part === '/' ? '根目录' : part.split('/').pop() || part) }}
+                  {{ pathCrumbLabel(part) }}
                 </span>
                 <span v-if="idx < pathHistory.length - 1" class="separator">/</span>
               </template>
@@ -1391,7 +1406,7 @@ function handleContextAction(action: 'enter' | 'preview' | 'download' | 'rename'
     <DialogModal v-model="showDestDialog" :title="destDialogTitle" width="large" @confirm="doDestConfirm" :confirm-text="destConfirmText">
       <div class="picker-content">
         <div class="nav-bar">
-          <button @click="destGoUp" :disabled="destPath === './'">⬆️ 上级目录</button>
+          <button @click="destGoUp" :disabled="isAbsoluteRootPath(destPath)">⬆️ 上级目录</button>
           <span class="path-display">{{ destPath }}</span>
         </div>
         <div class="dir-list">

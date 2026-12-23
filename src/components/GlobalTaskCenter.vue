@@ -27,7 +27,12 @@ import {
   onetimeLifecycleLockNotice,
   restampEditedTask,
   stripTaskMetaLine,
-  TASK_MERGE_AGENT_VERSION
+  TASK_MERGE_AGENT_VERSION,
+  CRON_PRESETS,
+  CRON_PRESET_CUSTOM,
+  DEFAULT_CRON_EXPR,
+  cronPresetOf,
+  applyCronPreset,
 } from '../lib/task-tasks'
 import { isVersionAtLeast } from '../lib/version'
 import {
@@ -514,30 +519,6 @@ function validateCronExpr(expr: string): boolean {
   return parts.every(part => allowed.test(part))
 }
 
-// -------------------- Cron 预设 --------------------
-// 常用频率的一键预设：列表框选中即替换/填入表达式，仍可手动微调（编辑框始终可自由输入）
-const DEFAULT_CRON_EXPR = '0 8 * * *' // 每天 8:00
-
-const CRON_PRESETS: Array<{ label: string; expr: string }> = [
-  { label: '每天 8:00', expr: DEFAULT_CRON_EXPR },
-  { label: '每小时整点', expr: '0 * * * *' },
-  { label: '每周一 8:00', expr: '0 8 * * 1' },
-  { label: '每月 1 号 8:00', expr: '0 8 1 * *' },
-  { label: '每分钟', expr: '* * * * *' },
-]
-
-const PRESET_CUSTOM = '__custom__'
-
-/** 当前表达式对应的预设（无匹配则回落「自定义」），用于列表框的双向显示 */
-function presetOf(expr: string): string {
-  const hit = CRON_PRESETS.find(p => p.expr === expr.trim())
-  return hit ? hit.expr : PRESET_CUSTOM
-}
-
-function applyPreset(current: string, value: string): string {
-  return value === PRESET_CUSTOM ? current : value
-}
-
 // -------------------- 新增任务（指派目标节点） --------------------
 const adding = ref<null | { type: 'onetime' | 'cron' }>(null)
 const addNodeId = ref<string>('')
@@ -641,12 +622,12 @@ function startEditCron(row: CronRow) {
 
 // 新增/编辑两处的预设列表框：选中预设即写入表达式；改动手输框后自动回落「自定义」
 const addExprPreset = computed({
-  get: () => presetOf(addExpr.value),
-  set: (v: string) => { addExpr.value = applyPreset(addExpr.value, v) }
+  get: () => cronPresetOf(addExpr.value),
+  set: (v: string) => { addExpr.value = applyCronPreset(addExpr.value, v) }
 })
 const cronDraftPreset = computed({
-  get: () => presetOf(cronDraftExpr.value),
-  set: (v: string) => { cronDraftExpr.value = applyPreset(cronDraftExpr.value, v) }
+  get: () => cronPresetOf(cronDraftExpr.value),
+  set: (v: string) => { cronDraftExpr.value = applyCronPreset(cronDraftExpr.value, v) }
 })
 
 // -------------------- 模板自定义（执行单元式） --------------------
@@ -1230,7 +1211,7 @@ watch(() => props.visible, (val) => {
                 <label class="editor-label">Cron 表达式:</label>
                 <select v-model="addExprPreset" class="cron-preset-select" data-ai-id="ai-gtcenter-cron-preset" title="选择常用频率预设，或选「自定义」后手动输入">
                   <option v-for="p in CRON_PRESETS" :key="p.expr" :value="p.expr">{{ p.label }}（{{ p.expr }}）</option>
-                  <option :value="PRESET_CUSTOM">自定义…</option>
+                  <option :value="CRON_PRESET_CUSTOM">自定义…</option>
                 </select>
                 <input v-model="addExpr" class="cron-expr-input" placeholder="分 时 日 月 周，如 */5 * * * *" />
               </div>
@@ -1459,7 +1440,7 @@ watch(() => props.visible, (val) => {
                     <label class="editor-label">表达式:</label>
                     <select v-model="cronDraftPreset" class="cron-preset-select" title="选择常用频率预设，或选「自定义」后手动输入">
                       <option v-for="p in CRON_PRESETS" :key="p.expr" :value="p.expr">{{ p.label }}（{{ p.expr }}）</option>
-                      <option :value="PRESET_CUSTOM">自定义…</option>
+                      <option :value="CRON_PRESET_CUSTOM">自定义…</option>
                     </select>
                     <input v-model="cronDraftExpr" class="cron-expr-input" placeholder="分 时 日 月 周" />
                   </div>

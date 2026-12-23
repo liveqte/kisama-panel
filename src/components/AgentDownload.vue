@@ -9,6 +9,8 @@ import {
   GH_ACCELERATORS,
   SOURCE_STORAGE_KEY,
   readAgentSourceConfig,
+  resolveAccelerator,
+  resolveGhMirrorPrefix,
   buildPubkeyEnvEntries,
   buildJsEnvHeader,
   buildPyEnvHeader,
@@ -369,8 +371,19 @@ const persistEnvEntries = computed(() => [...kmodeEnvEntries.value, ...kstoreEnv
 // 🟢 环境变量附加导出行（方式二 / 方式四 shell 命令共用；Go 方式二用下方 KSTORE 专用行，避免导出不支持的 KMODE）
 // 引号策略：KNAME / KNAME_KEY 单引号（KNAME 字符集含 $ 等符号，禁止 shell 展开；KNAME_KEY 用 '\'' 转义防任意密码注入）；
 // KMODE 裸值；KPATH / KSTORE / KSTORE_KEY 双引号（路径允许 $HOME 展开，密钥字符集安全）。键序沿用合并条目（KMODE → KPATH → KSTORE_KEY → KSTORE）
+const shQuoted = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
+const psQuoted = (v: string) => `'${v.replace(/'/g, "''")}'`;
+
+// Go 服务脚本内下载（版本查询 API/raw 与二进制）使用的 GitHub 加速前缀：
+// 未启用加速 → 空串（不导出 KISAMA_GH_MIRROR，保持脚本原有直连优先逻辑）；
+// 启用加速 → 前缀式节点透传所选前缀，jsDelivr 回退首个前缀镜像以跳过脚本内直连 GitHub
+const goMirrorPrefix = computed(() => resolveGhMirrorPrefix(activeAccelerator.value));
+const goMirrorExportLine = computed(() =>
+  goMirrorPrefix.value ? `export KISAMA_GH_MIRROR=${shQuoted(goMirrorPrefix.value)}` : '');
+const goMirrorExportLinePs = computed(() =>
+  goMirrorPrefix.value ? `$env:KISAMA_GH_MIRROR = ${psQuoted(goMirrorPrefix.value)}` : '');
+
 const persistExportLines = computed((): string => {
-  const shQuoted = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
   return persistEnvEntries.value
     .map(({ key, value }) =>
       key === 'KNAME' || key === 'KNAME_KEY' || key === 'KHUB'
@@ -478,10 +491,12 @@ const pyCopyCmd = computed(() => {
 const goDeployCmd = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '/* 请先在设置中配置 ECDSA 公钥 */';
   const ecies = props.globalConfig.eciesPublicKey || '/* 请先在设置中配置 ECIES 公钥 */';
-  return `export ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000${kstoreExportLines.value ? `\n${kstoreExportLines.value}` : ''}\ncurl -Ls ${REMOTE_PATHS.value.goServiceScript} | bash -s start`;
+  const mirror = goMirrorExportLine.value ? `\n${goMirrorExportLine.value}` : '';
+  return `export ECDSA_PUBKEY="${ecdsa}"\nexport ECIES_PUBKEY="${ecies}"\nexport KPORT=8000${kstoreExportLines.value ? `\n${kstoreExportLines.value}` : ''}${mirror}\ncurl -Ls ${REMOTE_PATHS.value.goServiceScript} | bash -s start`;
 });
 const goCopyCmd = computed(() => {
-  return `export ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000${kstoreExportLines.value ? `\n${kstoreExportLines.value}` : ''}\ncurl -Ls ${REMOTE_PATHS.value.goServiceScript} | bash -s start`;
+  const mirror = goMirrorExportLine.value ? `\n${goMirrorExportLine.value}` : '';
+  return `export ECDSA_PUBKEY="${compressedEcdsaB64.value || ''}"\nexport ECIES_PUBKEY="${props.globalConfig.eciesPublicKey || ''}"\nexport KPORT=8000${kstoreExportLines.value ? `\n${kstoreExportLines.value}` : ''}${mirror}\ncurl -Ls ${REMOTE_PATHS.value.goServiceScript} | bash -s start`;
 });
 
 // 🐹 Go 方式二（Windows x64 子页签）：PowerShell 版——ps1 服务脚本落盘后以 start 子命令执行；
@@ -489,10 +504,12 @@ const goCopyCmd = computed(() => {
 const goDeployCmdPs = computed(() => {
   const ecdsa = compressedEcdsaB64.value || '/* 请先在设置中配置 ECDSA 公钥 */';
   const ecies = props.globalConfig.eciesPublicKey || '/* 请先在设置中配置 ECIES 公钥 */';
-  return `$env:ECDSA_PUBKEY = "${ecdsa}"\n$env:ECIES_PUBKEY = "${ecies}"\n$env:KPORT = "8000"${kstoreExportLinesPs.value ? `\n${kstoreExportLinesPs.value}` : ''}\ncurl.exe -Ls ${REMOTE_PATHS.value.goServiceScriptWin} -o kisama_service.ps1\npowershell -ExecutionPolicy Bypass -File kisama_service.ps1 start`;
+  const mirror = goMirrorExportLinePs.value ? `\n${goMirrorExportLinePs.value}` : '';
+  return `$env:ECDSA_PUBKEY = "${ecdsa}"\n$env:ECIES_PUBKEY = "${ecies}"\n$env:KPORT = "8000"${kstoreExportLinesPs.value ? `\n${kstoreExportLinesPs.value}` : ''}${mirror}\ncurl.exe -Ls ${REMOTE_PATHS.value.goServiceScriptWin} -o kisama_service.ps1\npowershell -ExecutionPolicy Bypass -File kisama_service.ps1 start`;
 });
 const goCopyCmdPs = computed(() => {
-  return `$env:ECDSA_PUBKEY = "${compressedEcdsaB64.value || ''}"\n$env:ECIES_PUBKEY = "${props.globalConfig.eciesPublicKey || ''}"\n$env:KPORT = "8000"${kstoreExportLinesPs.value ? `\n${kstoreExportLinesPs.value}` : ''}\ncurl.exe -Ls ${REMOTE_PATHS.value.goServiceScriptWin} -o kisama_service.ps1\npowershell -ExecutionPolicy Bypass -File kisama_service.ps1 start`;
+  const mirror = goMirrorExportLinePs.value ? `\n${goMirrorExportLinePs.value}` : '';
+  return `$env:ECDSA_PUBKEY = "${compressedEcdsaB64.value || ''}"\n$env:ECIES_PUBKEY = "${props.globalConfig.eciesPublicKey || ''}"\n$env:KPORT = "8000"${kstoreExportLinesPs.value ? `\n${kstoreExportLinesPs.value}` : ''}${mirror}\ncurl.exe -Ls ${REMOTE_PATHS.value.goServiceScriptWin} -o kisama_service.ps1\npowershell -ExecutionPolicy Bypass -File kisama_service.ps1 start`;
 });
 
 // ☕ Java 方式二：加入 KPORT 变量（已配置 KMODE/KSTORE 时附加导出，与方式一 .env 同格式）
@@ -1066,7 +1083,7 @@ const copyCommand = (cmd: string) => {
                 class="method-header"
                 data-ai-id="ai-download-go-method-1-toggle"
                 :aria-expanded="isMethodOpen('go-1')"
-                title="直接通过环境变量注入公钥（🚀 Go 版本已全面同步变更为标准 33字节 压缩 Base64 格式）；agent 核心的下载与启动全部交由仓库内置服务脚本（与 agent 本体同 ref、同加速）：Linux 为 kisama_service.sh（bash -s start），Windows x64 子页签为 kisama_service.ps1（PowerShell 落盘后以 start 执行）。已配置任务持久化时自动附加导出 KSTORE 环境变量（服务脚本白名单随后续版本放行透传）。"
+                title="直接通过环境变量注入公钥（🚀 Go 版本已全面同步变更为标准 33字节 压缩 Base64 格式）；agent 核心的下载与启动全部交由仓库内置服务脚本（与 agent 本体同 ref、同加速）：Linux 为 kisama_service.sh（bash -s start），Windows x64 子页签为 kisama_service.ps1（PowerShell 落盘后以 start 执行）。启用下载加速时命令自动导出 KISAMA_GH_MIRROR，服务脚本内版本查询与二进制下载同样跳过 GitHub 直连走加速链（前缀式节点透传所选前缀；jsDelivr 改写式无法作前缀时回退首个 ghproxy 前缀，脚本候选链仍含 jsDelivr）。已配置任务持久化时自动附加导出 KSTORE 环境变量（服务脚本白名单随后续版本放行透传）。"
                 @click="toggleMethod('go-1')"
               >
                 <span class="method-chevron" aria-hidden="true">▸</span>
@@ -1223,7 +1240,7 @@ const copyCommand = (cmd: string) => {
                       placeholder="https://your-proxy.example/" spellcheck="false" class="source-input" />
                     <p v-if="!activeAccelerator" class="kmode-error">❌ 自定义加速前缀不能为空，否则等同直连</p>
                   </template>
-                  <p class="hint-soft">ghproxy 前缀式与 jsDelivr 改写式均可用；第三方节点可用性会变动，失败时切回直连。</p>
+                  <p class="hint-soft">ghproxy 前缀式与 jsDelivr 改写式均可用；第三方节点可用性会变动，失败时切回直连。Go 一键部署启用加速时会自动导出 KISAMA_GH_MIRROR，让服务脚本内的版本查询与二进制下载同样走加速。</p>
                 </div>
               </div>
             </div>

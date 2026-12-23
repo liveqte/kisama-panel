@@ -3,7 +3,9 @@
 const props = withDefaults(defineProps<{
   modelValue: boolean
   title?: string
-  width?: 'small' | 'medium' | 'large'
+  /** 标题悬停提示（长说明收进 tooltip，保持弹窗简洁） */
+  titleTip?: string
+  width?: 'small' | 'medium' | 'wide' | 'large'
   confirmText?: string
   cancelText?: string
   /** modal=居中对话框（默认）；drawer=右侧抽屉 */
@@ -16,6 +18,8 @@ const props = withDefaults(defineProps<{
   fullscreen?: boolean
   /** 内容自适应高度：不再固定 85vh，内容少时随内容收放（超限时仍走内部滚动） */
   autoHeight?: boolean
+  /** 最高层级：盖过 AI 助手悬浮层（用于 AI 助手自身的设置弹窗，避免被面板遮挡） */
+  topmost?: boolean
 }>(), {
   variant: 'modal',
   showFooter: true,
@@ -40,10 +44,10 @@ function confirm() {
 <template>
   <Teleport to="body">
     <Transition name="fade">
-      <div v-if="modelValue" class="dialog-overlay" :class="[variant, width]" @click.self="close">
+      <div v-if="modelValue" class="dialog-overlay" :class="[variant, width, { topmost }]" @click.self="close">
         <div class="dialog-content" :class="[variant, width, { fullscreen, 'auto-height': autoHeight }]">
           <div class="dialog-header">
-            <h3 v-if="title">{{ title }}</h3>
+            <h3 v-if="title" :title="titleTip || undefined">{{ title }}</h3>
             <div class="header-actions">
               <slot name="header-actions" />
               <button class="close-btn" data-ai-id="ai-dialog-close" @click="close" title="关闭">
@@ -86,6 +90,10 @@ function confirm() {
   background: rgba(0, 0, 0, 0.35);
   z-index: var(--z-drawer);
 }
+/* 最高层级弹窗：高于 AI 助手悬浮层（--z-ai），AI 助手设置等自身配置弹窗使用 */
+.dialog-overlay.topmost {
+  z-index: var(--z-ai-dialog);
+}
 .dialog-content {
   background: var(--card);
   border: 1px solid var(--border);
@@ -104,6 +112,11 @@ function confirm() {
 }
 .dialog-content.medium {
   max-width: 500px;
+}
+/* 宽屏弹窗（AI 助手设置等表单内容较多的弹窗）：桌面端加宽，移动端仍按 90vw 显示 */
+.dialog-content.wide {
+  width: min(860px, 90vw);
+  max-width: min(860px, 90vw);
 }
 .dialog-content.large {
   max-width: 1600px;
@@ -160,6 +173,9 @@ function confirm() {
   font-size: 1.2rem;
   font-weight: 600;
   margin: 0;
+}
+.dialog-header h3[title] {
+  cursor: help;
 }
 .close-btn {
   background: none;

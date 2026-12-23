@@ -266,6 +266,7 @@ const handleCopyShareLink = async () => {
         :value="shareImportDisplay"
         type="text"
         data-ai-id="ai-nodeform-share-import"
+        data-ai-sensitive="true"
         :placeholder="isEdit ? '实时预览本节点分享链接，可全选 Ctrl+C 手动复制；也可粘贴其他链接导入替换' : '粘贴 kisama:// 节点分享链接，自动填充下方表单'"
         :title="isEdit ? '双用途：实时预览本节点分享链接（HTTP 页面剪贴板受限时可全选 Ctrl+C 强制复制）；也可粘贴其他 kisama:// 链接导入替换表单' : '粘贴 kisama:// 节点分享链接，自动填充下方表单'"
         @keydown.enter.prevent

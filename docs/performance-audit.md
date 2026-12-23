@@ -70,7 +70,7 @@
 | 10 | `Setting.vue` 双私钥 watch | 每击键跑 PEM 解析 + WebCrypto 派生且异步回写可能乱序 → 300ms 防抖 + 代序号防过期覆盖；轻量格式校验保留同步即时反馈 |
 | 11 | `task-daemon.ts` / `App.vue` | 三个启动错峰 setTimeout 未存句柄（stop 后仍可触发一轮）、主题自动档 60s interval 永不清理 → 句柄落字段，stop()/onUnmounted 统一清理 |
 | 12 | `ai/executor.ts` withTimeout | 超时 race 的 setTimeout 从不清理，每步动作遗留最长 180s 悬挂 timer → `p.finally` 中 clearTimeout（注：超时后底层动作继续跑需 AbortSignal 侵入，见未修项） |
-| 13 | `ai/llm.ts` collectSecrets | AI 工具循环每轮请求全量 JSON.parse 整个 localStorage（含大会话历史）做脱敏 → 结果 10s TTL 缓存 |
+| 13 | `ai/llm.ts` collectSecrets | AI 工具循环每轮请求全量 JSON.parse 整个 localStorage（含大会话历史）做脱敏 → 按 key 缓存「原文→敏感串」，每次出站实时读 localStorage、仅内容变化的键重新解析（无 TTL，密钥保存后立即生效） |
 | 14 | `AiAssistant.vue`（原 :414/416） | COMPAT 模式同一条 askPlan 消息里两次 `buildSnapshot()` 全量 DOM 扫描 → 同轮复用一个快照 |
 | 15 | `update.ts` 6 处 fetch / `check_iptype.ts` | 拉取 GitHub 源码全部无超时（弱网下 UI 永远停在"正在获取"）→ 统一 30s 超时；IP 情报探测无 in-flight 去重（手动全量同步 + daemon 轮 + 单点刷新并发时同 IP 重复打完整探测链）→ 共享同一 Promise |
 

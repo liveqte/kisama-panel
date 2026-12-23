@@ -63,7 +63,8 @@ export const ecdsaToShortHex = (raw: string | null | undefined): string => {
 
 /**
  * 按密钥类型清洗：
- * - 'ecies'：64 位 hex，允许粘贴时混入换行/空格，一律剔除
+ * - 'ecies'：64 位 hex，允许粘贴时混入换行/空格，一律剔除；可选的 0x/0X 前缀也去掉
+ *   （统一成 64 位 hex，便于存储/分享链接与出站脱敏模式命中的格式一致）
  * - 'ecdsa'：优先归一为 64 位 hex 短格式（PEM 自动转换）；公钥 PEM、畸形输入等
  *   解析失败时回退 PEM 净化，交由 validatePemKey 给出明确错误
  */
@@ -74,6 +75,6 @@ export const sanitizeKeyInput = (
   if (!raw) return '';
   const trimmed = raw.trim();
   if (!trimmed) return '';
-  if (type === 'ecies') return trimmed.replace(/\s+/g, '');
+  if (type === 'ecies') return trimmed.replace(/\s+/g, '').replace(/^0x/i, '');
   return ecdsaToShortHex(trimmed) || sanitizePem(trimmed);
 };

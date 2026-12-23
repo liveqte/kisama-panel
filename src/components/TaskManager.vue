@@ -8,6 +8,11 @@ import { useConfirm } from '../composables/useConfirm'
 import AutoGrowTextarea from './AutoGrowTextarea.vue'
 import TaskScriptPreview from './TaskScriptPreview.vue'
 import {
+  applyCronPreset,
+  CRON_PRESETS,
+  CRON_PRESET_CUSTOM,
+  cronPresetOf,
+  DEFAULT_CRON_EXPR,
   addOnetimeTask,
   removeCronTask as removeCronEntry,
   removeOnetimeTask,
@@ -84,7 +89,7 @@ const editingOnetime = ref<number | null>(null) // 正在行内编辑的任务�
 const onetimeDraft = ref('')
 const addingOnetime = ref(false)
 const newOnetimeCmd = ref('')
-const cronInputExpr = ref('')
+const cronInputExpr = ref(DEFAULT_CRON_EXPR)
 const cronInputCmd = ref('')
 /** 定时任务行内编辑：记录被编辑条目的原表达式（作为稳定键） */
 const editingCronExpr = ref<string | null>(null)
@@ -530,6 +535,17 @@ function validateCronExpr(expr: string): boolean {
   return parts.every(part => allowed.test(part))
 }
 
+// 新增/编辑两处的预设列表框（与全局任务中心共用 CRON_PRESETS）：
+// 选中预设即写入表达式；改动手输框后自动回落「自定义」
+const cronInputPreset = computed({
+  get: () => cronPresetOf(cronInputExpr.value),
+  set: (v: string) => { cronInputExpr.value = applyCronPreset(cronInputExpr.value, v) }
+})
+const cronDraftPreset = computed({
+  get: () => cronPresetOf(cronDraftExpr.value),
+  set: (v: string) => { cronDraftExpr.value = applyCronPreset(cronDraftExpr.value, v) }
+})
+
 /** 统一写盘：语义同 applyOnetimeTasks */
 async function applyCronTasks(record: Record<string, string>, successMsg: string) {
   cronTasks.value = record
@@ -565,7 +581,7 @@ async function addCronTask() {
     showToast(`表达式 ${expr} 已被定时任务占用（含停用仓库，可从全局任务中心重新启用）`, 'error')
     return
   }
-  cronInputExpr.value = ''
+  cronInputExpr.value = DEFAULT_CRON_EXPR
   cronInputCmd.value = ''
   await applyCronTasks(upsertCronTask(cronTasks.value, expr, cmd, props.node.disabledCronTasks), '定时任务已添加')
 }
@@ -832,6 +848,10 @@ async function refresh() {
                     <div v-if="editingCronExpr === expr" class="task-edit-card">
                       <div class="cron-edit-row">
                         <label class="editor-label">Cron 表达式:</label>
+                        <select v-model="cronDraftPreset" class="cron-preset-select" data-ai-id="ai-taskmanager-cron-edit-preset" title="选择常用频率预设，或选「自定义」后手动输入">
+                          <option v-for="p in CRON_PRESETS" :key="p.expr" :value="p.expr">{{ p.label }}（{{ p.expr }}）</option>
+                          <option :value="CRON_PRESET_CUSTOM">自定义…</option>
+                        </select>
                         <input v-model="cronDraftExpr" data-ai-id="ai-taskmanager-cron-edit-expr" class="cron-expr-edit" placeholder="分 时 日 月 周，如 */5 * * * *" />
                       </div>
                       <AutoGrowTextarea
@@ -853,7 +873,13 @@ async function refresh() {
                 <!-- 新增：表达式 + 一段可多行脚本 -->
                 <div class="cron-add">
                   <div class="task-add-title">➕ 新增定时任务</div>
-                  <input v-model="cronInputExpr" data-ai-id="ai-taskmanager-cron-expr-input" placeholder="Cron 表达式 (如 */5 * * * *)" />
+                  <div class="cron-add-row">
+                    <select v-model="cronInputPreset" class="cron-preset-select" data-ai-id="ai-taskmanager-cron-preset" title="选择常用频率预设，或选「自定义」后手动输入">
+                      <option v-for="p in CRON_PRESETS" :key="p.expr" :value="p.expr">{{ p.label }}（{{ p.expr }}）</option>
+                      <option :value="CRON_PRESET_CUSTOM">自定义…</option>
+                    </select>
+                    <input v-model="cronInputExpr" data-ai-id="ai-taskmanager-cron-expr-input" placeholder="分 时 日 月 周，如 */5 * * * *" />
+                  </div>
                   <AutoGrowTextarea
                     data-ai-id="ai-taskmanager-cron-add"
                     v-model="cronInputCmd"
@@ -1183,6 +1209,32 @@ async function refresh() {
   box-sizing: border-box;
 }
 .cron-add input:focus {
+  border-color: var(--primary);
+}
+.cron-add-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cron-add-row input {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+/* Cron 预设列表框：与表达式输入框同高并排，窄屏自动换行（与全局任务中心一致） */
+.cron-preset-select {
+  flex: 0 1 auto;
+  min-width: 190px;
+  max-width: 100%;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--btn-bg);
+  color: var(--text);
+  font-size: 0.85rem;
+  outline: none;
+}
+.cron-preset-select:focus {
   border-color: var(--primary);
 }
 .cron-add .cron-cmd-input {

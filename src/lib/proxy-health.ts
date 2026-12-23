@@ -126,3 +126,124 @@ export function probeProxyPoolHealth(): Promise<ProxyPoolConfig | null> {
   });
   return inflight;
 }
+
+// ==================== HTTPS 安全上下文出站路由（方案 B / 节点远程能力共享） ====================
+// 硬约束：页面为 https 时，严禁直连任何 http:// 目标（混合内容 MIXED CONTENT）。
+// 此类请求必须经 https:// 中转，没有可用中转时直接拒绝（denied），绝不回退直连。
+// 判定只读 window.location——不依赖主题/视口媒体查询。
+
+import type { NodeRelayMode } from '../types';
+
+const HTTPS_RELAY_DENIED_MESSAGE =
+  '当前页面为 HTTPS 安全上下文，禁止直连明文 HTTP 节点。请到 设置 → 通用设置 开启「全局中转连接域名功能」' +
+  '并至少配置一个 HTTPS 中转站点，或为该节点配置 HTTPS 地址（含 KMODE=3 HTTPS Hub）；已取消本次请求，未发送任何凭据。';
+
+/** 浏览器是否处于 HTTPS 页面（安全上下文） */
+export function isSecureHttpsContext(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.location.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+/** 该目标是否必须经 HTTPS 中转（HTTPS 页面 + http 目标） */
+export function requiresHttpsRelay(targetUrl: string): boolean {
+  if (!isSecureHttpsContext()) return false;
+  try {
+    return new URL(targetUrl, window.location.href).protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function outboundHostKey(domain: string): string {
+  return String(domain || '')
+    .replace(/^https?:\/\//i, '')
+    .split('/')[0]
+    .split('?')[0]
+    .split('#')[0]
+    .toLowerCase();
+}
+
+function asHttpsBase(domain: string): string | null {
+  const d = String(domain || '').trim().replace(/\/+$/, '');
+  return /^https:\/\//i.test(d) ? d : null;
+}
+
+export type OutboundRoute =
+  | { mode: 'direct'; reason: string }
+  | { mode: 'relay'; base: string; reason: string; securityOverride?: boolean }
+  | { mode: 'denied'; code: 'https_mixed_content' | 'no_https_relay'; message: string };
+
+/**
+ * 统一的安全出站路由决策：
+ * 1) HTTPS 页面 + http 目标：强制走 HTTPS 中转（覆盖 relayMode='direct' / PHP 反代节点直连约定）；
+ *    中转池未启用、池为空或无 https 域名时返回 denied（调用方不得发起明文 fetch）。
+ * 2) 其它场景：完全沿用旧选路语义（PHP 反代直连 > forceProxy > relayMode > 全局池）。
+ */
+export function resolveOutboundRoute(
+  targetUrl: string,
+  opts?: { relayMode?: NodeRelayMode; forceProxy?: string; isPhpProxyNode?: boolean }
+): OutboundRoute {
+  const target = String(targetUrl || '').trim();
+  if (!target) return { mode: 'direct', reason: 'empty-target' };
+  const targetHost = outboundHostKey(target);
+
+  if (requiresHttpsRelay(target)) {
+    const cfg = readProxyConfig();
+    const healthyHttps = (Array.isArray(cfg?.healthyDomains) ? cfg.healthyDomains : [])
+      .map(asHttpsBase)
+      .filter((d): d is string => !!d);
+    const allHttps = (Array.isArray(cfg?.domains) ? cfg.domains : [])
+      .map(asHttpsBase)
+      .filter((d): d is string => !!d);
+    const pool = healthyHttps.length ? healthyHttps : allHttps;
+    const usable = pool.filter(d => outboundHostKey(d) !== targetHost);
+    // 功能未开启（关闭视为“无可用中转→拒绝”，不是“允许直连”）/ 无 https 域名 → 拒绝
+    if (!cfg?.enabled || !Array.isArray(cfg.domains) || cfg.domains.length === 0 || usable.length === 0) {
+      return { mode: 'denied', code: 'no_https_relay', message: HTTPS_RELAY_DENIED_MESSAGE };
+    }
+    // forceProxy 仅在合法 https 且非自中转时优先（仍要求池功能已启用且有可用 https 中转）
+    const explicit = asHttpsBase(opts?.forceProxy || '');
+    if (explicit && outboundHostKey(explicit) !== targetHost) {
+      return { mode: 'relay', base: explicit, reason: 'https-security:forceProxy', securityOverride: true };
+    }
+    return {
+      mode: 'relay',
+      base: usable[Math.floor(Math.random() * usable.length)],
+      reason: 'https-security',
+      securityOverride: true,
+    };
+  }
+
+  // ---- 非安全强制场景：沿用既有语义 ----
+  if (opts?.isPhpProxyNode) return { mode: 'direct', reason: 'php-proxy-node' };
+  const explicit = String(opts?.forceProxy || '').trim().replace(/\/+$/, '');
+  if (explicit) {
+    if (outboundHostKey(explicit) === targetHost) return { mode: 'direct', reason: 'force-proxy-self' };
+    return { mode: 'relay', base: explicit, reason: 'forceProxy' };
+  }
+  const relayMode = opts?.relayMode ?? 'auto';
+  if (relayMode === 'direct') return { mode: 'direct', reason: 'relayMode-direct' };
+
+  const cfg = readProxyConfig();
+  if (!cfg) return { mode: 'direct', reason: 'no-proxy-config' };
+  const pool = Array.isArray(cfg.healthyDomains) ? cfg.healthyDomains : (Array.isArray(cfg.domains) ? cfg.domains : []);
+  const force = relayMode === 'force';
+  if (!cfg.enabled && !force) return { mode: 'direct', reason: 'proxy-disabled' };
+  if (pool.length === 0) return { mode: 'direct', reason: 'empty-pool' };
+  const isTargetHttps = /^https:\/\//i.test(target);
+  const shouldTunnel = force || !!cfg.allSites || !isTargetHttps;
+  if (!shouldTunnel) return { mode: 'direct', reason: 'https-target-kept-direct' };
+  const usable = pool
+    .map((d: string) => String(d || '').trim().replace(/\/+$/, ''))
+    .filter((d: string) => !!d && outboundHostKey(d) !== targetHost);
+  if (usable.length === 0) return { mode: 'direct', reason: 'only-self-relay' };
+  return {
+    mode: 'relay',
+    base: usable[Math.floor(Math.random() * usable.length)],
+    reason: force ? 'relayMode-force' : 'global-proxy',
+  };
+}

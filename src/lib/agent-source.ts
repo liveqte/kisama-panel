@@ -250,6 +250,19 @@ export function resolveAccelerator(cfg: AgentSourceConfig): GhAccelerator | null
   return base ? { ...found, base } : null;
 }
 
+/**
+ * 实际生效的加速节点 → Go 服务脚本内 KISAMA_GH_MIRROR 可用的前缀镜像。
+ * 前缀式节点（ghproxy / 自定义）直接透传其 base；jsDelivr 是改写式文件 CDN，
+ * 不能拼成 `{prefix}/{原始URL}`，因此回退到首个内置前缀镜像（先跳过脚本内直连 GitHub，
+ * 脚本自身候选链末尾仍保留 jsDelivr 回退）；未启用加速返回 ''（脚本维持直连优先逻辑）。
+ */
+export function resolveGhMirrorPrefix(acc: Pick<GhAccelerator, 'kind' | 'base'> | null): string {
+  if (!acc) return '';
+  if (acc.kind === 'prefix') return acc.base.trim().replace(/\/+$/, '');
+  const fallback = GH_ACCELERATORS.find(a => a.kind === 'prefix');
+  return fallback ? fallback.base.trim().replace(/\/+$/, '') : '';
+}
+
 /** 版本渠道 → raw 地址使用的 ref；custom 可填分支名（raw 直链 tag/分支通吃），失败抛错 */
 export async function resolveSourceRef(cfg: AgentSourceConfig): Promise<string> {
   if (cfg.versionChannel === 'custom') return cfg.customRef.trim();

@@ -69,7 +69,7 @@ const uiTools: AiToolSchema[] = [
     type: 'function',
     function: {
       name: 'navigate',
-      description: '打开面板/弹窗。node-panel 需要 node（节点名）+ target；settings 可带 tab。注意红线：内网映射面板的"创建隧道"按钮会真实创建 trycloudflare 隧道，代理升级弹窗的"锁定目标并启动升级"会热更新远端 agent——用户未明确要求时禁止点击，只读打开/关闭即可。',
+      description: '打开面板/弹窗。node-panel 需要 node（节点名）+ target；settings 可带 tab。注意红线：内网映射面板的"创建隧道"按钮会真实创建 trycloudflare 隧道，代理升级弹窗的"锁定目标并启动升级"会热更新远端 agent——用户未明确要求时禁止点击，只读打开/关闭即可。⚠️ 本工具仅用于打开界面；在节点上执行命令/查状态/管理文件请直接调用 node* 工具（如 nodeExec/nodeStatus/nodeListFiles），不要打开 terminal/terminal2/fileManager 面板替代操作。',
       parameters: S('打开面板', ['panel'], {
         panel: { type: 'string', enum: ['node-form', 'settings', 'node-panel', 'notifications', 'recycle-bin', 'agent-download'], description: '要打开的面板' },
         tab: { type: 'string', enum: ['keys', 'general', 'styles', 'scripts'], description: '仅 settings 使用：要切换的子页' },
@@ -321,12 +321,431 @@ const apiTools: AiToolSchema[] = [
 
 export const AI_TOOLS: AiToolSchema[] = [...uiTools, ...apiTools];
 
+// ==================== 方案 B：AgentClient 节点远程工具（30 个，node* 前缀） ====================
+// 与 AI_TOOLS 的 UI/API 工具不同：这些工具直接操作远端节点（走 AgentClient 的 /api/* 加密通道，
+// 不经过 MCP、不需要 mcp_token）。静态声明便于模型从第一轮直接看到完整 schema；
+// 风险等级/超时/观察上限统一维护在 NODE_TOOL_RISKS，确认层与 executor 都以此为准。
+
+export type NodeToolLevel = 'read' | 'write' | 'danger';
+
+export interface NodeToolRisk {
+  level: NodeToolLevel;
+  /** 确认弹窗与 trace 用的一句话说明 */
+  summary: string;
+  timeoutMs: number;
+  observCap: number;
+}
+
+export const NODE_TOOL_RISKS: Record<string, NodeToolRisk> = {
+  // ---- 只读（14） ----
+  nodeBaseInfo: { level: 'read', summary: '读取节点主机基础信息（已脱敏）', timeoutMs: 30_000, observCap: 4_000 },
+  nodeStatus: { level: 'read', summary: '读取节点实时资源状态', timeoutMs: 30_000, observCap: 4_000 },
+  nodeUpgradeStatus: { level: 'read', summary: '读取节点在线热升级状态', timeoutMs: 30_000, observCap: 4_000 },
+  nodeListFiles: { level: 'read', summary: '列出节点目录内容', timeoutMs: 30_000, observCap: 12_000 },
+  nodeReadFile: { level: 'read', summary: '分段读取节点文本文件', timeoutMs: 30_000, observCap: 12_000 },
+  nodeGrep: { level: 'read', summary: '搜索节点文本文件匹配行', timeoutMs: 30_000, observCap: 12_000 },
+  nodeTail: { level: 'read', summary: '读取节点文本文件末尾行', timeoutMs: 30_000, observCap: 12_000 },
+  nodeQueryFileAuthority: { level: 'read', summary: '查询节点文件权限', timeoutMs: 30_000, observCap: 8_000 },
+  nodeTaskStatus: { level: 'read', summary: '读取节点任务运行状态', timeoutMs: 30_000, observCap: 4_000 },
+  nodeGetTasks: { level: 'read', summary: '读取节点任务定义', timeoutMs: 30_000, observCap: 12_000 },
+  nodeGetTaskLogs: { level: 'read', summary: '读取节点任务日志/摘要', timeoutMs: 30_000, observCap: 12_000 },
+  nodeListArgoTunnels: { level: 'read', summary: '读取节点临时隧道清单', timeoutMs: 30_000, observCap: 8_000 },
+  nodeGetHubStatus: { level: 'read', summary: '读取节点 Hub 中继状态', timeoutMs: 30_000, observCap: 8_000 },
+  nodeGetProxyWhitelist: { level: 'read', summary: '读取节点反代端口白名单', timeoutMs: 30_000, observCap: 8_000 },
+  // ---- 写入 / 破坏性（16） ----
+  nodeExec: { level: 'danger', summary: '在节点上执行命令（高危）', timeoutMs: 180_000, observCap: 12_000 },
+  nodeSetFileAuthority: { level: 'danger', summary: '修改节点文件权限（高危）', timeoutMs: 30_000, observCap: 8_000 },
+  nodeDeleteFiles: { level: 'danger', summary: '删除节点文件（破坏性）', timeoutMs: 30_000, observCap: 8_000 },
+  nodeMoveFiles: { level: 'write', summary: '移动/重命名节点文件', timeoutMs: 30_000, observCap: 8_000 },
+  nodeCopyFiles: { level: 'write', summary: '复制节点文件', timeoutMs: 30_000, observCap: 8_000 },
+  nodeCreateDirectory: { level: 'write', summary: '在节点创建目录', timeoutMs: 30_000, observCap: 2_000 },
+  nodeZipItems: { level: 'write', summary: '在节点压缩文件', timeoutMs: 30_000, observCap: 8_000 },
+  nodeUnzipFile: { level: 'write', summary: '在节点解压文件', timeoutMs: 30_000, observCap: 8_000 },
+  nodeSetOneTimeTasks: { level: 'danger', summary: '覆盖节点一次性任务清单（高危）', timeoutMs: 30_000, observCap: 4_000 },
+  nodeSetCronTasks: { level: 'danger', summary: '覆盖节点定时任务（高危）', timeoutMs: 30_000, observCap: 4_000 },
+  nodeTriggerOneTimeTasks: { level: 'danger', summary: '立即执行节点全部一次性任务（高危）', timeoutMs: 60_000, observCap: 4_000 },
+  nodeClearTaskLogs: { level: 'write', summary: '清空节点任务日志', timeoutMs: 30_000, observCap: 4_000 },
+  nodeManageArgo: { level: 'danger', summary: '创建/删除临时隧道或绑定 shz.al（高危）', timeoutMs: 30_000, observCap: 8_000 },
+  nodeManageHub: { level: 'danger', summary: '动态注册/注销节点 Hub 中继（高危）', timeoutMs: 30_000, observCap: 8_000 },
+  nodeManageProxyWhitelist: { level: 'danger', summary: '修改节点反代端口白名单（高危）', timeoutMs: 30_000, observCap: 8_000 },
+  nodeTriggerUpgrade: { level: 'danger', summary: '触发节点在线热升级/进程切换（最高危）', timeoutMs: 600_000, observCap: 4_000 },
+};
+
+const nodeStr = str;
+const nodeArr = (description: string, items: Record<string, any> = { type: 'string' }) => ({
+  type: 'array',
+  items,
+  description,
+});
+const nodeObj = (description: string, valueSchema: Record<string, any> = { type: 'string' }) => ({
+  type: 'object',
+  additionalProperties: valueSchema,
+  description,
+});
+
+const nodeTools: AiToolSchema[] = [
+  // ---- 只读 ----
+  {
+    type: 'function',
+    function: {
+      name: 'nodeBaseInfo',
+      description: '获取节点主机基础信息（系统/架构/内核/CPU 型号与核数/内存总量/交换总量/磁盘总量/GPU/虚拟化/版本/IP，已脱敏）。查主机配置、系统版本、总内存等静态信息用本工具；查实时剩余内存用 nodeStatus。',
+      parameters: S('读取节点基础信息', ['node'], { node: nodeStr('节点名称或 id（精确匹配）') }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeStatus',
+      description: '获取节点实时资源状态：CPU 使用率、内存与交换占用（总量/已用，可算可用内存）、磁盘占用、负载、网络流量、连接数、运行时间、进程数。查"可用内存/内存用了多少/CPU 负载/磁盘剩余/运行多久"等实时状态用本工具。',
+      parameters: S('读取节点实时状态', ['node'], { node: nodeStr('节点名称或 id（精确匹配）') }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeUpgradeStatus',
+      description: '获取节点在线热升级状态（升级模式 managed/alone、当前版本、进行中的切换、最近切换结果；需要 agent 0.7.3+，旧版返回不支持）。',
+      parameters: S('读取节点升级状态', ['node'], { node: nodeStr('节点名称或 id') }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeListFiles',
+      description: '列出节点指定目录下的文件/子目录（名称、大小、权限、路径）。',
+      parameters: S('列出节点目录', ['node', 'path'], {
+        node: nodeStr('节点名称或 id'),
+        path: nodeStr('节点沙箱根目录内的目录路径（相对路径，如 ./ 或 .tmp；文件管理器起始为 ./，越界会被拒绝）'),
+        recursive: { type: 'boolean', description: '是否递归列出子目录，默认 false' },
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeReadFile',
+      description: '读取节点上的文本文件内容（带行号，单次最多返回 12000 字符；二进制文件只返回路径/大小/编码等元信息）。支持 offset/limit 按行分段读取：默认从第 1 行起最多 2000 行，超长/截断时回传「共 X 行，已截断」与下一段 offset 提示；大文件（>1MB）自动经下载通道读取，无需 nodeExec。全文搜索用 nodeGrep，查看末尾用 nodeTail。',
+      parameters: S('分段读取节点文件', ['node', 'path'], {
+        node: nodeStr('节点名称或 id'),
+        path: nodeStr('节点沙箱根目录内的文件路径（相对路径，如 ./a.txt 或 .tmp/a.txt）'),
+        offset: { type: 'integer', minimum: 1, description: '起始行号（从 1 开始，默认 1）' },
+        limit: { type: 'integer', minimum: 1, maximum: 2000, description: '读取行数（1~2000，默认 2000；仍受单次 12000 字符上限约束）' },
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeGrep',
+      description: '在节点文本文件中搜索匹配行（只读，不弹确认；返回命中行号、匹配总数与「共 X 行，已截断」元信息；支持 >1MB 大文件，无需 nodeExec）。默认按普通文本子串匹配，regex=true 时按正则表达式匹配。适合在日志/配置中定位关键词。',
+      parameters: S('搜索节点文件', ['node', 'path', 'pattern'], {
+        node: nodeStr('节点名称或 id'),
+        path: nodeStr('节点沙箱根目录内的文本文件路径（相对路径）'),
+        pattern: nodeStr('搜索关键词/正则表达式（非空）'),
+        regex: { type: 'boolean', description: '是否把 pattern 当作正则表达式，默认 false（普通文本子串）' },
+        caseSensitive: { type: 'boolean', description: '是否区分大小写，默认 true' },
+        maxMatches: { type: 'integer', minimum: 1, maximum: 500, description: '最多返回的命中行数（1~500，默认 50）；超出会回传「共 N 行命中，已截断」' },
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeTail',
+      description: '读取节点文本文件的末尾若干行（只读，不弹确认；带行号与「共 X 行」元信息；支持 >1MB 大文件，无需 nodeExec）。适合查看日志最新尾部。',
+      parameters: S('读取节点文件末尾', ['node', 'path'], {
+        node: nodeStr('节点名称或 id'),
+        path: nodeStr('节点沙箱根目录内的文本文件路径（相对路径）'),
+        lines: { type: 'integer', minimum: 1, maximum: 2000, description: '读取末尾行数（1~2000，默认 100）' },
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeQueryFileAuthority',
+      description: '查询节点上一组路径的权限信息（权限位/是否可读可写可执行/挂载只读等）。',
+      parameters: S('查询节点文件权限', ['node', 'paths'], {
+        node: nodeStr('节点名称或 id'),
+        paths: nodeArr('要查询的路径数组（非空，相对节点文件根目录）'),
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeTaskStatus',
+      description: '读取节点任务运行状态：一次性任务是否有待执行/数量，定时任务是否激活/数量/检查间隔。',
+      parameters: S('读取节点任务状态', ['node'], { node: nodeStr('节点名称或 id') }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeGetTasks',
+      description: '读取节点任务定义：kind=onetime 返回一次性任务命令清单；kind=cron 返回定时任务映射（时间表达式 → 命令）。',
+      parameters: S('读取节点任务定义', ['node', 'kind'], {
+        node: nodeStr('节点名称或 id'),
+        kind: { type: 'string', enum: ['onetime', 'cron'], description: '任务类型：onetime 一次性 / cron 定时' },
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeGetTaskLogs',
+      description: '读取节点任务日志或日志摘要：kind=onetime/cron 返回最近执行日志（可指定条数 1~100，默认 20）；kind=summary 返回成功/失败统计。',
+      parameters: S('读取节点任务日志', ['node', 'kind'], {
+        node: nodeStr('节点名称或 id'),
+        kind: { type: 'string', enum: ['onetime', 'cron', 'summary'], description: '日志类型：onetime / cron / summary' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: '返回日志条数（1~100，默认 20；summary 忽略）' },
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeListArgoTunnels',
+      description: '列出节点当前存活的临时内网映射隧道（公网域名、本地端口、创建时间、状态、shz.al 绑定信息）。',
+      parameters: S('列出节点临时隧道', ['node'], { node: nodeStr('节点名称或 id') }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeGetHubStatus',
+      description: '读取节点 Hub 中继状态（KMODE=3 静态实例与动态注册表：kname/url/端口/状态/中继计数）。',
+      parameters: S('读取节点 Hub 状态', ['node'], { node: nodeStr('节点名称或 id') }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeGetProxyWhitelist',
+      description: '读取节点反代端口白名单快照（hub / local 两组的 env_ports、runtime_ports、effective_ports 与 kstore_enabled；go/php 旧版可能不支持）。',
+      parameters: S('读取节点反代白名单', ['node'], { node: nodeStr('节点名称或 id') }),
+    },
+  },
+  // ---- 写入 / 破坏性 ----
+  {
+    type: 'function',
+    function: {
+      name: 'nodeExec',
+      description: '在节点上执行一条 shell 命令并返回输出、退出码与是否超时（高危，执行前会弹窗确认）。非零退出码或超时按失败回传。⭐远程节点执行命令的唯一首选方式：直接调用本工具，禁止打开终端 UI 再输入命令（终端为 xterm 画布，没有可输入的 DOM 输入框）。复杂任务可把可安全串联的命令用 && 合并。',
+      parameters: S('在节点执行命令', ['node', 'cmd'], {
+        node: nodeStr('节点名称或 id'),
+        cmd: nodeStr('要执行的命令文本'),
+        cwd: nodeStr('工作目录（可选）'),
+        env: nodeObj('额外环境变量键值对（可选，值必须为字符串）'),
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeSetFileAuthority',
+      description: '修改节点上一组文件/目录的权限（高危，执行前会弹窗确认）。',
+      parameters: S('修改节点文件权限', ['node', 'permissions'], {
+        node: nodeStr('节点名称或 id'),
+        permissions: nodeObj('路径 → 权限字符串映射，如 {".tmp/a.sh":"755"}（路径相对节点文件根目录）'),
+        recursive: { type: 'boolean', description: '是否递归修改目录，默认 false' },
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeDeleteFiles',
+      description: '删除节点上的文件或目录（破坏性，执行前会弹窗确认）。返回成功/失败/未找到统计。',
+      parameters: S('删除节点文件', ['node', 'paths'], {
+        node: nodeStr('节点名称或 id'),
+        paths: nodeArr('要删除的路径数组（非空，相对节点文件根目录）'),
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeMoveFiles',
+      description: '移动或重命名节点上的文件/目录（执行前会弹窗确认）。mappings 为旧路径 → 新路径映射。',
+      parameters: S('移动节点文件', ['node', 'mappings'], {
+        node: nodeStr('节点名称或 id'),
+        mappings: nodeObj('旧路径 → 新路径映射，如 {".tmp/a.txt":".tmp/b.txt"}（相对节点文件根目录）'),
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeCopyFiles',
+      description: '复制节点上的文件/目录（执行前会弹窗确认）。mappings 为源路径 → 目标路径映射。',
+      parameters: S('复制节点文件', ['node', 'mappings'], {
+        node: nodeStr('节点名称或 id'),
+        mappings: nodeObj('源路径 → 目标路径映射（相对节点文件根目录）'),
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeCreateDirectory',
+      description: '在节点上创建目录（执行前会弹窗确认）。',
+      parameters: S('创建节点目录', ['node', 'path'], {
+        node: nodeStr('节点名称或 id'),
+        path: nodeStr('要创建的目录路径（相对节点文件根目录，如 .tmp/newdir）'),
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeZipItems',
+      description: '在节点上将指定路径下的若干项压缩为 ZIP 归档（执行前会弹窗确认）。',
+      parameters: S('压缩节点文件', ['node', 'path', 'items'], {
+        node: nodeStr('节点名称或 id'),
+        path: nodeStr('目标 ZIP 文件路径（不是工作目录，如 .tmp/out.zip）'),
+        items: nodeArr('待压缩的文件/目录路径数组（相对节点文件根目录，如 [".tmp/a.txt"]）'),
+        flat: { type: 'boolean', description: '是否扁平打包（不保留目录结构），默认 false' },
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeUnzipFile',
+      description: '在节点上解压 ZIP 文件（执行前会弹窗确认）。注意 overwrite 默认 true，会覆盖目标目录同名文件。',
+      parameters: S('解压节点文件', ['node', 'path'], {
+        node: nodeStr('节点名称或 id'),
+        path: nodeStr('要解压的 ZIP 文件路径（相对节点文件根目录）'),
+        destPath: nodeStr('解压目标目录（可选，缺省为压缩包所在目录；相对节点文件根目录）'),
+        overwrite: { type: 'boolean', description: '是否覆盖已存在文件，默认 true（会覆盖同名文件）' },
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeSetOneTimeTasks',
+      description: '覆盖节点的一次性任务命令清单（高危，执行前会弹窗确认；原清单会被整体替换）。',
+      parameters: S('覆盖节点一次性任务', ['node', 'tasks'], {
+        node: nodeStr('节点名称或 id'),
+        tasks: nodeArr('完整的一次性任务命令清单（字符串数组）'),
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeSetCronTasks',
+      description: '覆盖节点的定时任务配置（高危，执行前会弹窗确认；原配置会被整体替换）。',
+      parameters: S('覆盖节点定时任务', ['node', 'tasks'], {
+        node: nodeStr('节点名称或 id'),
+        tasks: nodeObj('完整的定时任务映射（cron 表达式 → 命令）'),
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeTriggerOneTimeTasks',
+      description: '立即执行节点上全部待执行的一次性任务（高危，执行前会弹窗确认）。',
+      parameters: S('立即执行一次性任务', ['node'], { node: nodeStr('节点名称或 id') }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeClearTaskLogs',
+      description: '清空节点上指定类型（onetime/cron）的任务执行日志（执行前会弹窗确认）。',
+      parameters: S('清空节点任务日志', ['node', 'kind'], {
+        node: nodeStr('节点名称或 id'),
+        kind: { type: 'string', enum: ['onetime', 'cron'], description: '要清空的日志类型' },
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeManageArgo',
+      description: '管理节点临时内网映射隧道（高危，执行前会弹窗确认）。action=create 创建隧道（端口可选，可指定 duplicate/quic/shz/shz_name/shz_key）；delete 删除隧道（需 port）；bind 给隧道绑定 shz.al 上报（需 port）；unbind 解绑（需 port）。',
+      parameters: S('管理节点临时隧道', ['node', 'action'], {
+        node: nodeStr('节点名称或 id'),
+        action: { type: 'string', enum: ['create', 'delete', 'bind', 'unbind'], description: '操作类型' },
+        port: { type: 'integer', minimum: 1, maximum: 65535, description: '端口（delete/bind/unbind 必填；create 可选，缺省用 agent 监听端口）' },
+        tunnel_domain: nodeStr('隧道域名（同端口多隧道时精确定位，可选）'),
+        duplicate: { type: 'boolean', description: 'create 时是否允许同端口重复创建（可选）' },
+        quic: { type: 'boolean', description: 'create 时是否使用 QUIC 传输（可选）' },
+        shz: { type: 'boolean', description: 'create 后是否绑定 shz.al 上报（可选）' },
+        shz_name: nodeStr('shz.al 上报名称（可选；节点未配置 KNAME 时 bind 必须显式提供，≥3 字符）'),
+        shz_key: nodeStr('shz.al 管理密钥（可选，敏感参数，不会回显）'),
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeManageHub',
+      description: '管理节点 Hub 中继注册（高危，执行前会弹窗确认）。action=register 动态注册 Hub（需 hub 与 kname，ports 可选）；action=unregister 注销注册（需 kname）。',
+      parameters: S('管理节点 Hub 中继', ['node', 'action'], {
+        node: nodeStr('节点名称或 id'),
+        action: { type: 'string', enum: ['register', 'unregister'], description: '操作类型' },
+        hub: nodeStr('Hub 基址（register 必填，如 https://hub.example.com）'),
+        kname: nodeStr('注册名（register/unregister 必填）'),
+        ports: nodeArr('端口反代白名单（register 可选，数字数组）', { type: 'integer', minimum: 1, maximum: 65535 }),
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeManageProxyWhitelist',
+      description: '管理节点反代端口白名单（高危，执行前会弹窗确认）。action=set 覆盖指定组（scope 必填 local/hub，ports 必填数组）；action=clear 清空指定组运行时白名单（scope 必填，禁止省略）。',
+      parameters: S('管理节点反代白名单', ['node', 'action', 'scope'], {
+        node: nodeStr('节点名称或 id'),
+        action: { type: 'string', enum: ['set', 'clear'], description: '操作类型' },
+        scope: { type: 'string', enum: ['local', 'hub'], description: '白名单分组：local 本地反代 / hub 中继反代' },
+        ports: nodeArr('端口列表（set 必填；clear 忽略）', { type: 'integer', minimum: 1, maximum: 65535 }),
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'nodeTriggerUpgrade',
+      description: '触发节点在线热升级/管理器进程切换（最高危，执行前弹窗确认，可能短暂中断节点服务；需要 agent 0.7.3+）。version、sha256 必填；path 与 url 必须且只能提供一个（二选一）。',
+      parameters: S('触发节点热升级', ['node', 'version', 'sha256'], {
+        node: nodeStr('节点名称或 id'),
+        version: nodeStr('目标版本号'),
+        sha256: nodeStr('升级包 SHA-256 摘要'),
+        path: nodeStr('节点本地升级包路径（与 url 二选一）'),
+        url: nodeStr('升级包下载地址（与 path 二选一）'),
+        env: nodeObj('附加环境变量（可选）'),
+        allow_downgrade: { type: 'boolean', description: '是否允许降级（可选，默认 false）' },
+      }),
+    },
+  },
+];
+
+export const NODE_TOOLS: AiToolSchema[] = nodeTools;
+
+export function isNodeToolName(name: string): boolean {
+  return typeof name === 'string' && Object.prototype.hasOwnProperty.call(NODE_TOOL_RISKS, name);
+}
+
+export function getNodeToolRisk(name: string): NodeToolRisk | undefined {
+  return isNodeToolName(name) ? NODE_TOOL_RISKS[name] : undefined;
+}
+
+
 /** 工具名 → 是否写入类（零写入警告/教训提取用） */
 export const MUTATION_TOOLS = new Set([
   'input', 'clear', 'click', 'navigate', 'theme',
   'syncNode', 'probeIpInfo', 'addNodes', 'clearNotifications',
   'setCustomStyle', 'editCustomStyle', 'setCustomScript', 'editCustomScript',
   'removeNodes', 'restoreNodes', 'updateProxyPool', 'updateNodes',
+  // 方案 B：节点写入/破坏性工具兜底（结果 meta.mutation 优先；无 meta 时保守视为写入）
+  ...Object.entries(NODE_TOOL_RISKS).filter(([, r]) => r.level !== 'read').map(([n]) => n),
 ]);
 
 /** 工具名 → 是否内容型读取（观察不截断） */
@@ -346,7 +765,16 @@ export const LIST_RESULT_TOOLS = new Set([
 
 /** 工具观察回传上限：内容读取/清单类 12000，其余 300 */
 export function observCap(toolName: string): number {
+  const nodeRisk = getNodeToolRisk(toolName);
+  if (nodeRisk) return nodeRisk.observCap;
   return CONTENT_READ_TOOLS.has(toolName) || LIST_RESULT_TOOLS.has(toolName) ? 12_000 : 300;
+}
+
+/** 节点工具优先读取结果 meta.observCap（动态上限）；否则回退静态表 */
+export function observCapForResult(toolName: string, result?: { meta?: Record<string, unknown> } | null): number {
+  const cap = result?.meta?.observCap;
+  if (typeof cap === 'number' && Number.isFinite(cap) && cap > 0) return Math.floor(cap);
+  return observCap(toolName);
 }
 
 /** 删除/清理自定义资产时必须先调用的轻量探针 */
@@ -354,12 +782,40 @@ export const ASSET_PROBE_TOOL = 'inspectCustomAssets';
 
 /** 工具名 → 执行超时（ms） */
 export function toolTimeoutMs(name: string): number {
+  const nodeRisk = getNodeToolRisk(name);
+  if (nodeRisk) return nodeRisk.timeoutMs;
   if (['syncNode', 'probeIpInfo', 'addNodes', 'updateNodes'].includes(name)) return 180_000;
   return 15_000;
 }
 
 /** trace 卡片用单行描述 */
+/** 敏感参数摘要打码（key/token/secret/pass/priv 等字段值替换为 ***） */
+export function redactArgsForDisplay(args: Record<string, any>, maxLen = 80): string {
+  const mask = (v: any): any => {
+    if (Array.isArray(v)) return v.map(mask);
+    if (v && typeof v === 'object') {
+      const out: Record<string, any> = {};
+      for (const [k, val] of Object.entries(v)) {
+        out[k] = /(key|token|secret|pass|priv|pem|ecdsa|ecies)/i.test(k) ? '***' : mask(val);
+      }
+      return out;
+    }
+    return v;
+  };
+  let text = '';
+  try { text = JSON.stringify(mask(args ?? {})); } catch { text = String(args ?? ''); }
+  return text.length > maxLen ? text.slice(0, maxLen) + '…' : text;
+}
+
 export function describeTool(name: string, args: Record<string, any>): string {
+  const nodeRisk = getNodeToolRisk(name);
+  if (nodeRisk) {
+    const node = String(args?.node ?? '?');
+    const action = args?.action ? ` action=${args.action}` : '';
+    const detail = args?.cmd ? ` cmd=${String(args.cmd).slice(0, 40)}` : '';
+    const params = redactArgsForDisplay(args, 80);
+    return `节点 ${node} · ${nodeRisk.summary}${action}${detail}${params && params !== '{}' ? ` ${params}` : ''}`;
+  }
   switch (name) {
     case 'click': return `点击 ${args.target ?? ''}`;
     case 'input': return `输入 "${String(args.value ?? '').slice(0, 40)}" → ${args.target ?? ''}`;

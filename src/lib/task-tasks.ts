@@ -471,3 +471,28 @@ export function isOnetimeLifecycleLockError(err: unknown): boolean {
 export function onetimeLifecycleLockNotice(prefix = ''): string {
   return `${prefix}节点在线，但 Java/Java11 代理 < 0.7.2 已在本生命周期执行过启动任务，任务表暂不支持热更新；修改已保留在本地，升级代理到 0.7.2+ 后自动下发`
 }
+
+// ==================== ⏰ Cron 常用预设 ====================
+// 全局任务中心与单节点任务管理共用：列表框选中即替换/填入表达式，仍可手动微调（输入框始终可自由输入）
+export const DEFAULT_CRON_EXPR = '0 8 * * *' // 每天 8:00
+
+export const CRON_PRESETS: Array<{ label: string; expr: string }> = [
+  { label: '每天 8:00', expr: DEFAULT_CRON_EXPR },
+  { label: '每小时整点', expr: '0 * * * *' },
+  { label: '每周一 8:00', expr: '0 8 * * 1' },
+  { label: '每月 1 号 8:00', expr: '0 8 1 * *' },
+  { label: '每分钟', expr: '* * * * *' },
+]
+
+export const CRON_PRESET_CUSTOM = '__custom__'
+
+/** 当前表达式对应的预设（无匹配则回落「自定义」），用于列表框的双向显示 */
+export function cronPresetOf(expr: string): string {
+  const hit = CRON_PRESETS.find(p => p.expr === expr.trim())
+  return hit ? hit.expr : CRON_PRESET_CUSTOM
+}
+
+/** 选择预设时写入新表达式；选「自定义」保留用户当前手输的值 */
+export function applyCronPreset(current: string, value: string): string {
+  return value === CRON_PRESET_CUSTOM ? current : value
+}

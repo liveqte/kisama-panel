@@ -772,6 +772,7 @@ const getTerminalWsUrl = (node: AgentNode) => {
     :confirm-text="confirmState.opts?.confirmText"
     :cancel-text="confirmState.opts?.cancelText"
     :danger="confirmState.opts?.danger"
+    :topmost="confirmState.opts?.topmost"
     @confirm="resolveConfirm(true)"
     @cancel="resolveConfirm(false)"
   >
@@ -806,6 +807,7 @@ const getTerminalWsUrl = (node: AgentNode) => {
   --z-drawer: 2100;       /* 右侧抽屉（回收站/通知中心） */
   --z-dialog: 2200;       /* 确认对话框（永远盖过抽屉与普通弹窗） */
   --z-ai: 2300;           /* AI 助手悬浮层（盖过确认框：AI 操作模态内表单时面板仍可见可点，且不阻挡主页交互） */
+  --z-ai-dialog: 2400;    /* AI 助手设置弹窗（属 AI 助手自身的配置界面，必须盖过 AI 助手面板，不被遮挡） */
   --z-toast: 9999;        /* 全局 toast / 全屏预览 */
 
   --bg: #f5f7fa;

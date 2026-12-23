@@ -18,7 +18,8 @@ src/
 ├── components/
 │   ├── AgentDownload.vue            # 🧩 探针下载中心：按语言轨道生成含公钥的部署配置包
 │   ├── AiAssistant.vue              # 🧩 AI 助手悬浮面板：右上角气泡 ⇄ 可拖动聊天面板（pointer-events 穿透不阻挡主页交互，
-│   │                                #    z-index 走 --z-ai），会话切换/新建/删除(确认弹窗+执行中禁用)、执行计划 trace 卡(实时打勾+停止)、AI 接口配置弹窗
+│   │                                #    z-index 走 --z-ai），会话切换/新建/删除(确认弹窗+执行中禁用)、执行计划 trace 卡(实时打勾+停止)、
+│   │                                #    对话页供应商/模型切换条、AI 接口配置弹窗（多供应商+每供应商模型清单、GET /models 探测模型、模型可用性测试）
 │   ├── AiPrompt.vue                 # 🧩 AI 助手弹窗：面向单个节点的智能命令生成与执行
 │   ├── ArgoTunnel.vue               # 🧩 Argo 临时隧道管理：节点内网端口映射为 trycloudflare 公网域名
 │   ├── DialogModal.vue              # 🧩 通用对话框：modal(居中)/drawer(右抽屉)/fullscreen 三形态、showFooter/danger 选项、
@@ -59,7 +60,7 @@ src/
 │                                    #    📱 useKeyboardInset 软键盘检测收缩弹窗高度（iOS 防输入行遮挡）
 │   ├── Terminal2.vue                # 🧩 全能终端：WebSocket 直连 + Noise 加密，支持最小化悬浮窗拖拽(Pointer Events 触屏可拖)、主题独立切换；
 │                                    #    📱 视口自愈：window resize/visualViewport(软键盘/旋屏) → rAF 合并触发 FitAddon refit
-│   ├── UpdateModal.vue              # 🧩 代理端热升级确认弹窗：选择轨道与目标文件（远程文件浏览复用环境探测会话）；form-row 可换行、资产选择器 min() 宽度
+│   ├── UpdateModal.vue              # 🧩 代理端热升级确认弹窗：选择轨道与目标文件（远程文件浏览复用环境探测会话）；探测 /api/upgrade 展示管理器/单进程/旧版模式徽章与动态升级说明；form-row 可换行、资产选择器 min() 宽度
 │   └── WebDavLogin.vue              # 🧩 WebDAV 登录/云同步账号弹窗：连接参数、测试连接(结果复用)、
 │                                    #    高级设置(CORS 中转域名联动设置页中转池)、退出登录
 │
@@ -93,12 +94,16 @@ src/
 │   │   │                            #    元素高亮反馈、遇错即停、单动作超时、可随时 abort；
 │   │   │                            #    api 白名单快捷通道(getNodeList/listProxies/syncNode/addNodes/clearNotifications/
 │   │   │                            #    setCustomStyle/setCustomScript 等)直达响应式链路，UI 没有的控制粒度(如指定中转)唯此处可行
-│   │   ├── llm.ts                   #    脑：OpenAI 兼容 /chat/completions 客户端 —— 直连/自动/强制中转三模式(复用 kisamaproxy 链路)、
-│   │   │                            #    🔒出站脱敏(本地密钥精确替换 + PEM/64Hex 模式替换)、计划 JSON 容错解析
+│   │   ├── node-tools.ts            #    方案 B 节点远程工具执行适配器：30 个 node* 静态工具的节点解析/参数校验/只读二次校验/
+│   │   │                            #    AgentClient 调用/结果摘要截断脱敏/meta 与 mutation 语义；写前会话预热防重复执行
+│   │   ├── llm.ts                   #    脑：OpenAI 兼容客户端，按供应商协议走 /chat/completions 或 /responses(Responses API) ——
+│   │   │                            #    直连/自动/强制中转三模式(复用 kisamaproxy 链路)、🔒出站脱敏(原文级深度脱敏：localStorage 按 key 实时缓存精确替换 +
+│   │   │                            #    会话级临时密钥/MCP token 登记替换 + PEM/0x·分段 64Hex/Bearer/JSON 敏感字段/share 链接模式替换)、
+│   │   │                            #    计划 JSON 容错解析、供应商模型探测(listProviderModels GET /models)与单模型可用性测试(testModelAvailability)
 │   │   ├── registry.ts              #    眼(静态)：应用地图+动作词表+快捷 API 目录+双主题 CSS 变量知识
 │   │   │                            #    +外链脚本注入时序陷阱与实测可用播放器模板 → system prompt
 │   │   ├── snapshot.ts              #    眼(动态)：当前状态(主题/弹层/节点/通知/中转池)+可见控件序列化(弹层内优先，上限100)，
-│   │   │                            #    🔒敏感字段只报"已填写"不采集值
+│   │   │                            #    🔒敏感字段与 data-ai-sensitive 控件只报"已填写"不采集值
 │   │   └── types.ts                 #    共享类型与 AI 配置存取(kisama_ai_config)
 │   ├── agent-source.ts              # 🔧 Agent 源码分发：AGENT_REPO 常量、GitHub 最新 release tag 拉取、
 │   │                                #    公钥占位符正则(PY/JS)、Python Unicode 转义（唯一实现）
@@ -116,7 +121,7 @@ src/
 │   ├── github.ts                    # 🐙 GitHub 输入识别：parseRepo(owner/repo 或整条 URL)、
 │   │                                #    parseWorkflow(裸名/.github/workflows 全路径/workflows 前缀 → 归一)、
 │   │                                #    validateRef(分支/tag)、tokenShapeHint(ghp_/github_pat_ 形态提示)
-│   ├── key-normalize.ts             # 🔧 密钥粘贴净化：剔除多余空行/行尾空格/\r\n，展示层干净复制
+│   ├── key-normalize.ts             # 🔧 密钥粘贴净化：剔除多余空行/行尾空格/\r\n/ECIES 0x 前缀，ECDSA PEM 归一 64Hex，展示层干净复制
 │   ├── node-meta.ts                 # 🔧 节点元信息：相对时间/系统图标/架构格式化、
 │   │                                #    版本特性开关(isPhpNode/isLegacyAgent/hasAiAutomation/hasArgoTunnel)——Card/Table 共用
 │   ├── node-stable.ts               # 🔧 节点稳定特征投影：仅保留用户配置字段（剔除探针缓存），
@@ -154,8 +159,8 @@ src/
 │   │   │                            #    telegram-notify(Bot sendMessage,响应 ok:true 判成功) / log-line(时间戳日志) / custom-script(任意 shell)
 │   │   │                            #    互斥组 group='reachability'：网络连通性与隧道域名检查选其一即自动换掉另一个
 │   │   └── templates/custom.ts      #    模板「模板自定义」：预设组合（GitHub 任务触发 / 网络不通时执行自定义脚本）
-│   ├── update.ts                    # 🚀 代理端热升级引擎：GitHub Release 多语言轨道源码拉取与特征织入、
-│   │                                #    调用 upload-chunk 共享引擎完成裸流分块上传
+│   ├── update.ts                    # 🚀 代理端热升级引擎：GitHub Release 多语言轨道源码拉取与特征织入；
+│   │                                #    0.7.3+ 管理器模式走 GET/POST /api/upgrade 暂存切换并轮询健康门控结果，旧版/alone 回退裸流分块上传覆盖文件
 │   ├── upload-chunk.ts              # 🚀 上传链路共享内核：分块大小决策(中转1MB/直连2MB)、裸流重试、
 │   │                                #    路径切分、裸流分块上传引擎(FileManager 与 update 共用)
 │   ├── validatePemKey.ts            # 🔧 私钥格式校验：ECDSA(PEM) / ECIES(Hex)
@@ -185,8 +190,9 @@ src/
 | `kisama_status_board_url` | useNodes / Setting | 监测面板（Kisama Infrastructure Status Board）自定义地址：留空时默认取 `kisama_status_page_config` 接收端 PHP URL 同目录的 `index.html`，两者皆空才不显示顶栏入口 |
 | `kisama_custom_style` / `kisama_custom_script` | Setting | 注入的美化样式与脚本 |
 | `kisama_webdav_config` | WebDavLogin | WebDAV 连接参数（不随云同步上云） |
-| `kisama_ai_config` | lib/ai/types | AI 助手接口配置（baseURL / apiKey / model / 请求模式） |
+| `kisama_ai_config` | lib/ai/types | AI 助手接口配置（多供应商 providers / activeProviderId + 顶层兼容字段 baseURL / apiKey / model / 请求模式 / 协议类型 protocol（chat 默认 / responses）+ 节点远程工具 nodeTools.enabled/readOnlyOnly/confirmDangerous；旧版单供应商配置自动迁移并默认 protocol=chat） |
 | `kisama_ai_sessions` | useAiSessions | AI 助手会话历史（上限 30 会话 × 200 消息） |
 | `kisama_ai_panel_pos` | AiAssistant | AI 面板拖动位置 |
+| `kisama_ai_panel_size` | AiAssistant | AI 面板缩放后的宽高（未自定义时走默认尺寸） |
 | `kisama_sync_state_hash` / `_at` | configsync | 本地同步账本（设备私有，不入备份包） |
 | `node_preview_visible` / `node_preview_persistent` | usePreview | 悬浮预览偏好 |

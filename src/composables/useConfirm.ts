@@ -11,6 +11,8 @@ export interface ConfirmOptions {
   cancelText?: string;
   /** 危险操作样式（确认按钮呈红色） */
   danger?: boolean;
+  /** 盖过 AI 助手悬浮层（--z-ai-dialog）；AI 助手自身触发的确认框需开启，否则会被面板遮挡无法点击 */
+  topmost?: boolean;
 }
 
 const confirmState = ref<{ visible: boolean; opts: ConfirmOptions | null }>({

@@ -7,7 +7,7 @@ import { p256 } from '@noble/curves/nist.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { hmac } from '@noble/hashes/hmac.js';
 import { gcm } from '@noble/ciphers/aes';
-import { readProxyConfig } from './proxy-health';
+import { readProxyConfig, resolveOutboundRoute } from './proxy-health';
 import { isVersionAtLeast } from './version';
 import { MIN_SUPPORTED_AGENT_VERSION } from './node-meta';
 import { b64ToBytes, bytesToB64, bytesToHex, hexToBytes } from './b64';
@@ -483,6 +483,57 @@ export interface ProxyWhitelistClearResponse {
   local: ProxyWhitelistGroupView;
 }
 
+// ==================== 动态升级与管理器模式（docs/API.MD 十五，agent 0.7.3+） ====================
+
+/** 切换窗口标记（GET /api/upgrade 的 pending） */
+export interface UpgradePending {
+  from?: string;
+  to?: string;
+  at?: number;
+}
+
+/** 最近一次切换结果（GET /api/upgrade 的 last） */
+export interface UpgradeLast {
+  result: 'ok' | 'rolled_back' | 'failed';
+  from?: string;
+  to?: string;
+  at?: number;
+  reason?: string;
+}
+
+/** GET /api/upgrade 响应：mode / 当前版本 / 进行中的切换 / 最近结果 / 数据目录与暂存路径 */
+export interface UpgradeStatusResponse {
+  status: string;
+  mode: 'managed' | 'alone';
+  version: string;
+  pid: number | null;
+  pending: UpgradePending | null;
+  last: UpgradeLast | null;
+  data_dir: string | null;
+  staging: string | null;
+  message?: string;
+}
+
+/** POST /api/upgrade 请求体：path 与 url 必须且只能提供一个 */
+export interface UpgradeTriggerRequest {
+  version: string;
+  sha256: string;
+  path?: string;
+  url?: string;
+  env?: Record<string, string>;
+  allow_downgrade?: boolean;
+}
+
+/** POST /api/upgrade 成功响应：switching 已受理 / already_current 目标与当前一致 */
+export interface UpgradeTriggerResponse {
+  status: string;
+  mode: 'managed';
+  result: 'switching' | 'already_current';
+  from?: string;
+  to?: string;
+  version?: string;
+}
+
 export class AgentAPIError extends Error {
   public readonly statusCode: number;
   public readonly data: unknown;
@@ -906,18 +957,22 @@ export class AgentClient {
 
   /**
    * 智能中传调度：选出中转站点（返回站点前缀，如 https://relay.example.com；不可用则返回 null 直连）。
-   * 判定逻辑统一在模块级 pickProxyTunnelFor，此处仅补充实例自身语义。
-   * 优先级：PHP 反代节点直连 > forceProxy 单次显式指令 > relayMode（direct/force）> 全局语义。
+   * 判定统一走 proxy-health.resolveOutboundRoute：
+   * - HTTPS 页面 + http 目标：强制经 HTTPS 中转（覆盖 PHP 反代直连 / relayMode='direct'），无可用中转抛 denied 错误；
+   * - 其它场景：PHP 反代节点直连 > forceProxy > relayMode（direct/force）> 全局语义（与旧行为一致）。
    */
   private pickProxyTunnel(url: string): string | null {
-    // 🔥 PHP 反代节点（域名带 #，请求已通过 x-target-host 完成一次反代）不再接受第二次中转，强制直连
-    if (this.isPhpProxyNode) return null;
-    // 🔧 指定中转模式：跳过随机调度直接使用指定中转，但仍做"自中转"剔除校验（目标不能中转自己）
-    if (this.forceProxy) {
-      return normalizeProxyHost(this.forceProxy) === normalizeProxyHost(url) ? null : this.forceProxy;
+    const route = resolveOutboundRoute(url, {
+      relayMode: this.relayMode,
+      forceProxy: this.forceProxy,
+      isPhpProxyNode: this.isPhpProxyNode,
+    });
+    if (route.mode === 'denied') {
+      const err = new Error(route.message) as Error & { code?: string };
+      err.code = route.code;
+      throw err;
     }
-    // 节点级三态（direct/force）统一交由模块级调度器解释，与 WS 选路（App.getTerminalWsUrl）语义一致
-    return pickProxyTunnelFor(url, this.relayMode === 'auto' ? undefined : { relayMode: this.relayMode });
+    return route.mode === 'relay' ? route.base : null;
   }
 
   /**
@@ -1023,7 +1078,8 @@ export class AgentClient {
   /** 按签名协议执行一次请求（组装字节顺序：先 AES 加密、后签名实际发送的字节） */
   private async doFetch(
     url: string,
-    options: RequestInit & { responseType?: 'text' | 'blob' }
+    options: RequestInit & { responseType?: 'text' | 'blob' },
+    timeoutMs?: number
   ): Promise<{ res: Response; data: any }> {
     const headers: Record<string, string> = { ...this.defaultHeaders, ...(options.headers as Record<string, string>) };
     let body = options.body;
@@ -1048,7 +1104,8 @@ export class AgentClient {
     }
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), this.timeout);
+    const effectiveTimeout = timeoutMs ?? this.timeout;
+    const timeoutId = setTimeout(() => controller.abort(), effectiveTimeout);
     // 调用方可选 signal（如升级弹窗关闭时取消在飞的探测下载）：fetch 只接受一个 signal，
     // 故把外部 abort 转发进超时控制器；finally 摘除监听，避免长命 signal 累积监听器。
     const externalSignal = options.signal || undefined;
@@ -1101,7 +1158,7 @@ export class AgentClient {
       if (err.name === 'AbortError') {
         // 外部主动取消：原样上抛 AbortError（调用方据此静默收尾，不当成超时诊断）
         if (externalSignal?.aborted) throw err;
-        throw new Error(`请求超时 (${this.timeout}ms): ${url}`);
+        throw new Error(`请求超时 (${effectiveTimeout}ms): ${url}`);
       }
       throw err;
     } finally {
@@ -1112,7 +1169,8 @@ export class AgentClient {
 
   private async safeFetch(
     url: string,
-    options: RequestInit & { responseType?: 'text' | 'blob' } = {}
+    options: RequestInit & { responseType?: 'text' | 'blob' } = {},
+    timeoutMs?: number
   ): Promise<{ res: Response; data: any }> {
     // baseinfo 自身请求不触发密钥轮换恢复（避免嵌套刷新循环）
     const isBaseInfoCall = (() => { try { return new URL(url).pathname.endsWith('/api/baseinfo'); } catch { return false; } })();
@@ -1125,7 +1183,7 @@ export class AgentClient {
       let res: Response;
       let data: any;
       try {
-        ({ res, data } = await this.doFetch(url, options));
+        ({ res, data } = await this.doFetch(url, options, timeoutMs));
       } catch (err: any) {
         if (attempt === 0 && (err as any)?.sessionNeeded && !isBaseInfoCall) {
           try {
@@ -1181,7 +1239,7 @@ export class AgentClient {
         this.keyRefreshedInFlight = true;
         this.sessionKey = undefined;
         try { await this.refreshSessionOnce(); } catch { /* 刷新失败则按原错误返回 */ }
-        const retry = await this.doFetch(url, options);
+        const retry = await this.doFetch(url, options, timeoutMs);
         if (retry.res.ok) this.keyRefreshedInFlight = false;
         return retry;
       }
@@ -1198,7 +1256,7 @@ export class AgentClient {
         this.keyRefreshedInFlight = true;
         this.sessionKey = undefined;
         try { await this.refreshSessionOnce(); } catch { /* 刷新失败则按原错误返回 */ }
-        const retry = await this.doFetch(url, options);
+        const retry = await this.doFetch(url, options, timeoutMs);
         if (retry.res.ok) this.keyRefreshedInFlight = false;
         return retry;
       }
@@ -1231,10 +1289,10 @@ export class AgentClient {
   //   try { return JSON.parse(data) as T; } catch { return data as unknown as T; }
   // }
   // src/lib/agent-client.ts 内部对应的 request 方法
-  private async request<T>(method: string, path: string, body?: unknown, queryParams?: Record<string, string | number | boolean>): Promise<T> {
+  private async request<T>(method: string, path: string, body?: unknown, queryParams?: Record<string, string | number | boolean>, opts?: { timeoutMs?: number }): Promise<T> {
     const url = new URL(`${this.baseURL}${path}`);
     if (queryParams) Object.entries(queryParams).forEach(([k, v]) => url.searchParams.set(k, String(v)));
-    const { res, data } = await this.safeFetch(url.toString(), { method, body: body ? JSON.stringify(body) : undefined });
+    const { res, data } = await this.safeFetch(url.toString(), { method, body: body ? JSON.stringify(body) : undefined }, opts?.timeoutMs);
 
     // 🌟 只有 HTTP 2xx 才视为成功：4xx/5xx 一律抛 AgentAPIError，防止错误响应体
     //    （如 404 "Endpoint context route not found"）被调用方当成功结果渲染出 NaN/undefined
@@ -1331,6 +1389,17 @@ export class AgentClient {
     return res;
   }
   async getStatus(): Promise<SystemStatus> { return this.request<SystemStatus>("GET", "/api/status"); }
+  /** 动态升级状态（docs/API.MD 端点 33，agent 0.7.3+；旧版返回 404） */
+  async getUpgradeStatus(opts?: { timeoutMs?: number }): Promise<UpgradeStatusResponse> {
+    return this.request<UpgradeStatusResponse>("GET", "/api/upgrade", undefined, undefined, opts);
+  }
+  /**
+   * 触发管理器切换新版本（docs/API.MD 端点 34，agent 0.7.3+，仅静态密钥签名可用）。
+   * url 模式由 agent 自行下载（服务端最长 600s），调用方可传 timeoutMs 放宽单次请求超时。
+   */
+  async triggerUpgrade(data: UpgradeTriggerRequest, opts?: { timeoutMs?: number }): Promise<UpgradeTriggerResponse> {
+    return this.request<UpgradeTriggerResponse>("POST", "/api/upgrade", data, undefined, opts);
+  }
   async exec(cmd: string | ExecRequest): Promise<ExecResponse> { return this.request<ExecResponse>("POST", "/api/exec", typeof cmd === "string" ? { cmd } : cmd); }
   async listFiles(path: string, recursive = false): Promise<FileListResponse> { return this.request<FileListResponse>("POST", "/api/file/list", { path, recursive }); }
   async queryFileAuthority(paths: string[]): Promise<FileAuthQueryResponse> { return this.request<FileAuthQueryResponse>("POST", "/api/file/authority", { paths }); }

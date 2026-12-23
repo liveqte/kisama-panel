@@ -12,6 +12,7 @@ const MAX_ELEMENTS = 100;
 const AI_OWNED_IDS = new Set(['kisama-ai-panel', 'kisama-ai-bubble', 'kisama-injected-widgets']);
 
 function isSensitive(el: Element): boolean {
+  if (el.hasAttribute('data-ai-sensitive') && el.getAttribute('data-ai-sensitive') !== 'false') return true;
   if (el instanceof HTMLInputElement && el.type === 'password') return true;
   const sig = [
     el.getAttribute('data-ai-id') || '',

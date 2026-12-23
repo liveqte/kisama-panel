@@ -19,6 +19,7 @@ const read = (p) => readFileSync(join(root, p), 'utf8');
 
 const toolsSrc = read('src/lib/ai/tools.ts');
 const execSrc = read('src/lib/ai/executor.ts');
+const nodeToolsSrc = read('src/lib/ai/node-tools.ts');
 
 const errors = [];
 const warn = (msg) => errors.push(msg);
@@ -39,6 +40,23 @@ const mutationTools = setFrom(toolsSrc, 'MUTATION_TOOLS');
 const contentReadTools = setFrom(toolsSrc, 'CONTENT_READ_TOOLS');
 const timeoutLong = [...toolsSrc.matchAll(/if\s*\(\[([^\]]*)\]\.includes\(name\)\)\s*return\s*180_000/g)]
   .flatMap(m => [...m[1].matchAll(/'([A-Za-z]+)'/g)].map(x => x[1]));
+
+// ---- 方案 B：node* 静态工具（tools.ts NODE_TOOL_RISKS 声明，node-tools.ts 分发） ----
+const nodeRiskKeys = [...toolsSrc.matchAll(/^\s{2}([A-Za-z]+):\s*\{\s*level:\s*'(read|write|danger)'/gm)].map(m => m[1]);
+const nodeRiskSet = new Set(nodeRiskKeys);
+const nodeCases = [...nodeToolsSrc.matchAll(/case\s+'([A-Za-z]+)'\s*:/g)].map(m => m[1]);
+const nodeCaseSet = new Set(nodeCases);
+const declaredNodeTools = declaredTools.filter(n => /^node[A-Z]/.test(n));
+for (const n of declaredNodeTools) {
+  if (!nodeRiskSet.has(n)) warn(`节点工具 ${n} 已在 tools.ts 声明，但 NODE_TOOL_RISKS 缺少风险条目`);
+  if (!nodeCaseSet.has(n)) warn(`节点工具 ${n} 缺少 node-tools.ts 执行分支（case '${n}':）`);
+}
+for (const n of nodeRiskSet) {
+  if (!declaredSet.has(n)) warn(`NODE_TOOL_RISKS 包含未声明的节点工具: ${n}`);
+}
+if (declaredNodeTools.length && !execSrc.includes('executeNodeToolCall')) {
+  warn('executor.ts 未接入 executeNodeToolCall 路由');
+}
 
 // ---- executor.ts：runApi case 区域 + UI_TOOL_BUILDERS 键 ----
 const runApiStart = execSrc.indexOf('async function runApi');
@@ -62,8 +80,9 @@ if (runApiStart === -1 || runApiEnd === -1) {
   // A. 声明 → 可执行（runApi case 或 UI_TOOL_BUILDERS 键）
   const COMPAT_ALIASES = new Set(['listNodes']); // 旧协议别名，故意不在 AI_TOOLS 中声明
   for (const name of declaredTools) {
-    if (!runApiCases.includes(name) && !uiBuilderKeys.includes(name)) {
-      warn(`工具 ${name} 已在 tools.ts 声明，但 executor.ts 中没有执行点（runApi case 或 UI_TOOL_BUILDERS 键）`);
+    const isNodeTool = nodeRiskSet.has(name) && execSrc.includes('executeNodeToolCall');
+    if (!runApiCases.includes(name) && !uiBuilderKeys.includes(name) && !isNodeTool) {
+      warn(`工具 ${name} 已在 tools.ts 声明，但 executor.ts 中没有执行点（runApi case / UI_TOOL_BUILDERS 键 / node-tools 路由）`);
     }
   }
   // B. 可执行 → 声明
@@ -85,7 +104,8 @@ if (!knownApi) {
 } else {
   const uiTools = ['click', 'input', 'clear', 'read', 'navigate', 'theme', 'wait'];
   for (const name of declaredTools) {
-    if (!uiTools.includes(name) && !knownApi.includes(name)) {
+    if (uiTools.includes(name) || nodeRiskSet.has(name)) continue; // node* 走独立路由，不进 KNOWN_API_NAMES
+    if (!knownApi.includes(name)) {
       warn(`api 工具 ${name} 未加入 executor.ts 的 KNOWN_API_NAMES`);
     }
   }

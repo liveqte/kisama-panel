@@ -6,19 +6,75 @@
 import { ref } from 'vue';
 import type { AgentClient } from '../lib/agent-client';
 
-/** 解析父路径：'./a/b/' → './a/'，根路径返回自身 */
+/**
+ * 面板路径口径（与 agent 文件 API 对齐，支持根外路径与绝对路径）：
+ * - 相对路径以 FILE_ROOT 为基准：根内保持 './a/b'；根外保留前导 '../'（可连续多级）
+ * - 绝对路径保留系统语义（Unix '/'、Windows 盘符 'C:/'），'..' 不会越过绝对根
+ * - 空输入 / '.' / './' 归一化为 './'；字符串分隔符统一为 '/'，输入中的 '\' 一并兼容
+ */
+export function normalizePanelPath(raw: string): string {
+  const trimmed = (raw ?? '').trim().replace(/\\/g, '/');
+  if (!trimmed) return './';
+  const drive = trimmed.match(/^([A-Za-z]:)(?:\/|$)/);
+  const absolute = !drive && trimmed.startsWith('/');
+  const body = drive ? trimmed.slice(drive[1].length) : trimmed;
+  const segs: string[] = [];
+  for (const seg of body.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (drive || absolute) {
+        if (segs.length) segs.pop();
+      } else if (segs.length && segs[segs.length - 1] !== '..') {
+        segs.pop();
+      } else {
+        segs.push('..');
+      }
+    } else {
+      segs.push(seg);
+    }
+  }
+  if (drive) return `${drive[1]}/${segs.join('/')}`;
+  if (absolute) return `/${segs.join('/')}`;
+  if (!segs.length) return './';
+  if (segs[0] === '..') return segs.join('/');
+  return `./${segs.join('/')}`;
+}
+
+/** 是否为绝对根路径（'/' 或 'C:/'）：没有可继续向上的上级 */
+export function isAbsoluteRootPath(path: string): boolean {
+  const p = normalizePanelPath(path);
+  return p === '/' || /^[A-Za-z]:\/$/.test(p);
+}
+
+/** 取路径最后一段名称（兼容 '../'、绝对路径与 Windows 分隔符） */
+export function getBaseName(path: string): string {
+  const p = normalizePanelPath(path);
+  if (p === './' || p === '/' || /^[A-Za-z]:\/$/.test(p)) return '';
+  return p.split('/').pop() || '';
+}
+
+/** 解析父路径：根内 './a/b' → './a'，'a' → './'；根外 '../a' → '..'，'..' → '../..'；绝对路径走到 '/' / 'C:/' 为止 */
 export function getParentPath(path: string): string {
-  let normalized = path.replace(/\/+$/, '');
-  if (normalized === '' || normalized === '.' || normalized === './') {
-    return './';
+  const p = normalizePanelPath(path);
+  // FILE_ROOT 根自身：放宽根外访问后上级为 '..'（旧版把沙箱根当终点）
+  if (p === './') return '..';
+  if (p === '/' || /^[A-Za-z]:\/$/.test(p)) return p;
+  if (/^[A-Za-z]:\//.test(p)) {
+    const idx = p.lastIndexOf('/');
+    return idx <= 2 ? p.slice(0, 3) : p.slice(0, idx);
   }
-  const purePath = normalized.startsWith('./') ? normalized.substring(2) : normalized;
-  const lastSlash = purePath.lastIndexOf('/');
-  if (lastSlash === -1) {
-    return './';
+  if (p.startsWith('/')) {
+    const idx = p.lastIndexOf('/');
+    return idx <= 0 ? '/' : p.slice(0, idx);
   }
-  const parentPure = purePath.substring(0, lastSlash);
-  return './' + parentPure;
+  if (p === '..' || p.startsWith('../')) {
+    const segs = p.split('/');
+    if (segs.every(s => s === '..')) return `${p}/..`;
+    return p.slice(0, p.lastIndexOf('/'));
+  }
+  const body = p.slice(2);
+  const idx = body.lastIndexOf('/');
+  return idx === -1 ? './' : './' + body.slice(0, idx);
 }
 
 /**

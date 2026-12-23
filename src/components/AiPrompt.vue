@@ -20,6 +20,7 @@ import {
 import { sanitizeKeyInput } from '../lib/key-normalize';
 import { supportsLongTempKeyTtl } from '../lib/node-meta';
 import { buildNodeShareLink } from '../lib/share-link';
+import { registerSensitiveSecret } from '../lib/ai/llm';
 import type { AgentNode } from '../types';
 
 // 🔗 Kisama Control 技能包（版本渠道 + 加速节点跟随 AgentDownload 下载设置，
@@ -64,7 +65,8 @@ async function resolveSkillUrl(): Promise<{ url: string; ref: string }> {
     // 2. 直链兜底：同一 ref 下的 raw 下载地址（含加速改写）
     return { url: applyAccelerator(rawUrl, acc), ref };
   } catch (e) {
-    return { url: KISAMA_SKILL_FALLBACK, ref: 'main' };
+    const acc = resolveAccelerator(readAgentSourceConfig());
+    return { url: applyAccelerator(KISAMA_SKILL_FALLBACK, acc), ref: 'main' };
   }
 }
 
@@ -320,6 +322,12 @@ const load = async () => {
     //    DEBUG 模式下临时密钥对仍按既有语义置空，但 MCP 认证仍强制 Bearer，token 照常保留
     mcpToken.value = typeof key?.mcp_token === 'string' ? key.mcp_token : '';
     mcpExpiresAt.value = key?.mcp_expires_at || key?.expires_at || '';
+    // 🔒 会话级敏感串登记（不落 localStorage 的凭证）：出站脱敏始终精确替换
+    registerSensitiveSecret(mcpToken.value);
+    if (key) {
+      registerSensitiveSecret(key.ecdsa?.private_key);
+      registerSensitiveSecret(key.ecies?.private_key);
+    }
     // 🌟 模式位最终落定：UI 徽标展示 + DEBUG 免凭证语义（认证形同虚设，即便拿到 key 也视作无凭证）
     if (syncConnMode() === 'debug') key = null;
     if (!mcpAvailable.value) activeTab.value = 'skill';
@@ -327,6 +335,8 @@ const load = async () => {
     // 🔒 密钥净化：展示与一键复制均为干净格式（ECDSA 归一为 64 位 hex 短格式；debug 模式无密钥）
     ecdsaKey.value = key ? sanitizeKeyInput(key.ecdsa.private_key, 'ecdsa') : '';
     eciesHex.value = key ? sanitizeKeyInput(key.ecies.private_key, 'ecies') : '';
+    registerSensitiveSecret(ecdsaKey.value);
+    registerSensitiveSecret(eciesHex.value);
     // 🌐 按 AgentDownload 的下载源配置解析技能包地址与 ref（失败则 fallback 到 main 分支）
     const skill = await resolveSkillUrl();
     skillUrl.value = skill.url;
@@ -464,6 +474,7 @@ watch(() => props.visible, (v) => {
               readonly
               spellcheck="false"
               data-ai-id="aiprompt-skill-prompt"
+              data-ai-sensitive="true"
             ></textarea>
 
             <div v-if="ecdsaKey || eciesHex || shareDomain" class="key-copy-row">
@@ -498,6 +509,7 @@ watch(() => props.visible, (v) => {
               readonly
               spellcheck="false"
               data-ai-id="aiprompt-mcp-config"
+              data-ai-sensitive="true"
             ></textarea>
 
             <p class="mcp-hint">

@@ -29,6 +29,8 @@ const isLoading = ref(false);
 const errorMsg = ref('');
 const remoteFiles = ref<string[]>([]);
 const detectedType = ref<'nodejs' | 'python' | 'go' | 'java' | 'unknown'>('unknown');
+/** 节点升级能力：managed=0.7.3+ 管理器在线切换 / alone=0.7.3+ 单进程 / legacy=未提供升级路由 / unknown=探测失败 */
+const upgradeMode = ref<'loading' | 'managed' | 'alone' | 'legacy' | 'unknown'>('loading');
 
 const selectedPrimaryFile = ref('');   // 主脚本/二进制
 const selectedSecondaryFile = ref(''); // 配套依赖环境
@@ -88,6 +90,40 @@ const sameVersion = computed(() =>
   && !isVersionGreater(targetVersion.value, currentVersion.value)
 );
 
+const upgradeModeLabel = computed(() => {
+  switch (upgradeMode.value) {
+    case 'managed': return '🛡 管理器模式 · 在线切换';
+    case 'alone': return '单进程模式 · 仅文件覆盖';
+    case 'legacy': return '旧版 · 仅文件覆盖';
+    case 'loading': return '升级能力探测中…';
+    default: return '升级能力未探测';
+  }
+});
+
+const upgradeModeTitle = computed(() => {
+  switch (upgradeMode.value) {
+    case 'managed':
+      return 'Agent 0.7.3+ 管理器模式：通过 GET/POST /api/upgrade 暂存并由管理器健康门控切换新版本，失败自动回滚';
+    case 'alone':
+      return 'Agent 0.7.3+ 以 --alone 单进程运行：/api/upgrade 返回 409，无法在线切换，只能覆盖文件并依赖外部守护进程重启';
+    case 'legacy':
+      return '未探测到 /api/upgrade 路由（旧版 Agent）：沿用覆盖主文件流程，需外部守护进程重启';
+    default:
+      return '未能探测 /api/upgrade 升级状态，启动升级时会再次探测';
+  }
+});
+
+const upgradeNotice = computed(() => {
+  switch (upgradeMode.value) {
+    case 'managed':
+      return '✅ 节点运行于 0.7.3+ 管理器模式：启动升级后由管理器暂存并切换到新版本，30 秒健康门控通过才算成功，失败自动回滚；切换瞬间连接会短暂中断，无需外部守护进程重启。';
+    case 'alone':
+      return '⚠️ 节点运行于 --alone 单进程模式，不支持在线切换，将沿用覆盖文件流程；请确保 systemd / pm2 等守护机制能拉起进程，否则文件覆盖后可能失联。';
+    default:
+      return '⚠️ 旧版节点仅支持覆盖文件：请确保远端有守护机制（systemd / pm2）能拉起进程，否则文件覆盖后可能失联；NAT/回环网络中升级瞬时波动会造成重连间隙；依赖清单重写后若三方依赖缺失且无法自动热修复，进程可能初始化失败。';
+  }
+});
+
 // 远程 file 浏览器：显隐状态本地维护；路径/条目/加载态/历史由 useDirPicker 提供
 const showFilePicker = ref(false);
 /** 环境探测建立的会话客户端，供文件浏览与探测复用 */
@@ -125,6 +161,7 @@ const probeRemoteEnvironment = async () => {
   errorMsg.value = '';
   remoteFiles.value = [];
   detectedType.value = 'unknown';
+  upgradeMode.value = 'loading';
   selectedPrimaryFile.value = '';
   selectedSecondaryFile.value = '';
 
@@ -150,6 +187,13 @@ const probeRemoteEnvironment = async () => {
       // 💡 旧版本以 /api/baseinfo 实时回包为准：回包 version 即当前版本（回包比面板缓存新鲜）
       const info = await client.getBaseInfo();
       if (info?.version) currentVersion.value = info.version;
+      // 0.7.3+ 升级能力探测：managed 走 /api/upgrade 在线切换；alone 不支持；404=旧版无路由
+      try {
+        const upgrade = await client.getUpgradeStatus();
+        upgradeMode.value = upgrade?.mode === 'managed' || upgrade?.mode === 'alone' ? upgrade.mode : 'legacy';
+      } catch (upgradeErr: any) {
+        upgradeMode.value = upgradeErr?.statusCode === 404 ? 'legacy' : 'unknown';
+      }
       const res = await client.listFiles('./', false);
       if (res.status !== 'ok') {
         throw new Error(res.message || res.error || res.reason || '代理端未返回目录状态');
@@ -160,6 +204,7 @@ const probeRemoteEnvironment = async () => {
     }
   } catch (err: any) {
     console.error('[Update Probe] 远程网络通信中断:', err);
+    if (upgradeMode.value === 'loading') upgradeMode.value = 'unknown';
     if (detectedType.value === 'unknown') {
       errorMsg.value = `❌ 远程环境探针全面断开，且无法从节点版本号中识别环境: ${err.message || err}`;
     }
@@ -451,6 +496,7 @@ const handleCancel = () => {
           <span class="v-chip v-current" title="以节点 /api/baseinfo 实时回包为准，探测失败时回退面板缓存的 baseinfo 版本">当前 {{ currentVersionDisplay }}</span>
           <span class="v-arrow">➜</span>
           <span class="v-chip v-target" title="目标轨道与 Agent 下载设置的版本渠道完全同源：正式版最新 / 预发布最新 / 自定义 tag 或分支">目标 {{ targetVersionDisplay }}</span>
+          <span v-if="!isLoading && !errorMsg" class="v-chip v-mode" :class="upgradeMode" :title="upgradeModeTitle">{{ upgradeModeLabel }}</span>
           <span v-if="sameVersion" class="v-note">🔒 当前版本已不落后于目标轨道，同版本禁止重复升级（面板已锁定）</span>
         </div>
       </div>
@@ -572,10 +618,8 @@ const handleCancel = () => {
       <hr class="panel-divider" />
 
       <!-- ⚠️ 精简注意事项（原「自动化热编译与推送原理」板块已移除，确保弹窗一页显示） -->
-      <div class="info-section bg-danger-capsule compact">
-        <p class="risk-line">
-          ⚠️ 覆盖前请确保远端有守护机制（<code>systemd</code> / <code>pm2</code>）能拉起进程，否则文件覆盖后可能失联；NAT/回环网络中升级瞬时波动会造成重连间隙；依赖清单重写后若三方依赖缺失且无法自动热修复，进程可能初始化失败。
-        </p>
+      <div class="info-section compact" :class="upgradeMode === 'managed' ? 'bg-info-capsule' : 'bg-danger-capsule'">
+        <p class="risk-line">{{ upgradeNotice }}</p>
       </div>
 
     </div>
@@ -645,6 +689,7 @@ const handleCancel = () => {
 
 .info-section { padding: 12px 14px; border-radius: 12px; border: 1px solid var(--border); font-size: 0.88rem; line-height: 1.6; color: var(--text-soft); }
 .bg-danger-capsule { background-color: rgba(239, 68, 68, 0.12); border-color: rgba(239, 68, 68, 0.35); color: #fca5a5; }
+.bg-info-capsule { background-color: var(--chip-online-bg); border-color: var(--chip-online-border); color: var(--chip-online-text); }
 .bg-danger-capsule code { font-family: monospace; opacity: .85; }
 /* ⚠️ 精简注意事项：单段排版，随 DialogModal 大窗一页显示 */
 .info-section.compact { padding: 10px 14px; }
@@ -668,6 +713,9 @@ const handleCancel = () => {
 .v-chip { padding: 3px 10px; border-radius: 999px; font-weight: 600; font-size: 0.8rem; font-family: monospace; border: 1px solid transparent; }
 .v-chip.v-current { background: var(--surface-3); color: var(--text-soft); }
 .v-chip.v-target { background: var(--chip-syncing-bg); color: var(--chip-syncing-text); border-color: var(--chip-syncing-border); }
+.v-chip.v-mode { background: var(--surface-3); color: var(--text-soft); }
+.v-chip.v-mode.managed { background: var(--chip-online-bg); color: var(--chip-online-text); border-color: var(--chip-online-border); }
+.v-chip.v-mode.alone { background: var(--chip-syncing-bg); color: var(--chip-syncing-text); border-color: var(--chip-syncing-border); }
 .v-note { font-size: 0.75rem; color: var(--muted); }
 /* 📡 节点名小签：超长截断，不挤占版本 chips */
 .v-note.node-name { font-family: monospace; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

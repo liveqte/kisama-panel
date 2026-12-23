@@ -88,8 +88,43 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-download-use-cdn"
   ],
   "components/AiAssistant.vue": [
+    "ai-cfg-base-url",
     "ai-cfg-key",
-    "ai-session-delete"
+    "ai-cfg-key-toggle",
+    "ai-cfg-model-add",
+    "ai-cfg-model-input",
+    "ai-cfg-model-remove",
+    "ai-cfg-model-test",
+    "ai-cfg-node-tools-confirm",
+    "ai-cfg-node-tools-enabled",
+    "ai-cfg-node-tools-readonly",
+    "ai-cfg-probe",
+    "ai-cfg-probe-add",
+    "ai-cfg-probe-cancel",
+    "ai-cfg-probe-item",
+    "ai-cfg-protocol",
+    "ai-cfg-provider-add",
+    "ai-cfg-provider-cancel-new",
+    "ai-cfg-provider-name",
+    "ai-cfg-provider-remove",
+    "ai-cfg-provider-select",
+    "ai-chat-model",
+    "ai-chat-provider",
+    "ai-input",
+    "ai-msg-retry",
+    "ai-msg-undo",
+    "ai-panel-resize",
+    "ai-panel-resize-left",
+    "ai-queue-add",
+    "ai-queue-clear",
+    "ai-queue-edit",
+    "ai-queue-remove",
+    "ai-queue-run",
+    "ai-reasoning-toggle",
+    "ai-send",
+    "ai-session-delete",
+    "ai-settings-open",
+    "ai-undo-last"
   ],
   "components/AiPrompt.vue": [
     "aiprompt-back-setup",
@@ -319,7 +354,9 @@ export const ANCHOR_MAP: Record<string, string[]> = {
     "ai-taskmanager-cron-add-btn",
     "ai-taskmanager-cron-edit",
     "ai-taskmanager-cron-edit-expr",
+    "ai-taskmanager-cron-edit-preset",
     "ai-taskmanager-cron-expr-input",
+    "ai-taskmanager-cron-preset",
     "ai-taskmanager-cron-save",
     "ai-taskmanager-onetime-add",
     "ai-taskmanager-onetime-add-btn",
@@ -406,7 +443,7 @@ export const ANCHOR_MAP: Record<string, string[]> = {
   ]
 };
 
-export const ANCHOR_COUNT = 355;
+export const ANCHOR_COUNT = 392;
 
 /** 全部锚点平铺列表（提示词注入用） */
 export const ALL_ANCHORS: string[] = Object.values(ANCHOR_MAP).flat();

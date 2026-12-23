@@ -66,7 +66,11 @@ export function parsePathAndFilename(fullPath: string): { path: string; filename
   }
   let path = normalized.substring(0, lastSlash + 1);
   let filename = normalized.substring(lastSlash + 1);
-  if (!path.startsWith('./') && !path.startsWith('/')) {
+  // 绝对路径（Unix / Windows 盘符 / UNC）与根外相对路径（'../' 前导）保持原样：
+  // 管理器升级 staging 为绝对路径，补成 './C:/...' 会让 Windows 节点上传落错位置；
+  // 根外路径补 './' 虽可归一化，但保留 '../' 形态更贴近面板显示路径。
+  const isAbsolute = path.startsWith('/') || /^[A-Za-z]:\//.test(path);
+  if (!path.startsWith('./') && !path.startsWith('../') && !isAbsolute) {
     path = './' + path;
   }
   return { path, filename };
